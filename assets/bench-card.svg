@@ -17,8 +17,8 @@
 
   <!-- Header -->
   <g transform="translate(88 84)">
-    <text x="0" y="0" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="2.6" font-weight="600">APPLE SILICON M1 PRO  ·  ARHEN/PI-BLOOD COMPARE.PY  ·  6 PI PORTS</text>
-    <text x="0" y="48" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="40" font-weight="700" letter-spacing="-0.8">pi-c vs Pi Ports</text>
+    <text x="0" y="0" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="2.8" font-weight="600">BENCHMARKS  ·  LOWER IS BETTER</text>
+    <text x="0" y="48" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="40" font-weight="700" letter-spacing="-0.8">pi-c vs Pi Ports*</text>
     <text x="1104" y="42" text-anchor="end" fill="#8A520C" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600" letter-spacing="2.6">PI-C 0.1.0 / FTLC</text>
   </g>
 
@@ -91,7 +91,7 @@
   <line x1="88" y1="576" x2="1192" y2="576" stroke="#0B1426" stroke-opacity="0.12" stroke-width="1"/>
 
   <!-- Bottom KPI strip -->
-  <g transform="translate(88 614)">
+  <g transform="translate(88 602)">
     <g>
       <text x="0" y="0" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="1.8">SINGLE BINARY (+QUICKJS)</text>
       <text x="0" y="36" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="32" font-weight="700">1.9 MB</text>
@@ -112,4 +112,6 @@
       <text x="0" y="36" fill="#8A520C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="32" font-weight="700">1.23 MB</text>
     </g>
   </g>
+
+  <text x="88" y="674" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="0.4">* Measured on Apple Silicon M1 Pro · macOS · 6 Pi ports (local mock server; HTTPS via example.com)</text>
 </svg>
