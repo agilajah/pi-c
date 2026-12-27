@@ -1,0 +1,178 @@
+#ifndef PI_PROVIDER_H
+#define PI_PROVIDER_H
+
+#include "str.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <signal.h>
+
+typedef enum PiRole {
+    PI_ROLE_USER = 0,
+    PI_ROLE_ASSISTANT,
+    PI_ROLE_TOOL
+} PiRole;
+
+typedef enum PiBlockType {
+    PI_BLOCK_TEXT = 0,
+    PI_BLOCK_THINKING,
+    PI_BLOCK_TOOL_CALL,
+    PI_BLOCK_TOOL_RESULT
+} PiBlockType;
+
+typedef struct PiContentBlock {
+    PiBlockType type;
+    char *text;          /* TEXT, THINKING, or TOOL_RESULT content */
+    char *id;            /* TOOL_CALL id, or TOOL_RESULT tool_call_id */
+    char *name;          /* TOOL_CALL name, or TOOL_RESULT tool name */
+    char *args_json;     /* TOOL_CALL JSON arguments string */
+    bool is_error;       /* TOOL_RESULT error flag */
+} PiContentBlock;
+
+typedef struct PiMessage {
+    PiRole role;
+    PiContentBlock *blocks;
+    size_t block_count;
+    size_t block_cap;
+    int64_t timestamp_ms;
+} PiMessage;
+
+typedef struct PiUsage {
+    int input_tokens;
+    int output_tokens;
+    int cache_read_tokens;
+    int cache_write_tokens;
+    double cost_usd;
+} PiUsage;
+
+typedef enum PiThinkingLevel {
+    PI_THINK_OFF = 0,
+    PI_THINK_LOW,
+    PI_THINK_MEDIUM,
+    PI_THINK_HIGH
+} PiThinkingLevel;
+
+typedef enum PiWireFormat {
+    PI_WIRE_ANTHROPIC = 0,
+    PI_WIRE_OPENAI,
+    PI_WIRE_GOOGLE
+} PiWireFormat;
+
+typedef struct PiModelInfo {
+    const char *provider;
+    const char *id;
+    const char *alias;
+    PiWireFormat wire;
+    int context_window;
+    int max_output;
+    bool supports_thinking;
+    double input_cost_per_m;
+    double output_cost_per_m;
+    const char *default_base_url;
+} PiModelInfo;
+
+typedef struct PiToolDef {
+    const char *name;
+    const char *description;
+    const char *parameters_json_schema;
+} PiToolDef;
+
+typedef struct PiStreamCallbacks {
+    void (*on_text_delta)(const char *delta, void *userdata);
+    void (*on_thinking_delta)(const char *delta, void *userdata);
+    void (*on_tool_call_delta)(int index, const char *id, const char *name, const char *args_delta, void *userdata);
+    void (*on_done)(const PiUsage *usage, const char *stop_reason, void *userdata);
+    void *userdata;
+} PiStreamCallbacks;
+
+/* Message helpers */
+void pi_msg_init(PiMessage *m, PiRole role);
+void pi_msg_free(PiMessage *m);
+void pi_msg_add_text(PiMessage *m, const char *text);
+void pi_msg_add_thinking(PiMessage *m, const char *text);
+void pi_msg_add_tool_call(PiMessage *m, const char *id, const char *name, const char *args_json);
+void pi_msg_add_tool_result(PiMessage *m, const char *tool_call_id, const char *name, const char *content, bool is_error);
+const char *pi_role_name(PiRole role);
+
+/* Model catalog & resolution */
+const PiModelInfo *pi_model_catalog(size_t *out_count);
+const PiModelInfo *pi_provider_list_all(size_t *out_count);
+bool pi_model_has_auth(const PiModelInfo *m, const char *override_key);
+const char *const *pi_provider_names(size_t *out_count);
+const char *pi_provider_env_var(const char *provider, const char **alt_out, bool *key_optional_out);
+const char *pi_thinking_name(PiThinkingLevel level);
+bool pi_parse_thinking(const char *s, PiThinkingLevel *out);
+const PiModelInfo *pi_resolve_model(
+    const char *provider_opt,
+    const char *model_opt,
+    const char *api_key_override,
+    PiThinkingLevel *thinking_inout,
+    PiModelInfo *custom_out,
+    char *err_buf,
+    size_t err_cap
+);
+char *pi_get_api_key(const char *provider, const char *override_key);
+char *pi_get_base_url(const PiModelInfo *model);
+
+/* Pure request builders & SSE stream decoders (exposed for unit tests) */
+typedef struct PiStreamAccumulator {
+    PiWireFormat wire;
+    PiMessage assistant_msg;
+    PiUsage usage;
+    char *stop_reason;
+    PiStreamCallbacks cbs;
+
+    /* Per-index scratch for streaming tool calls */
+    struct {
+        char *id;
+        char *name;
+        StrBuf args;
+        bool active;
+        bool emitted_start;
+    } tools[32];
+    size_t tool_count;
+
+    /* Scratch for text/thinking block assembly */
+    StrBuf text_buf;
+    StrBuf think_buf;
+    int anthropic_block_type[32]; /* 0=text, 1=thinking, 2=tool_use */
+    int anthropic_tool_idx[32];
+    bool done_called;
+    char err_msg[512];
+} PiStreamAccumulator;
+
+void pi_stream_acc_init(PiStreamAccumulator *acc, PiWireFormat wire, const PiStreamCallbacks *cbs);
+void pi_stream_acc_free(PiStreamAccumulator *acc);
+void pi_stream_acc_feed_sse(PiStreamAccumulator *acc, const char *event, const char *data);
+void pi_stream_acc_finalize(PiStreamAccumulator *acc, const PiModelInfo *model);
+
+void pi_build_request_json(
+    const PiModelInfo *model,
+    const char *system_prompt,
+    const PiMessage *messages,
+    size_t msg_count,
+    const PiToolDef *tools,
+    size_t tool_count,
+    PiThinkingLevel thinking,
+    StrBuf *out
+);
+
+/* Full streaming call to provider over HTTP SSE via curl */
+bool pi_provider_stream(
+    const PiModelInfo *model,
+    const char *api_key,
+    const char *base_url,
+    const char *system_prompt,
+    const PiMessage *messages,
+    size_t msg_count,
+    const PiToolDef *tools,
+    size_t tool_count,
+    PiThinkingLevel thinking,
+    const PiStreamCallbacks *cbs,
+    PiMessage *assistant_out,
+    PiUsage *usage_out,
+    char **stop_reason_out,
+    volatile sig_atomic_t *abort_flag,
+    StrBuf *err_buf
+);
+
+#endif /* PI_PROVIDER_H */

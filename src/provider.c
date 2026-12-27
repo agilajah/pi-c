@@ -1,0 +1,1252 @@
+#include "provider.h"
+#include "http.h"
+#include "json.h"
+#include "oauth.h"
+#include "settings.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+typedef struct ProviderMeta {
+    const char *name;
+    const char *env_var;
+    const char *env_var_alt;
+    PiWireFormat wire;
+    const char *default_base_url;
+    bool key_optional;
+} ProviderMeta;
+
+static const ProviderMeta kProviderMeta[] = {
+    { "anthropic",     "ANTHROPIC_API_KEY", NULL,                 PI_WIRE_ANTHROPIC, "https://api.anthropic.com",                          false },
+    { "openai",        "OPENAI_API_KEY",    NULL,                 PI_WIRE_OPENAI,    "https://api.openai.com/v1",                          false },
+    { "google",        "GEMINI_API_KEY",    "GOOGLE_API_KEY",     PI_WIRE_GOOGLE,    "https://generativelanguage.googleapis.com",          false },
+    { "xai",           "XAI_API_KEY",       NULL,                 PI_WIRE_OPENAI,    "https://api.x.ai/v1",                                false },
+    { "deepseek",      "DEEPSEEK_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.deepseek.com/v1",                        false },
+    { "groq",          "GROQ_API_KEY",      NULL,                 PI_WIRE_OPENAI,    "https://api.groq.com/openai/v1",                     false },
+    { "mistral",       "MISTRAL_API_KEY",   NULL,                 PI_WIRE_OPENAI,    "https://api.mistral.ai/v1",                          false },
+    { "cerebras",      "CEREBRAS_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.cerebras.ai/v1",                         false },
+    { "moonshotai",    "MOONSHOT_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.moonshot.ai/v1",                         false },
+    { "zhipuai",       "ZHIPU_API_KEY",     NULL,                 PI_WIRE_OPENAI,    "https://open.bigmodel.cn/api/paas/v4",               false },
+    { "alibaba",       "DASHSCOPE_API_KEY", NULL,                 PI_WIRE_OPENAI,    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", false },
+    { "togetherai",    "TOGETHER_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.together.xyz/v1",                        false },
+    { "fireworks-ai",  "FIREWORKS_API_KEY", NULL,                 PI_WIRE_OPENAI,    "https://api.fireworks.ai/inference/v1",              false },
+    { "openrouter",    "OPENROUTER_API_KEY",NULL,                 PI_WIRE_OPENAI,    "https://openrouter.ai/api/v1",                       false },
+    { "openai-codex",   "OPENAI_API_KEY",    NULL,                 PI_WIRE_OPENAI,    "https://api.openai.com/v1",                          false },
+    { "github-copilot", "COPILOT_GITHUB_TOKEN", NULL,              PI_WIRE_OPENAI,    "https://api.individual.githubcopilot.com",           false },
+    { "kimi-coding",    "KIMI_API_KEY",      NULL,                 PI_WIRE_OPENAI,    "https://api.kimi.com/coding/v1",                     false },
+    { "google-ai-ultra","GEMINI_API_KEY",    "GOOGLE_API_KEY",     PI_WIRE_GOOGLE,    "https://generativelanguage.googleapis.com",          false },
+    { "opencode-go",    "OPENCODE_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.opencode.ai/v1",                         false },
+    { "ollama",         "OLLAMA_API_KEY",    NULL,                 PI_WIRE_OPENAI,    "http://127.0.0.1:11434/v1",                          true  },
+    { "lmstudio",       "LMSTUDIO_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "http://127.0.0.1:1234/v1",                           true  },
+    { "openai-compat",  "PI_API_KEY",        "OPENAI_API_KEY",     PI_WIRE_OPENAI,    "http://127.0.0.1:8080/v1",                           false }
+};
+
+static const char *const kProviderNames[] = {
+    "anthropic", "openai", "openai-codex", "github-copilot", "kimi-coding",
+    "google", "google-ai-ultra", "xai", "deepseek", "groq", "mistral",
+    "cerebras", "moonshotai", "zhipuai", "alibaba", "togetherai",
+    "fireworks-ai", "openrouter", "opencode-go", "ollama", "lmstudio",
+    "openai-compat", NULL
+};
+
+static const ProviderMeta *find_provider_meta(const char *provider) {
+    if (!provider) return NULL;
+    if (strcmp(provider, "gemini") == 0) provider = "google";
+    size_t n = sizeof(kProviderMeta) / sizeof(kProviderMeta[0]);
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(kProviderMeta[i].name, provider) == 0) return &kProviderMeta[i];
+    }
+    return NULL;
+}
+
+const char *const *pi_provider_names(size_t *out_count) {
+    if (out_count) *out_count = sizeof(kProviderMeta) / sizeof(kProviderMeta[0]);
+    return kProviderNames;
+}
+
+const char *pi_provider_env_var(const char *provider, const char **alt_out, bool *key_optional_out) {
+    const ProviderMeta *pm = find_provider_meta(provider);
+    if (!pm) {
+        if (alt_out) *alt_out = NULL;
+        if (key_optional_out) *key_optional_out = false;
+        return NULL;
+    }
+    if (alt_out) *alt_out = pm->env_var_alt;
+    if (key_optional_out) *key_optional_out = pm->key_optional;
+    return pm->env_var;
+}
+
+static const PiModelInfo kModels[] = {
+#include "models_catalog.inc"
+};
+
+static PiWireFormat wire_for_provider(const char *provider);
+static const char *default_url_for_provider(const char *provider);
+
+static PiModelInfo *g_all_models = NULL;
+static size_t g_all_model_count = 0;
+static size_t g_all_model_cap = 0;
+
+static char **g_custom_strs = NULL;
+static size_t g_custom_str_count = 0;
+static size_t g_custom_str_cap = 0;
+
+static void push_all_model(const PiModelInfo *info) {
+    if (g_all_model_count == g_all_model_cap) {
+        size_t ncap = g_all_model_cap ? g_all_model_cap * 2 : 1024;
+        PiModelInfo *nm = (PiModelInfo *)realloc(g_all_models, ncap * sizeof(PiModelInfo));
+        if (!nm) return;
+        g_all_models = nm;
+        g_all_model_cap = ncap;
+    }
+    g_all_models[g_all_model_count++] = *info;
+}
+
+static const char *intern_model_str(const char *s) {
+    if (!s) return "";
+    if (g_custom_str_count == g_custom_str_cap) {
+        size_t ncap = g_custom_str_cap ? g_custom_str_cap * 2 : 256;
+        char **ns = (char **)realloc(g_custom_strs, ncap * sizeof(char *));
+        if (!ns) return "";
+        g_custom_strs = ns;
+        g_custom_str_cap = ncap;
+    }
+    g_custom_strs[g_custom_str_count] = pi_strdup(s);
+    return g_custom_strs[g_custom_str_count++];
+}
+
+const PiModelInfo *pi_model_catalog(size_t *out_count) {
+    if (out_count) *out_count = sizeof(kModels) / sizeof(kModels[0]);
+    return kModels;
+}
+
+const PiModelInfo *pi_provider_list_all(size_t *out_count) {
+    static char cached_path[1024] = {0};
+    static time_t cached_mtime = 0;
+    static off_t cached_size = -1;
+    static bool cache_valid = false;
+
+    const char *mpaths[] = { ".pi/agent/models.json", ".pi/models.json", NULL };
+    char *home = pi_home_dir();
+    char *found_path = NULL;
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    bool found = false;
+    for (int mp = 0; mpaths[mp]; mp++) {
+        char *cand = pi_path_join(home, mpaths[mp]);
+        if (stat(cand, &st) == 0) {
+            found_path = cand;
+            found = true;
+            break;
+        }
+        free(cand);
+    }
+    free(home);
+
+    if (cache_valid && g_all_models != NULL) {
+        bool same = (!found && cached_path[0] == '\0') ||
+                    (found && strcmp(cached_path, found_path) == 0 &&
+                     st.st_mtime == cached_mtime && st.st_size == cached_size);
+        if (same) {
+            free(found_path);
+            if (out_count) *out_count = g_all_model_count;
+            return g_all_models;
+        }
+    }
+
+    for (size_t i = 0; i < g_custom_str_count; i++) {
+        free(g_custom_strs[i]);
+        g_custom_strs[i] = NULL;
+    }
+    g_custom_str_count = 0;
+    g_all_model_count = 0;
+
+    size_t built = sizeof(kModels) / sizeof(kModels[0]);
+    for (size_t i = 0; i < built; i++) {
+        push_all_model(&kModels[i]);
+    }
+
+    char *raw = found ? pi_read_file(found_path, NULL) : NULL;
+    if (found) {
+        snprintf(cached_path, sizeof(cached_path), "%s", found_path);
+        cached_mtime = st.st_mtime;
+        cached_size = st.st_size;
+    } else {
+        cached_path[0] = '\0';
+        cached_mtime = 0;
+        cached_size = -1;
+    }
+    cache_valid = true;
+    free(found_path);
+    if (raw) {
+        char err[128];
+        JsonVal *root = json_parse(raw, err, sizeof(err));
+        free(raw);
+        if (root) {
+            JsonVal *provs = json_obj_get(root, "providers");
+            if (provs && provs->type == JSON_OBJ) {
+                for (size_t i = 0; i < provs->obj_len; i++) {
+                    const char *pname = provs->obj_pairs[i].key;
+                    JsonVal *pobj = provs->obj_pairs[i].val;
+                    const char *burl = json_get_str(pobj, "baseUrl", default_url_for_provider(pname));
+                    JsonVal *mlist = json_obj_get(pobj, "models");
+                    size_t mlen = json_arr_len(mlist);
+                    for (size_t j = 0; j < mlen; j++) {
+                        JsonVal *mj = json_arr_get(mlist, j);
+                        const char *mid = json_get_str(mj, "id", NULL);
+                        if (!mid || !mid[0]) continue;
+                        PiModelInfo info;
+                        memset(&info, 0, sizeof(info));
+                        info.provider = intern_model_str(pname);
+                        info.id = intern_model_str(mid);
+                        info.alias = NULL;
+                        info.wire = wire_for_provider(pname);
+                        info.context_window = (int)json_get_num(mj, "contextWindow", 128000);
+                        info.max_output = (int)json_get_num(mj, "maxTokens", 8192);
+                        info.supports_thinking = json_get_bool(mj, "reasoning", false);
+                        info.default_base_url = intern_model_str(burl);
+                        push_all_model(&info);
+                    }
+                }
+            }
+            json_free(root);
+        }
+    }
+
+    if (out_count) *out_count = g_all_model_count;
+    return g_all_models;
+}
+
+bool pi_model_has_auth(const PiModelInfo *m, const char *override_key) {
+    if (!m) return false;
+    char *k = pi_get_api_key(m->provider, override_key);
+    bool ok = (k != NULL && k[0] != '\0');
+    free(k);
+    return ok;
+}
+
+const char *pi_role_name(PiRole role) {
+    switch (role) {
+        case PI_ROLE_USER: return "user";
+        case PI_ROLE_ASSISTANT: return "assistant";
+        case PI_ROLE_TOOL: return "tool";
+    }
+    return "user";
+}
+
+void pi_msg_init(PiMessage *m, PiRole role) {
+    memset(m, 0, sizeof(*m));
+    m->role = role;
+    m->timestamp_ms = pi_now_ms();
+}
+
+void pi_msg_free(PiMessage *m) {
+    if (!m) return;
+    for (size_t i = 0; i < m->block_count; i++) {
+        free(m->blocks[i].text);
+        free(m->blocks[i].id);
+        free(m->blocks[i].name);
+        free(m->blocks[i].args_json);
+    }
+    free(m->blocks);
+    memset(m, 0, sizeof(*m));
+}
+
+static PiContentBlock *msg_push_block(PiMessage *m, PiBlockType t) {
+    if (m->block_count == m->block_cap) {
+        size_t ncap = m->block_cap ? m->block_cap * 2 : 4;
+        PiContentBlock *nb = (PiContentBlock *)realloc(m->blocks, ncap * sizeof(PiContentBlock));
+        if (!nb) return NULL;
+        m->blocks = nb;
+        m->block_cap = ncap;
+    }
+    PiContentBlock *b = &m->blocks[m->block_count++];
+    memset(b, 0, sizeof(*b));
+    b->type = t;
+    return b;
+}
+
+void pi_msg_add_text(PiMessage *m, const char *text) {
+    PiContentBlock *b = msg_push_block(m, PI_BLOCK_TEXT);
+    if (b) b->text = pi_strdup(text ? text : "");
+}
+
+void pi_msg_add_thinking(PiMessage *m, const char *text) {
+    PiContentBlock *b = msg_push_block(m, PI_BLOCK_THINKING);
+    if (b) b->text = pi_strdup(text ? text : "");
+}
+
+void pi_msg_add_tool_call(PiMessage *m, const char *id, const char *name, const char *args_json) {
+    PiContentBlock *b = msg_push_block(m, PI_BLOCK_TOOL_CALL);
+    if (b) {
+        b->id = pi_strdup(id ? id : "");
+        b->name = pi_strdup(name ? name : "");
+        b->args_json = pi_strdup(args_json && args_json[0] ? args_json : "{}");
+    }
+}
+
+void pi_msg_add_tool_result(PiMessage *m, const char *tool_call_id, const char *name, const char *content, bool is_error) {
+    PiContentBlock *b = msg_push_block(m, PI_BLOCK_TOOL_RESULT);
+    if (b) {
+        b->id = pi_strdup(tool_call_id ? tool_call_id : "");
+        b->name = pi_strdup(name ? name : "");
+        b->text = pi_strdup(content ? content : "");
+        b->is_error = is_error;
+    }
+}
+
+const char *pi_thinking_name(PiThinkingLevel level) {
+    switch (level) {
+        case PI_THINK_OFF: return "off";
+        case PI_THINK_LOW: return "low";
+        case PI_THINK_MEDIUM: return "medium";
+        case PI_THINK_HIGH: return "high";
+    }
+    return "off";
+}
+
+bool pi_parse_thinking(const char *s, PiThinkingLevel *out) {
+    if (!s || !out) return false;
+    if (pi_strcasecmp(s, "off") == 0 || pi_strcasecmp(s, "none") == 0) { *out = PI_THINK_OFF; return true; }
+    if (pi_strcasecmp(s, "low") == 0 || pi_strcasecmp(s, "minimal") == 0) { *out = PI_THINK_LOW; return true; }
+    if (pi_strcasecmp(s, "medium") == 0 || pi_strcasecmp(s, "med") == 0) { *out = PI_THINK_MEDIUM; return true; }
+    if (pi_strcasecmp(s, "high") == 0 || pi_strcasecmp(s, "xhigh") == 0 || pi_strcasecmp(s, "max") == 0) { *out = PI_THINK_HIGH; return true; }
+    return false;
+}
+
+static char *read_auth_json_key(const char *provider) {
+    PiCredential c;
+    if (!pi_auth_get_credential(provider, NULL, &c)) return NULL;
+    char *tok = c.token ? pi_strdup(c.token) : NULL;
+    pi_cred_free(&c);
+    return tok;
+}
+
+char *pi_get_api_key(const char *provider, const char *override_key) {
+    PiCredential c;
+    if (!pi_auth_get_credential(provider, override_key, &c)) {
+        (void)read_auth_json_key;
+        return NULL;
+    }
+    char *tok = c.token ? pi_strdup(c.token) : NULL;
+    pi_cred_free(&c);
+    return tok;
+}
+
+char *pi_get_base_url(const PiModelInfo *model) {
+    const char *override = getenv("PI_BASE_URL");
+    if (override && override[0]) {
+        char *s = pi_strdup(override);
+        size_t n = strlen(s);
+        while (n > 1 && s[n - 1] == '/') s[--n] = '\0';
+        return s;
+    }
+    if (strcmp(model->provider, "ollama") == 0) {
+        const char *host = getenv("OLLAMA_HOST");
+        if (host && host[0]) {
+            StrBuf sb;
+            sb_init(&sb);
+            if (!pi_starts_with(host, "http")) sb_puts(&sb, "http://");
+            sb_puts(&sb, host);
+            if (!pi_ends_with(host, "/v1")) sb_puts(&sb, "/v1");
+            return sb_take(&sb);
+        }
+    }
+    return pi_strdup(model->default_base_url);
+}
+
+static bool has_cred(const char *provider, const char *override_key) {
+    char *k = pi_get_api_key(provider, override_key);
+    bool ok = (k != NULL && k[0] != '\0');
+    free(k);
+    return ok;
+}
+
+static PiWireFormat wire_for_provider(const char *provider) {
+    const ProviderMeta *pm = find_provider_meta(provider);
+    return pm ? pm->wire : PI_WIRE_OPENAI;
+}
+
+static const char *default_url_for_provider(const char *provider) {
+    const ProviderMeta *pm = find_provider_meta(provider);
+    return pm ? pm->default_base_url : "https://api.openai.com/v1";
+}
+
+const PiModelInfo *pi_resolve_model(
+    const char *provider_opt,
+    const char *model_opt,
+    const char *api_key_override,
+    PiThinkingLevel *thinking_inout,
+    PiModelInfo *custom_out,
+    char *err_buf,
+    size_t err_cap
+) {
+    size_t count = 0;
+    const PiModelInfo *catalog = pi_provider_list_all(&count);
+    char *prov = provider_opt ? pi_strdup(provider_opt) : NULL;
+    char *mod = model_opt ? pi_strdup(model_opt) : NULL;
+
+    if (mod) {
+        /* Handle optional :thinking suffix (unless ollama tag with digits/short name) */
+        char *last_colon = strrchr(mod, ':');
+        if (last_colon && last_colon != mod) {
+            PiThinkingLevel tl;
+            if (pi_parse_thinking(last_colon + 1, &tl)) {
+                if (thinking_inout) *thinking_inout = tl;
+                *last_colon = '\0';
+            }
+        }
+        /* Handle provider/model prefix */
+        if (!prov) {
+            char *slash = strchr(mod, '/');
+            if (slash && slash != mod) {
+                char *maybe_prov = pi_strndup(mod, (size_t)(slash - mod));
+                if (find_provider_meta(maybe_prov) != NULL) {
+                    prov = maybe_prov;
+                    if (strcmp(prov, "gemini") == 0) {
+                        free(prov);
+                        prov = pi_strdup("google");
+                    }
+                    char *rest = pi_strdup(slash + 1);
+                    free(mod);
+                    mod = rest;
+                } else {
+                    free(maybe_prov);
+                }
+            }
+        }
+    }
+
+    if (prov && strcmp(prov, "gemini") == 0) {
+        free(prov);
+        prov = pi_strdup("google");
+    }
+
+    /* No model requested: pick first provider with credentials */
+    if (!mod || !mod[0]) {
+        const char *order[] = {
+            "anthropic", "openai", "google", "openrouter", "xai", "deepseek",
+            "groq", "mistral", "moonshotai", "zhipuai", "cerebras", "alibaba",
+            "togetherai", "fireworks-ai", NULL
+        };
+        for (int i = 0; order[i]; i++) {
+            if (prov && strcmp(prov, order[i]) != 0) continue;
+            if (has_cred(order[i], api_key_override)) {
+                for (size_t j = 0; j < count; j++) {
+                    if (strcmp(catalog[j].provider, order[i]) == 0) {
+                        free(prov); free(mod);
+                        return &catalog[j];
+                    }
+                }
+            }
+        }
+        /* Default to first model in catalog (or matching provider) */
+        for (size_t j = 0; j < count; j++) {
+            if (!prov || strcmp(catalog[j].provider, prov) == 0) {
+                free(prov); free(mod);
+                return &catalog[j];
+            }
+        }
+        free(prov); free(mod);
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "unknown provider");
+        return NULL;
+    }
+
+    /* Exact match on id or alias */
+    for (size_t j = 0; j < count; j++) {
+        if (prov && strcmp(catalog[j].provider, prov) != 0) continue;
+        if (pi_strcasecmp(catalog[j].id, mod) == 0 ||
+            (catalog[j].alias && pi_strcasecmp(catalog[j].alias, mod) == 0)) {
+            free(prov); free(mod);
+            return &catalog[j];
+        }
+    }
+
+    /* Fuzzy substring match, prefer provider with credentials */
+    const PiModelInfo *best = NULL;
+    for (size_t j = 0; j < count; j++) {
+        if (prov && strcmp(catalog[j].provider, prov) != 0) continue;
+        if (pi_icontains(catalog[j].id, mod) ||
+            (catalog[j].alias && pi_icontains(catalog[j].alias, mod))) {
+            if (!best) best = &catalog[j];
+            else if (has_cred(catalog[j].provider, api_key_override) && !has_cred(best->provider, api_key_override)) {
+                best = &catalog[j];
+            }
+        }
+    }
+    if (best) {
+        free(prov); free(mod);
+        return best;
+    }
+
+    /* Allow arbitrary custom model ID when provider is explicit or PI_BASE_URL is set */
+    if ((prov || getenv("PI_BASE_URL")) && custom_out) {
+        static char custom_prov[64];
+        static char custom_id[256];
+        const char *p = prov ? prov : "openai-compat";
+        snprintf(custom_prov, sizeof(custom_prov), "%s", p);
+        snprintf(custom_id, sizeof(custom_id), "%s", mod);
+        memset(custom_out, 0, sizeof(*custom_out));
+        custom_out->provider = custom_prov;
+        custom_out->id = custom_id;
+        custom_out->alias = NULL;
+        custom_out->wire = wire_for_provider(p);
+        custom_out->context_window = 128000;
+        custom_out->max_output = 8192;
+        custom_out->supports_thinking = false;
+        custom_out->default_base_url = default_url_for_provider(p);
+        free(prov); free(mod);
+        return custom_out;
+    }
+
+    if (err_buf && err_cap > 0) {
+        snprintf(err_buf, err_cap, "unknown model '%s' (pass --provider or run --list-models)", mod);
+    }
+    free(prov); free(mod);
+    return NULL;
+}
+
+static int thinking_budget(PiThinkingLevel level) {
+    switch (level) {
+        case PI_THINK_LOW: return 2048;
+        case PI_THINK_MEDIUM: return 8192;
+        case PI_THINK_HIGH: return 16384;
+        default: return 0;
+    }
+}
+
+/* ---------- Request JSON Serializers ---------- */
+
+static void build_anthropic_request(
+    const PiModelInfo *model,
+    const char *system_prompt,
+    const PiMessage *messages,
+    size_t msg_count,
+    const PiToolDef *tools,
+    size_t tool_count,
+    PiThinkingLevel thinking,
+    StrBuf *out
+) {
+    int max_tok = model->max_output > 0 ? model->max_output : 8192;
+    int budget = (model->supports_thinking && thinking != PI_THINK_OFF) ? thinking_budget(thinking) : 0;
+    if (budget > 0 && max_tok <= budget) max_tok = budget + 4096;
+
+    sb_puts(out, "{\"model\":");
+    json_write_escaped(out, model->id);
+    sb_printf(out, ",\"max_tokens\":%d,\"stream\":true", max_tok);
+
+    if (budget > 0) {
+        sb_printf(out, ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":%d}", budget);
+    }
+    if (system_prompt && system_prompt[0]) {
+        sb_puts(out, ",\"system\":[{\"type\":\"text\",\"text\":");
+        json_write_escaped(out, system_prompt);
+        sb_puts(out, ",\"cache_control\":{\"type\":\"ephemeral\"}}]");
+    }
+    if (tool_count > 0) {
+        sb_puts(out, ",\"tools\":[");
+        for (size_t i = 0; i < tool_count; i++) {
+            if (i > 0) sb_putc(out, ',');
+            sb_puts(out, "{\"name\":");
+            json_write_escaped(out, tools[i].name);
+            sb_puts(out, ",\"description\":");
+            json_write_escaped(out, tools[i].description);
+            sb_puts(out, ",\"input_schema\":");
+            sb_puts(out, tools[i].parameters_json_schema && tools[i].parameters_json_schema[0]
+                    ? tools[i].parameters_json_schema : "{\"type\":\"object\",\"properties\":{}}");
+            sb_putc(out, '}');
+        }
+        sb_putc(out, ']');
+    }
+
+    sb_puts(out, ",\"messages\":[");
+    bool first_msg = true;
+    for (size_t i = 0; i < msg_count; i++) {
+        const PiMessage *m = &messages[i];
+        if (!first_msg) sb_putc(out, ',');
+        first_msg = false;
+        const char *role = (m->role == PI_ROLE_ASSISTANT) ? "assistant" : "user";
+        sb_puts(out, "{\"role\":\"");
+        sb_puts(out, role);
+        sb_puts(out, "\",\"content\":[");
+        bool first_b = true;
+        for (size_t j = 0; j < m->block_count; j++) {
+            const PiContentBlock *b = &m->blocks[j];
+            if (b->type == PI_BLOCK_THINKING) continue; /* omit unsigned thinking on replay */
+            if (!first_b) sb_putc(out, ',');
+            first_b = false;
+            if (b->type == PI_BLOCK_TEXT) {
+                sb_puts(out, "{\"type\":\"text\",\"text\":");
+                json_write_escaped(out, b->text);
+                sb_putc(out, '}');
+            } else if (b->type == PI_BLOCK_TOOL_CALL) {
+                sb_puts(out, "{\"type\":\"tool_use\",\"id\":");
+                json_write_escaped(out, b->id);
+                sb_puts(out, ",\"name\":");
+                json_write_escaped(out, b->name);
+                sb_puts(out, ",\"input\":");
+                sb_puts(out, (b->args_json && b->args_json[0]) ? b->args_json : "{}");
+                sb_putc(out, '}');
+            } else if (b->type == PI_BLOCK_TOOL_RESULT) {
+                sb_puts(out, "{\"type\":\"tool_result\",\"tool_use_id\":");
+                json_write_escaped(out, b->id);
+                sb_puts(out, ",\"content\":");
+                json_write_escaped(out, b->text);
+                if (b->is_error) sb_puts(out, ",\"is_error\":true");
+                sb_putc(out, '}');
+            }
+        }
+        sb_puts(out, "]}");
+    }
+    sb_puts(out, "]}");
+}
+
+static void build_openai_request(
+    const PiModelInfo *model,
+    const char *system_prompt,
+    const PiMessage *messages,
+    size_t msg_count,
+    const PiToolDef *tools,
+    size_t tool_count,
+    PiThinkingLevel thinking,
+    StrBuf *out
+) {
+    sb_puts(out, "{\"model\":");
+    json_write_escaped(out, model->id);
+    sb_puts(out, ",\"stream\":true");
+    sb_puts(out, ",\"stream_options\":{\"include_usage\":true}");
+
+    if (model->supports_thinking && thinking != PI_THINK_OFF) {
+        sb_puts(out, ",\"reasoning_effort\":");
+        json_write_escaped(out, pi_thinking_name(thinking));
+    }
+
+    sb_puts(out, ",\"messages\":[");
+    bool first = true;
+    if (system_prompt && system_prompt[0]) {
+        sb_puts(out, "{\"role\":\"system\",\"content\":");
+        json_write_escaped(out, system_prompt);
+        sb_putc(out, '}');
+        first = false;
+    }
+
+    for (size_t i = 0; i < msg_count; i++) {
+        const PiMessage *m = &messages[i];
+        if (m->role == PI_ROLE_TOOL) {
+            for (size_t j = 0; j < m->block_count; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type != PI_BLOCK_TOOL_RESULT) continue;
+                if (!first) sb_putc(out, ',');
+                first = false;
+                sb_puts(out, "{\"role\":\"tool\",\"tool_call_id\":");
+                json_write_escaped(out, b->id);
+                sb_puts(out, ",\"content\":");
+                json_write_escaped(out, b->text);
+                sb_putc(out, '}');
+            }
+            continue;
+        }
+        if (!first) sb_putc(out, ',');
+        first = false;
+        sb_puts(out, "{\"role\":\"");
+        sb_puts(out, m->role == PI_ROLE_ASSISTANT ? "assistant" : "user");
+        sb_puts(out, "\",\"content\":");
+
+        StrBuf text;
+        sb_init(&text);
+        bool has_text = false;
+        bool has_tools = false;
+        for (size_t j = 0; j < m->block_count; j++) {
+            if (m->blocks[j].type == PI_BLOCK_TEXT) {
+                if (has_text) sb_putc(&text, '\n');
+                sb_puts(&text, m->blocks[j].text);
+                has_text = true;
+            } else if (m->blocks[j].type == PI_BLOCK_TOOL_CALL) {
+                has_tools = true;
+            }
+        }
+        if (has_text || !has_tools) json_write_escaped(out, text.data ? text.data : "");
+        else sb_puts(out, "null");
+        sb_free(&text);
+
+        if (m->role == PI_ROLE_ASSISTANT && has_tools) {
+            sb_puts(out, ",\"tool_calls\":[");
+            bool ft = true;
+            for (size_t j = 0; j < m->block_count; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type != PI_BLOCK_TOOL_CALL) continue;
+                if (!ft) sb_putc(out, ',');
+                ft = false;
+                sb_puts(out, "{\"id\":");
+                json_write_escaped(out, b->id);
+                sb_puts(out, ",\"type\":\"function\",\"function\":{\"name\":");
+                json_write_escaped(out, b->name);
+                sb_puts(out, ",\"arguments\":");
+                json_write_escaped(out, b->args_json ? b->args_json : "{}");
+                sb_puts(out, "}}");
+            }
+            sb_putc(out, ']');
+        }
+        sb_putc(out, '}');
+    }
+    sb_putc(out, ']');
+
+    if (tool_count > 0) {
+        sb_puts(out, ",\"tools\":[");
+        for (size_t i = 0; i < tool_count; i++) {
+            if (i > 0) sb_putc(out, ',');
+            sb_puts(out, "{\"type\":\"function\",\"function\":{\"name\":");
+            json_write_escaped(out, tools[i].name);
+            sb_puts(out, ",\"description\":");
+            json_write_escaped(out, tools[i].description);
+            sb_puts(out, ",\"parameters\":");
+            sb_puts(out, tools[i].parameters_json_schema && tools[i].parameters_json_schema[0]
+                    ? tools[i].parameters_json_schema : "{\"type\":\"object\",\"properties\":{}}");
+            sb_puts(out, "}}");
+        }
+        sb_putc(out, ']');
+    }
+    sb_putc(out, '}');
+}
+
+static void build_google_request(
+    const PiModelInfo *model,
+    const char *system_prompt,
+    const PiMessage *messages,
+    size_t msg_count,
+    const PiToolDef *tools,
+    size_t tool_count,
+    PiThinkingLevel thinking,
+    StrBuf *out
+) {
+    sb_putc(out, '{');
+    bool need_comma = false;
+    if (system_prompt && system_prompt[0]) {
+        sb_puts(out, "\"systemInstruction\":{\"parts\":[{\"text\":");
+        json_write_escaped(out, system_prompt);
+        sb_puts(out, "}]}");
+        need_comma = true;
+    }
+
+    if (need_comma) sb_putc(out, ',');
+    sb_puts(out, "\"contents\":[");
+    for (size_t i = 0; i < msg_count; i++) {
+        if (i > 0) sb_putc(out, ',');
+        const PiMessage *m = &messages[i];
+        sb_puts(out, "{\"role\":\"");
+        sb_puts(out, m->role == PI_ROLE_ASSISTANT ? "model" : "user");
+        sb_puts(out, "\",\"parts\":[");
+        bool fp = true;
+        for (size_t j = 0; j < m->block_count; j++) {
+            const PiContentBlock *b = &m->blocks[j];
+            if (b->type == PI_BLOCK_THINKING) continue;
+            if (!fp) sb_putc(out, ',');
+            fp = false;
+            if (b->type == PI_BLOCK_TEXT) {
+                sb_puts(out, "{\"text\":");
+                json_write_escaped(out, b->text);
+                sb_putc(out, '}');
+            } else if (b->type == PI_BLOCK_TOOL_CALL) {
+                sb_puts(out, "{\"functionCall\":{\"name\":");
+                json_write_escaped(out, b->name);
+                sb_puts(out, ",\"args\":");
+                sb_puts(out, b->args_json && b->args_json[0] ? b->args_json : "{}");
+                sb_puts(out, "}}");
+            } else if (b->type == PI_BLOCK_TOOL_RESULT) {
+                sb_puts(out, "{\"functionResponse\":{\"name\":");
+                json_write_escaped(out, b->name && b->name[0] ? b->name : "tool");
+                sb_puts(out, ",\"response\":{\"output\":");
+                json_write_escaped(out, b->text);
+                if (b->is_error) sb_puts(out, ",\"isError\":true");
+                sb_puts(out, "}}}");
+            }
+        }
+        sb_puts(out, "]}");
+    }
+    sb_putc(out, ']');
+
+    if (tool_count > 0) {
+        sb_puts(out, ",\"tools\":[{\"functionDeclarations\":[");
+        for (size_t i = 0; i < tool_count; i++) {
+            if (i > 0) sb_putc(out, ',');
+            sb_puts(out, "{\"name\":");
+            json_write_escaped(out, tools[i].name);
+            sb_puts(out, ",\"description\":");
+            json_write_escaped(out, tools[i].description);
+            sb_puts(out, ",\"parameters\":");
+            sb_puts(out, tools[i].parameters_json_schema && tools[i].parameters_json_schema[0]
+                    ? tools[i].parameters_json_schema : "{\"type\":\"object\",\"properties\":{}}");
+            sb_putc(out, '}');
+        }
+        sb_puts(out, "]}]");
+    }
+
+    if (model->supports_thinking) {
+        bool use_level = pi_icontains(model->id, "gemini-3") ||
+                         pi_icontains(model->id, "gemini-4") ||
+                         pi_icontains(model->id, "gemini-5") ||
+                         pi_icontains(model->id, "gemini-pro-latest") ||
+                         pi_icontains(model->id, "gemini-flash-latest");
+        if (use_level) {
+            if (thinking == PI_THINK_OFF) {
+                const char *min_lvl = pi_icontains(model->id, "flash-lite") ? "minimal" : "low";
+                sb_printf(out, ",\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"%s\"}}", min_lvl);
+            } else {
+                const char *lvl = (thinking == PI_THINK_LOW) ? "low" :
+                                  (thinking == PI_THINK_MEDIUM) ? "medium" : "high";
+                sb_printf(out, ",\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"%s\",\"includeThoughts\":true}}", lvl);
+            }
+        } else {
+            if (thinking == PI_THINK_OFF) {
+                int min_b = pi_icontains(model->id, "pro") ? 128 : 0;
+                sb_printf(out, ",\"generationConfig\":{\"thinkingConfig\":{\"thinkingBudget\":%d}}", min_b);
+            } else {
+                sb_printf(out, ",\"generationConfig\":{\"thinkingConfig\":{\"thinkingBudget\":%d,\"includeThoughts\":true}}", thinking_budget(thinking));
+            }
+        }
+    }
+    sb_putc(out, '}');
+}
+
+void pi_build_request_json(
+    const PiModelInfo *model,
+    const char *system_prompt,
+    const PiMessage *messages,
+    size_t msg_count,
+    const PiToolDef *tools,
+    size_t tool_count,
+    PiThinkingLevel thinking,
+    StrBuf *out
+) {
+    if (model->wire == PI_WIRE_ANTHROPIC) {
+        build_anthropic_request(model, system_prompt, messages, msg_count, tools, tool_count, thinking, out);
+    } else if (model->wire == PI_WIRE_GOOGLE) {
+        build_google_request(model, system_prompt, messages, msg_count, tools, tool_count, thinking, out);
+    } else {
+        build_openai_request(model, system_prompt, messages, msg_count, tools, tool_count, thinking, out);
+    }
+}
+
+/* ---------- SSE Stream Accumulator & Decoders ---------- */
+
+void pi_stream_acc_init(PiStreamAccumulator *acc, PiWireFormat wire, const PiStreamCallbacks *cbs) {
+    memset(acc, 0, sizeof(*acc));
+    acc->wire = wire;
+    pi_msg_init(&acc->assistant_msg, PI_ROLE_ASSISTANT);
+    if (cbs) acc->cbs = *cbs;
+    sb_init(&acc->text_buf);
+    sb_init(&acc->think_buf);
+    for (int i = 0; i < 32; i++) sb_init(&acc->tools[i].args);
+}
+
+void pi_stream_acc_free(PiStreamAccumulator *acc) {
+    pi_msg_free(&acc->assistant_msg);
+    free(acc->stop_reason);
+    sb_free(&acc->text_buf);
+    sb_free(&acc->think_buf);
+    for (int i = 0; i < 32; i++) {
+        free(acc->tools[i].id);
+        free(acc->tools[i].name);
+        sb_free(&acc->tools[i].args);
+    }
+}
+
+static void feed_anthropic_sse(PiStreamAccumulator *acc, const char *event, const char *data) {
+    if (!data || !data[0]) return;
+    char err[128];
+    JsonVal *root = json_parse(data, err, sizeof(err));
+    if (!root) return;
+
+    const char *type = json_get_str(root, "type", event ? event : "");
+    if (strcmp(type, "error") == 0) {
+        JsonVal *e = json_obj_get(root, "error");
+        const char *m = json_get_str(e, "message", "Anthropic stream error");
+        snprintf(acc->err_msg, sizeof(acc->err_msg), "%s", m);
+    } else if (strcmp(type, "message_start") == 0) {
+        JsonVal *msg = json_obj_get(root, "message");
+        JsonVal *u = json_obj_get(msg, "usage");
+        if (u) {
+            acc->usage.input_tokens = (int)json_get_num(u, "input_tokens", acc->usage.input_tokens);
+            acc->usage.cache_read_tokens = (int)json_get_num(u, "cache_read_input_tokens", acc->usage.cache_read_tokens);
+            acc->usage.cache_write_tokens = (int)json_get_num(u, "cache_creation_input_tokens", acc->usage.cache_write_tokens);
+        }
+    } else if (strcmp(type, "content_block_start") == 0) {
+        int idx = (int)json_get_num(root, "index", 0);
+        JsonVal *cb = json_obj_get(root, "content_block");
+        const char *bt = json_get_str(cb, "type", "");
+        if (idx >= 0 && idx < 32) {
+            if (strcmp(bt, "thinking") == 0) {
+                acc->anthropic_block_type[idx] = 1;
+            } else if (strcmp(bt, "tool_use") == 0) {
+                acc->anthropic_block_type[idx] = 2;
+                int ti = (int)acc->tool_count;
+                if (ti < 32) {
+                    acc->tool_count++;
+                    acc->anthropic_tool_idx[idx] = ti;
+                    acc->tools[ti].active = true;
+                    free(acc->tools[ti].id);
+                    free(acc->tools[ti].name);
+                    acc->tools[ti].id = pi_strdup(json_get_str(cb, "id", ""));
+                    acc->tools[ti].name = pi_strdup(json_get_str(cb, "name", ""));
+                    if (acc->cbs.on_tool_call_delta) {
+                        acc->cbs.on_tool_call_delta(ti, acc->tools[ti].id, acc->tools[ti].name, "", acc->cbs.userdata);
+                    }
+                }
+            } else {
+                acc->anthropic_block_type[idx] = 0;
+            }
+        }
+    } else if (strcmp(type, "content_block_delta") == 0) {
+        int idx = (int)json_get_num(root, "index", 0);
+        JsonVal *d = json_obj_get(root, "delta");
+        const char *dt = json_get_str(d, "type", "");
+        if (strcmp(dt, "text_delta") == 0) {
+            const char *txt = json_get_str(d, "text", "");
+            if (txt[0]) {
+                sb_puts(&acc->text_buf, txt);
+                if (acc->cbs.on_text_delta) acc->cbs.on_text_delta(txt, acc->cbs.userdata);
+            }
+        } else if (strcmp(dt, "thinking_delta") == 0) {
+            const char *txt = json_get_str(d, "thinking", "");
+            if (txt[0]) {
+                sb_puts(&acc->think_buf, txt);
+                if (acc->cbs.on_thinking_delta) acc->cbs.on_thinking_delta(txt, acc->cbs.userdata);
+            }
+        } else if (strcmp(dt, "input_json_delta") == 0 && idx >= 0 && idx < 32) {
+            int ti = acc->anthropic_tool_idx[idx];
+            const char *pj = json_get_str(d, "partial_json", "");
+            if (ti >= 0 && ti < 32 && pj[0]) {
+                sb_puts(&acc->tools[ti].args, pj);
+                if (acc->cbs.on_tool_call_delta) {
+                    acc->cbs.on_tool_call_delta(ti, acc->tools[ti].id, acc->tools[ti].name, pj, acc->cbs.userdata);
+                }
+            }
+        }
+    } else if (strcmp(type, "message_delta") == 0) {
+        JsonVal *d = json_obj_get(root, "delta");
+        const char *sr = json_get_str(d, "stop_reason", NULL);
+        if (sr) {
+            free(acc->stop_reason);
+            acc->stop_reason = pi_strdup(sr);
+        }
+        JsonVal *u = json_obj_get(root, "usage");
+        if (u) {
+            acc->usage.output_tokens = (int)json_get_num(u, "output_tokens", acc->usage.output_tokens);
+        }
+    }
+    json_free(root);
+}
+
+static void feed_openai_sse(PiStreamAccumulator *acc, const char *data) {
+    if (!data || !data[0]) return;
+    if (strcmp(data, "[DONE]") == 0) return;
+    char err[128];
+    JsonVal *root = json_parse(data, err, sizeof(err));
+    if (!root) return;
+
+    JsonVal *e = json_obj_get(root, "error");
+    if (e) {
+        const char *m = json_get_str(e, "message", "OpenAI stream error");
+        snprintf(acc->err_msg, sizeof(acc->err_msg), "%s", m);
+        json_free(root);
+        return;
+    }
+
+    JsonVal *u = json_obj_get(root, "usage");
+    if (u) {
+        acc->usage.input_tokens = (int)json_get_num(u, "prompt_tokens", acc->usage.input_tokens);
+        acc->usage.output_tokens = (int)json_get_num(u, "completion_tokens", acc->usage.output_tokens);
+    }
+
+    JsonVal *choices = json_obj_get(root, "choices");
+    JsonVal *c0 = json_arr_get(choices, 0);
+    if (c0) {
+        const char *fr = json_get_str(c0, "finish_reason", NULL);
+        if (fr) {
+            free(acc->stop_reason);
+            acc->stop_reason = pi_strdup(fr);
+        }
+        JsonVal *delta = json_obj_get(c0, "delta");
+        if (delta) {
+            const char *rc = json_get_str(delta, "reasoning_content", NULL);
+            if (rc && rc[0]) {
+                sb_puts(&acc->think_buf, rc);
+                if (acc->cbs.on_thinking_delta) acc->cbs.on_thinking_delta(rc, acc->cbs.userdata);
+            }
+            const char *content = json_get_str(delta, "content", NULL);
+            if (content && content[0]) {
+                sb_puts(&acc->text_buf, content);
+                if (acc->cbs.on_text_delta) acc->cbs.on_text_delta(content, acc->cbs.userdata);
+            }
+            JsonVal *tcs = json_obj_get(delta, "tool_calls");
+            size_t tlen = json_arr_len(tcs);
+            for (size_t i = 0; i < tlen; i++) {
+                JsonVal *tc = json_arr_get(tcs, i);
+                int idx = (int)json_get_num(tc, "index", (double)i);
+                if (idx < 0 || idx >= 32) continue;
+                if ((size_t)(idx + 1) > acc->tool_count) acc->tool_count = (size_t)(idx + 1);
+                acc->tools[idx].active = true;
+                const char *id = json_get_str(tc, "id", NULL);
+                if (id && id[0]) {
+                    free(acc->tools[idx].id);
+                    acc->tools[idx].id = pi_strdup(id);
+                }
+                JsonVal *fn = json_obj_get(tc, "function");
+                const char *name = json_get_str(fn, "name", NULL);
+                if (name && name[0]) {
+                    free(acc->tools[idx].name);
+                    acc->tools[idx].name = pi_strdup(name);
+                }
+                const char *args = json_get_str(fn, "arguments", NULL);
+                if (args && args[0]) sb_puts(&acc->tools[idx].args, args);
+                if (acc->cbs.on_tool_call_delta) {
+                    acc->cbs.on_tool_call_delta(idx, acc->tools[idx].id, acc->tools[idx].name, args ? args : "", acc->cbs.userdata);
+                }
+            }
+        }
+    }
+    json_free(root);
+}
+
+static void feed_google_sse(PiStreamAccumulator *acc, const char *data) {
+    if (!data || !data[0]) return;
+    char err[128];
+    JsonVal *root = json_parse(data, err, sizeof(err));
+    if (!root) return;
+
+    JsonVal *e = json_obj_get(root, "error");
+    if (e) {
+        const char *m = json_get_str(e, "message", "Gemini stream error");
+        snprintf(acc->err_msg, sizeof(acc->err_msg), "%s", m);
+        json_free(root);
+        return;
+    }
+
+    JsonVal *um = json_obj_get(root, "usageMetadata");
+    if (um) {
+        acc->usage.input_tokens = (int)json_get_num(um, "promptTokenCount", acc->usage.input_tokens);
+        acc->usage.output_tokens = (int)json_get_num(um, "candidatesTokenCount", acc->usage.output_tokens);
+    }
+
+    JsonVal *cands = json_obj_get(root, "candidates");
+    JsonVal *c0 = json_arr_get(cands, 0);
+    if (c0) {
+        const char *fr = json_get_str(c0, "finishReason", NULL);
+        if (fr) {
+            free(acc->stop_reason);
+            acc->stop_reason = pi_strdup(fr);
+        }
+        JsonVal *content = json_obj_get(c0, "content");
+        JsonVal *parts = json_obj_get(content, "parts");
+        size_t plen = json_arr_len(parts);
+        for (size_t i = 0; i < plen; i++) {
+            JsonVal *part = json_arr_get(parts, i);
+            bool thought = json_get_bool(part, "thought", false);
+            const char *txt = json_get_str(part, "text", NULL);
+            if (txt && txt[0]) {
+                if (thought) {
+                    sb_puts(&acc->think_buf, txt);
+                    if (acc->cbs.on_thinking_delta) acc->cbs.on_thinking_delta(txt, acc->cbs.userdata);
+                } else {
+                    sb_puts(&acc->text_buf, txt);
+                    if (acc->cbs.on_text_delta) acc->cbs.on_text_delta(txt, acc->cbs.userdata);
+                }
+            }
+            JsonVal *fc = json_obj_get(part, "functionCall");
+            if (fc) {
+                int ti = (int)acc->tool_count;
+                if (ti < 32) {
+                    acc->tool_count++;
+                    acc->tools[ti].active = true;
+                    char idbuf[32];
+                    snprintf(idbuf, sizeof(idbuf), "call_g_%d", ti + 1);
+                    acc->tools[ti].id = pi_strdup(idbuf);
+                    acc->tools[ti].name = pi_strdup(json_get_str(fc, "name", ""));
+                    JsonVal *args = json_obj_get(fc, "args");
+                    if (args) json_stringify(args, &acc->tools[ti].args);
+                    else sb_puts(&acc->tools[ti].args, "{}");
+                    if (acc->cbs.on_tool_call_delta) {
+                        acc->cbs.on_tool_call_delta(ti, acc->tools[ti].id, acc->tools[ti].name,
+                            acc->tools[ti].args.data ? acc->tools[ti].args.data : "{}", acc->cbs.userdata);
+                    }
+                }
+            }
+        }
+    }
+    json_free(root);
+}
+
+void pi_stream_acc_feed_sse(PiStreamAccumulator *acc, const char *event, const char *data) {
+    if (acc->wire == PI_WIRE_ANTHROPIC) feed_anthropic_sse(acc, event, data);
+    else if (acc->wire == PI_WIRE_GOOGLE) feed_google_sse(acc, data);
+    else feed_openai_sse(acc, data);
+}
+
+void pi_stream_acc_finalize(PiStreamAccumulator *acc, const PiModelInfo *model) {
+    if (acc->think_buf.len > 0) {
+        pi_msg_add_thinking(&acc->assistant_msg, acc->think_buf.data);
+    }
+    if (acc->text_buf.len > 0) {
+        pi_msg_add_text(&acc->assistant_msg, acc->text_buf.data);
+    }
+    for (size_t i = 0; i < acc->tool_count && i < 32; i++) {
+        if (!acc->tools[i].active) continue;
+        char fallback_id[32];
+        snprintf(fallback_id, sizeof(fallback_id), "call_%zu", i + 1);
+        const char *id = (acc->tools[i].id && acc->tools[i].id[0]) ? acc->tools[i].id : fallback_id;
+        const char *name = acc->tools[i].name ? acc->tools[i].name : "";
+        const char *args = (acc->tools[i].args.data && acc->tools[i].args.len > 0) ? acc->tools[i].args.data : "{}";
+        pi_msg_add_tool_call(&acc->assistant_msg, id, name, args);
+    }
+    if (model) {
+        acc->usage.cost_usd =
+            ((double)acc->usage.input_tokens * model->input_cost_per_m +
+             (double)acc->usage.output_tokens * model->output_cost_per_m) / 1000000.0;
+    }
+    if (!acc->done_called && acc->cbs.on_done) {
+        acc->done_called = true;
+        acc->cbs.on_done(&acc->usage, acc->stop_reason ? acc->stop_reason : "stop", acc->cbs.userdata);
+    }
+}
+
+static void sse_bridge(const char *event, const char *data, void *userdata) {
+    PiStreamAccumulator *acc = (PiStreamAccumulator *)userdata;
+    pi_stream_acc_feed_sse(acc, event, data);
+}
+
+bool pi_provider_stream(
+    const PiModelInfo *model,
+    const char *api_key,
+    const char *base_url,
+    const char *system_prompt,
+    const PiMessage *messages,
+    size_t msg_count,
+    const PiToolDef *tools,
+    size_t tool_count,
+    PiThinkingLevel thinking,
+    const PiStreamCallbacks *cbs,
+    PiMessage *assistant_out,
+    PiUsage *usage_out,
+    char **stop_reason_out,
+    volatile sig_atomic_t *abort_flag,
+    StrBuf *err_buf
+) {
+    if (!model) {
+        if (err_buf) sb_puts(err_buf, "no model selected");
+        return false;
+    }
+
+    PiCredential cred;
+    bool have_cred = pi_auth_get_credential(model->provider, api_key, &cred);
+    if (have_cred && cred.type == PI_CRED_OAUTH) {
+        StrBuf ref_err; sb_init(&ref_err);
+        if (!pi_oauth_ensure_fresh(model->provider, &cred, &ref_err)) {
+            if (err_buf) sb_printf(err_buf, "OAuth token refresh failed: %s", ref_err.data ? ref_err.data : "");
+            sb_free(&ref_err);
+            pi_cred_free(&cred);
+            return false;
+        }
+        sb_free(&ref_err);
+    }
+    const char *eff_key = (have_cred && cred.token && cred.token[0]) ? cred.token : api_key;
+
+    if (model->wire != PI_WIRE_OPENAI && (!eff_key || !eff_key[0])) {
+        if (err_buf) sb_printf(err_buf, "missing credentials for '%s' (run /login)", model->provider);
+        pi_cred_free(&cred);
+        return false;
+    }
+
+    char *copilot_url = NULL;
+    const char *eff_base = base_url;
+    if (strcmp(model->provider, "github-copilot") == 0 && eff_key) {
+        copilot_url = pi_oauth_extract_copilot_base_url(eff_key);
+        if (copilot_url) eff_base = copilot_url;
+    }
+
+    StrBuf url;
+    sb_init(&url);
+    StrBuf auth_hdr;
+    sb_init(&auth_hdr);
+    StrBuf extra_hdr;
+    sb_init(&extra_hdr);
+    const char *headers[12];
+    int hi = 0;
+    headers[hi++] = "Content-Type: application/json";
+
+    if (model->wire == PI_WIRE_ANTHROPIC) {
+        sb_printf(&url, "%s/v1/messages", eff_base);
+        bool is_oauth = (cred.type == PI_CRED_OAUTH) || (eff_key && pi_starts_with(eff_key, "sk-ant-oat"));
+        if (is_oauth) {
+            sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
+            headers[hi++] = auth_hdr.data;
+            headers[hi++] = "anthropic-version: 2023-06-01";
+            headers[hi++] = "anthropic-beta: oauth-2025-04-20";
+        } else {
+            sb_printf(&auth_hdr, "x-api-key: %s", eff_key);
+            headers[hi++] = auth_hdr.data;
+            headers[hi++] = "anthropic-version: 2023-06-01";
+        }
+    } else if (model->wire == PI_WIRE_GOOGLE) {
+        sb_printf(&url, "%s/v1beta/models/%s:streamGenerateContent?alt=sse", eff_base, model->id);
+        if (cred.type == PI_CRED_OAUTH) {
+            sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
+        } else {
+            sb_printf(&auth_hdr, "x-goog-api-key: %s", eff_key);
+        }
+        headers[hi++] = auth_hdr.data;
+    } else {
+        sb_printf(&url, "%s/chat/completions", eff_base);
+        if (eff_key && eff_key[0]) {
+            sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
+            headers[hi++] = auth_hdr.data;
+        }
+        if (strcmp(model->provider, "github-copilot") == 0) {
+            headers[hi++] = "User-Agent: GitHubCopilotChat/0.35.0";
+            headers[hi++] = "Editor-Version: vscode/1.107.0";
+            headers[hi++] = "Editor-Plugin-Version: copilot-chat/0.35.0";
+            headers[hi++] = "Copilot-Integration-Id: vscode-chat";
+        }
+        if (strcmp(model->provider, "openai-codex") == 0 && cred.account_id && cred.account_id[0]) {
+            sb_printf(&extra_hdr, "chatgpt-account-id: %s", cred.account_id);
+            headers[hi++] = extra_hdr.data;
+        }
+    }
+    headers[hi] = NULL;
+
+    StrBuf body;
+    sb_init(&body);
+    pi_build_request_json(model, system_prompt, messages, msg_count, tools, tool_count, thinking, &body);
+
+    PiStreamAccumulator acc;
+    pi_stream_acc_init(&acc, model->wire, cbs);
+
+    int status = 0;
+    bool ok = http_post_sse(url.data, headers, body.data, sse_bridge, &acc, abort_flag, &status, err_buf);
+    if (ok && acc.err_msg[0]) {
+        ok = false;
+        if (err_buf) sb_puts(err_buf, acc.err_msg);
+    }
+
+    pi_stream_acc_finalize(&acc, model);
+
+    if (assistant_out) {
+        *assistant_out = acc.assistant_msg;
+        memset(&acc.assistant_msg, 0, sizeof(acc.assistant_msg));
+    }
+    if (usage_out) *usage_out = acc.usage;
+    if (stop_reason_out) {
+        *stop_reason_out = acc.stop_reason;
+        acc.stop_reason = NULL;
+    }
+
+    pi_stream_acc_free(&acc);
+    sb_free(&url);
+    sb_free(&auth_hdr);
+    sb_free(&extra_hdr);
+    sb_free(&body);
+    free(copilot_url);
+    pi_cred_free(&cred);
+    return ok;
+}

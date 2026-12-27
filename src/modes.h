@@ -1,0 +1,10 @@
+#ifndef PI_MODES_H
+#define PI_MODES_H
+
+#include "agent.h"
+
+int pi_run_print(PiAgent *ag, const char *prompt);
+int pi_run_json(PiAgent *ag, const char *prompt);
+int pi_run_rpc(PiAgent *ag);
+
+#endif /* PI_MODES_H */

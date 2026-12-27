@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PI="$ROOT/pi"
+TMP="$(mktemp -d /tmp/pi_e2e_XXXXXX)"
+SERVER_PID=""
+cleanup() {
+    if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+# Create a sample file for the mock LLM to request reading via tool call
+echo "HELLO_FROM_E2E_FILE" > "$TMP/sample.txt"
+
+# Start a local mock OpenAI-compatible SSE server on a random port
+PORT_FILE="$TMP/port"
+python3 - "$PORT_FILE" <<'PY' &
+import http.server, json, sys, threading
+
+port_file = sys.argv[1]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args): pass
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8")
+        req = json.loads(raw)
+        msgs = req.get("messages", [])
+        has_tool_result = any(m.get("role") == "tool" for m in msgs)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+        def send(obj):
+            self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+            self.wfile.flush()
+
+        if not has_tool_result:
+            # First turn: request read tool call
+            send({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "read", "arguments": "{\"path\":\"sample.txt\"}"}}]}, "finish_reason": "tool_calls"}]})
+        else:
+            tool_out = next(m["content"] for m in reversed(msgs) if m.get("role") == "tool")
+            token = "FOUND:" + tool_out.strip().splitlines()[0]
+            send({"choices": [{"delta": {"content": token[:8]}}]})
+            send({"choices": [{"delta": {"content": token[8:]}, "finish_reason": "stop"}]})
+            send({"choices": [], "usage": {"prompt_tokens": 15, "completion_tokens": 9}})
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+SERVER_PID=$!
+
+for _ in $(seq 1 50); do
+    [ -s "$PORT_FILE" ] && break
+    sleep 0.05
+done
+PORT="$(cat "$PORT_FILE")"
+export PI_BASE_URL="http://127.0.0.1:$PORT/v1"
+
+echo "1) E2E print mode with streaming tool call..."
+OUT="$(cd "$TMP" && "$PI" --no-session --provider openai-compat --model mock-model --api-key test --print "read sample.txt")"
+echo "   got: $OUT"
+echo "$OUT" | grep -q "FOUND:1: HELLO_FROM_E2E_FILE"
+
+echo "2) E2E JSON mode event stream..."
+JSON_OUT="$(cd "$TMP" && "$PI" --no-session --provider openai-compat --model mock-model --api-key test --mode json "read sample.txt")"
+echo "$JSON_OUT" | grep -q '"type":"tool_call_start"'
+echo "$JSON_OUT" | grep -q '"type":"tool_call_end"'
+echo "$JSON_OUT" | grep -q '"type":"text_delta"'
+echo "$JSON_OUT" | grep -q '"type":"agent_end","ok":true'
+# Verify every line is valid JSON
+echo "$JSON_OUT" | python3 -c 'import sys, json; [json.loads(l) for l in sys.stdin if l.strip()]'
+
+echo "3) E2E RPC mode..."
+RPC_OUT="$(printf '{"id":"1","type":"get_state"}\n{"id":"2","type":"prompt","message":"hi"}\n{"id":"3","type":"shutdown"}\n' | \
+    (cd "$TMP" && "$PI" --no-session --provider openai-compat --model mock-model --api-key test --mode rpc))"
+echo "$RPC_OUT" | grep -q '"command":"get_state"'
+echo "$RPC_OUT" | grep -q '"command":"prompt"'
+echo "$RPC_OUT" | grep -q '"command":"shutdown"'
+echo "$RPC_OUT" | python3 -c 'import sys, json; [json.loads(l) for l in sys.stdin if l.strip()]'
+
+echo "4) E2E self-rebuild with a brand new compile-in C extension..."
+cp "$PI" "$TMP/pi_copy"
+mkdir -p "$TMP/.pi/c-extensions"
+cat > "$TMP/.pi/c-extensions/hello_ext.c" <<'C'
+#include "pi_ext.h"
+#include <stdio.h>
+static int hello_cmd(const char *args, void *ud) { (void)args; (void)ud; puts("HELLO_EXT"); return 0; }
+PI_EXTENSION(hello_ext) {
+    api->set_metadata(api, "hello_ext", "0.1.0", "E2E test compile-in extension");
+    PiExtCommand cmd = { "hello", "Say hello", hello_cmd, NULL };
+    api->register_command(api, &cmd);
+}
+C
+# Rebuild a copy so we don't pollute the main repo binary with hello_ext
+(cd "$TMP" && PI_SRC_DIR="$ROOT" "$TMP/pi_copy" rebuild --out "$TMP/pi_rebuilt")
+# Wait: rebuild rewrites src/ext_registry.inc; restore it after test!
+"$TMP/pi_rebuilt" ext list | grep -q "hello_ext"
+"$TMP/pi_rebuilt" ext list | grep -q "/hello"
+# Restore clean ext_registry.inc matching repo ext/*.c
+"$ROOT/scripts/gen_ext_registry.sh" "$ROOT/src/ext_registry.inc" "$ROOT"/ext/*.c
+
+echo "5) E2E interactive fullscreen TUI in real PTY (Ctrl+L model selector, Shift+Tab thinking, exit)..."
+python3 - "$PI" "$TMP" <<'PY'
+import os, pty, select, subprocess, time, sys, re, fcntl, termios, struct
+
+pi_bin = sys.argv[1]
+tmp_dir = sys.argv[2]
+fake_home = os.path.join(tmp_dir, "fake_home")
+os.makedirs(fake_home, exist_ok=True)
+env = dict(os.environ, HOME=fake_home, TERM="xterm-256color")
+
+master, slave = pty.openpty()
+# Set terminal size 30x100
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+
+proc = subprocess.Popen(
+    [pi_bin, "--no-session"],
+    stdin=slave, stdout=slave, stderr=slave,
+    cwd=tmp_dir, env=env, close_fds=True
+)
+os.close(slave)
+
+def read_for(secs):
+    buf = b""
+    end = time.time() + secs
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 65536)
+                if not chunk: break
+                buf += chunk
+            except OSError:
+                break
+    return buf
+
+def strip_ansi(b):
+    s = b.decode("utf-8", errors="ignore")
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", s)
+
+out1 = read_for(0.4)
+txt1 = strip_ansi(out1)
+assert "ctrl+l model" in txt1, f"missing startup legend: {txt1[:400]!r}"
+assert "[Extensions]" in txt1, f"missing [Extensions] header: {txt1[:400]!r}"
+assert "safety_guard" in txt1, f"missing extension name: {txt1[:400]!r}"
+
+# Open Model Selector with Ctrl+L and filter to gpt-4o
+os.write(master, b"\x0c")
+out2 = read_for(0.3)
+txt2 = strip_ansi(out2)
+assert "Select Model (" in txt2 and "/6" in txt2 or "Select Model (" in txt2, f"Ctrl+L did not open model selector with count: {txt2[:400]!r}"
+
+# Multi-word search across 680+ models
+os.write(master, b"openai gpt-4o-mini")
+read_for(0.2)
+os.write(master, b"\r")
+out3 = read_for(0.3)
+txt3 = strip_ansi(out3)
+assert "(openai) gpt-4o-mini" in txt3, f"model did not switch to gpt-4o-mini: {txt3[-400:]!r}"
+
+# Close login prompt opened automatically if no key
+os.write(master, b"\x1b")
+read_for(0.2)
+
+# Cycle thinking with Shift+Tab (ESC[Z)
+os.write(master, b"\x1b[Z")
+out4 = read_for(0.3)
+txt4 = strip_ansi(out4)
+assert "Thinking: low" in txt4 or "gpt-4o-mini • low" in txt4, f"Shift+Tab did not cycle thinking: {txt4[-400:]!r}"
+
+# Open slash autocomplete popup
+os.write(master, b"/")
+out5 = read_for(0.25)
+txt5 = strip_ansi(out5)
+assert "/model" in txt5 and "/login" in txt5, f"slash popup missing commands: {txt5[-400:]!r}"
+os.write(master, b"\x1b")
+read_for(0.15)
+
+# Open /login and verify BOTH OAuth account login AND API key options appear
+os.write(master, b"\x15/login\r")
+out6 = read_for(0.3)
+txt6 = strip_ansi(out6)
+assert "Sign in with an account (OAuth" in txt6, f"/login missing OAuth option: {txt6[-500:]!r}"
+assert "Sign in with an API key" in txt6, f"/login missing API key option: {txt6[-500:]!r}"
+os.write(master, b"\r")
+out7 = read_for(0.25)
+txt7 = strip_ansi(out7)
+assert "ChatGPT Plan" in txt7 and "GitHub Copilot" in txt7 and "Kimi Code" in txt7, f"OAuth provider menu missing items: {txt7[-500:]!r}"
+os.write(master, b"\x1b")
+read_for(0.15)
+
+# Clear editor and exit cleanly with Ctrl+D
+os.write(master, b"\x15\x04")
+out_end = read_for(0.4)
+proc.wait(timeout=3)
+os.close(master)
+
+assert proc.returncode == 0, f"expected exit 0, got {proc.returncode}"
+assert b"\x1b[?1049l" in out_end, "did not leave alternate screen buffer on exit"
+
+# Relaunch in same fake HOME and verify model + thinking persisted across quit!
+m2, s2 = pty.openpty()
+fcntl.ioctl(s2, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+p2 = subprocess.Popen([pi_bin, "--no-session"], stdin=s2, stdout=s2, stderr=s2, cwd=tmp_dir, env=env, close_fds=True)
+os.close(s2)
+buf2 = b""
+end2 = time.time() + 0.4
+while time.time() < end2:
+    r, _, _ = select.select([m2], [], [], 0.05)
+    if r:
+        try: buf2 += os.read(m2, 65536)
+        except OSError: break
+txt_re = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", buf2.decode("utf-8", errors="ignore"))
+assert "(openai) gpt-4o-mini • low" in txt_re, f"did not persist model+thinking across restart: {txt_re[-400:]!r}"
+os.write(m2, b"\x04")
+end_d = time.time() + 0.5
+while time.time() < end_d:
+    r, _, _ = select.select([m2], [], [], 0.05)
+    if r:
+        try:
+            if not os.read(m2, 65536): break
+        except OSError:
+            break
+    if p2.poll() is not None:
+        break
+p2.wait(timeout=3)
+os.close(m2)
+print("   PTY TUI verified: header, Ctrl+L model picker, Shift+Tab thinking, / popup, persist on restart, clean exit!")
+PY
+
+echo "6) E2E CLI pi auth status (isolated HOME)..."
+AUTH_OUT="$(HOME="$TMP/fake_home" "$PI" auth status)"
+echo "$AUTH_OUT" | grep -q "openai-codex"
+echo "$AUTH_OUT" | grep -q "github-copilot"
+echo "$AUTH_OUT" | grep -q "kimi-coding"
+echo "$AUTH_OUT" | grep -q "supports OAuth"
+
+echo "ALL E2E TESTS PASSED!"

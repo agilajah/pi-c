@@ -1,0 +1,68 @@
+#ifndef PI_TOOLS_H
+#define PI_TOOLS_H
+
+#include "provider.h"
+#include "pi_ext.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <signal.h>
+
+typedef struct PiExtMeta {
+    char name[64];
+    char version[32];
+    char description[256];
+} PiExtMeta;
+
+typedef struct PiExtRuntime {
+    PiExtMeta exts[64];
+    size_t ext_count;
+
+    PiExtTool tools[64];
+    size_t tool_count;
+
+    PiExtCommand commands[64];
+    size_t command_count;
+
+    PiExtHooks hooks[64];
+    size_t hook_count;
+
+    PiExtContext ctx;
+    StrBuf system_notes;
+} PiExtRuntime;
+
+void pi_ext_runtime_init(PiExtRuntime *rt, const char *cwd, bool interactive);
+void pi_ext_runtime_free(PiExtRuntime *rt);
+void pi_ext_load_all(PiExtRuntime *rt);
+
+void pi_ext_fire_session_start(PiExtRuntime *rt);
+bool pi_ext_fire_before_turn(PiExtRuntime *rt, const char *prompt, char **reason_out, StrBuf *inject_out);
+bool pi_ext_fire_tool_call(PiExtRuntime *rt, const char *tool_name, const char *args_json, char **reason_out, StrBuf *inject_out);
+void pi_ext_fire_tool_result(PiExtRuntime *rt, const char *tool_name, const char *result_text, bool is_error);
+void pi_ext_fire_assistant_done(PiExtRuntime *rt, const char *text);
+
+const PiExtCommand *pi_ext_find_command(const PiExtRuntime *rt, const char *name);
+
+/* Built-in + extension tool registry */
+PiToolDef *pi_tools_build_defs(const PiExtRuntime *rt, size_t *out_count);
+void pi_tools_free_defs(PiToolDef *defs);
+
+/* Execute either a built-in tool or an extension tool. Returns heap string. */
+char *pi_tools_execute(
+    const char *cwd,
+    const PiExtRuntime *rt,
+    const char *tool_name,
+    const char *args_json,
+    volatile sig_atomic_t *abort_flag,
+    bool *is_error_out
+);
+
+/* Direct helpers for testing / CLI */
+char *pi_tool_read(const char *cwd, const char *args_json, bool *is_error);
+char *pi_tool_write(const char *cwd, const char *args_json, bool *is_error);
+char *pi_tool_edit(const char *cwd, const char *args_json, bool *is_error);
+char *pi_tool_bash(const char *cwd, const char *args_json, volatile sig_atomic_t *abort_flag, bool *is_error);
+char *pi_tool_grep(const char *cwd, const char *args_json, bool *is_error);
+char *pi_tool_find(const char *cwd, const char *args_json, bool *is_error);
+char *pi_tool_ls(const char *cwd, const char *args_json, bool *is_error);
+
+#endif /* PI_TOOLS_H */

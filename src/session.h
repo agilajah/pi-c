@@ -1,0 +1,40 @@
+#ifndef PI_SESSION_H
+#define PI_SESSION_H
+
+#include "provider.h"
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef struct PiSession {
+    char *path;
+    char *session_id;
+    char *cwd;
+    char *last_entry_id;
+    bool persistent;
+
+    PiMessage *messages;
+    size_t msg_count;
+    size_t msg_cap;
+
+    PiUsage total_usage;
+    int compactions;
+} PiSession;
+
+void pi_session_init(PiSession *s, const char *cwd, bool persistent);
+void pi_session_free(PiSession *s);
+
+/* Open/create a new JSONL session file in ~/.pi/c-sessions/<cwd-slug>/ */
+bool pi_session_create(PiSession *s, const char *model_id);
+bool pi_session_load(PiSession *s, const char *path);
+char *pi_session_find_latest(const char *cwd);
+char **pi_session_list(const char *cwd, size_t *out_count);
+void pi_session_free_list(char **list, size_t count);
+
+bool pi_session_append_msg(PiSession *s, const PiMessage *msg, const PiUsage *usage);
+bool pi_session_append_compaction(PiSession *s, const char *summary, size_t dropped_count);
+void pi_session_clear_messages(PiSession *s);
+
+/* Export a JSONL session file to a standalone HTML transcript */
+bool pi_session_export_html(const char *in_jsonl_path, const char *out_html_path, char *err_buf, size_t err_cap);
+
+#endif /* PI_SESSION_H */

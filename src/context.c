@@ -1,0 +1,169 @@
+#include "context.h"
+
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char *find_git_root(const char *cwd) {
+    char *home = pi_home_dir();
+    char *cur = pi_strdup(cwd ? cwd : ".");
+    bool inside_home = home && pi_starts_with(cur, home) && strcmp(cur, home) != 0;
+    for (int depth = 0; depth < 32; depth++) {
+        /* Never treat a dotfile repo at ~/.git as a project's git root */
+        if (inside_home && strcmp(cur, home) == 0) break;
+        char *git = pi_path_join(cur, ".git");
+        bool exists = pi_file_exists(git);
+        free(git);
+        if (exists) {
+            free(home);
+            return cur;
+        }
+        char *slash = strrchr(cur, '/');
+        if (!slash || slash == cur) break;
+        *slash = '\0';
+    }
+    free(home);
+    free(cur);
+    return NULL;
+}
+
+static void append_file_if_present(StrBuf *sb, const char *path, const char *label) {
+    size_t len = 0;
+    char *txt = pi_read_file(path, &len);
+    if (!txt || len == 0) { free(txt); return; }
+    if (len > 16384) len = 16384;
+    sb_printf(sb, "\n\n# Context from %s\n\n", label);
+    sb_putn(sb, txt, len);
+    free(txt);
+}
+
+static void scan_skills_dir(const char *dir, StrBuf *out) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char *sub = pi_path_join(dir, ent->d_name);
+        char *skill = pi_path_join(sub, "SKILL.md");
+        if (pi_file_exists(skill)) {
+            sb_printf(out, "- %s (%s)\n", ent->d_name, skill);
+        }
+        free(skill);
+        free(sub);
+    }
+    closedir(d);
+}
+
+void pi_context_list_skills(const char *cwd, StrBuf *out) {
+    char *local = pi_path_join(cwd, ".pi/skills");
+    scan_skills_dir(local, out);
+    free(local);
+    char *home = pi_home_dir();
+    char *global = pi_path_join(home, ".pi/skills");
+    scan_skills_dir(global, out);
+    free(global);
+    free(home);
+}
+
+char *pi_context_build_system_prompt(const char *cwd, const PiExtRuntime *rt) {
+    StrBuf sb;
+    sb_init(&sb);
+
+    sb_puts(&sb,
+        "You are pi-c, a minimal native C23 coding agent compiled with FTLC.\n"
+        "You help users inspect, edit, build, and debug code directly in their terminal.\n\n"
+        "Available built-in tools: read, write, edit, bash, grep, find, ls.\n"
+        "Guidelines:\n"
+        "- Read files before editing them; use edit for targeted unique replacements.\n"
+        "- Be concise, accurate, and verify changes with commands when helpful.\n"
+        "- You can extend yourself with compile-in C extensions: create a .c file in "
+        ".pi/c-extensions/<name>.c (using #include \"pi_ext.h\" and PI_EXTENSION(<name>)) "
+        "and run `pi rebuild` to recompile everything into one fast executable.\n"
+    );
+
+    sb_printf(&sb, "\nWorking directory: %s\n", cwd ? cwd : ".");
+
+    char *git_root = find_git_root(cwd);
+    char *check_dir = pi_strdup(cwd ? cwd : ".");
+    for (int depth = 0; depth < 32; depth++) {
+        const char *files[] = { ".pi/SYSTEM.md", "AGENTS.md", "CLAUDE.md", NULL };
+        for (int i = 0; files[i]; i++) {
+            char *p = pi_path_join(check_dir, files[i]);
+            if (pi_file_exists(p)) append_file_if_present(&sb, p, p);
+            free(p);
+        }
+        if (git_root && strcmp(check_dir, git_root) == 0) break;
+        if (!git_root && depth == 0) break;
+        char *slash = strrchr(check_dir, '/');
+        if (!slash || slash == check_dir) break;
+        *slash = '\0';
+    }
+    free(check_dir);
+    free(git_root);
+
+    StrBuf skills;
+    sb_init(&skills);
+    pi_context_list_skills(cwd, &skills);
+    if (skills.len > 0) {
+        sb_puts(&sb, "\n\n# Discovered Skills\n");
+        sb_puts(&sb, skills.data);
+    }
+    sb_free(&skills);
+
+    if (rt && rt->system_notes.len > 0) {
+        sb_puts(&sb, "\n\n# Extension Notes\n");
+        sb_puts(&sb, rt->system_notes.data);
+        sb_putc(&sb, '\n');
+    }
+
+    return sb_take(&sb);
+}
+
+static void attach_file(const char *cwd, const char *ref, StrBuf *out) {
+    char *full = pi_path_resolve(cwd, ref);
+    size_t len = 0;
+    char *content = pi_read_file(full, &len);
+    if (content) {
+        if (len > 32768) len = 32768;
+        sb_printf(out, "\n<file path=\"%s\">\n", ref);
+        sb_putn(out, content, len);
+        if (len > 0 && content[len - 1] != '\n') sb_putc(out, '\n');
+        sb_puts(out, "</file>\n");
+        free(content);
+    }
+    free(full);
+}
+
+char *pi_context_expand_at_files(const char *cwd, const char *prompt, const char *const *extra_files, size_t extra_count) {
+    StrBuf out;
+    sb_init(&out);
+    for (size_t i = 0; i < extra_count; i++) {
+        attach_file(cwd, extra_files[i], &out);
+    }
+    if (prompt) sb_puts(&out, prompt);
+    /* Also scan inline @path tokens referencing existing files */
+    if (prompt) {
+        const char *p = prompt;
+        while (*p) {
+            if (*p == '@' && (p == prompt || p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t')) {
+                const char *start = p + 1;
+                const char *end = start;
+                while (*end && *end != ' ' && *end != '\n' && *end != '\t' && *end != ',' && *end != ')') end++;
+                if (end > start) {
+                    char *ref = pi_strndup(start, (size_t)(end - start));
+                    char *full = pi_path_resolve(cwd, ref);
+                    if (pi_file_exists(full) && !pi_is_dir(full)) {
+                        attach_file(cwd, ref, &out);
+                    }
+                    free(full);
+                    free(ref);
+                }
+                p = end;
+                continue;
+            }
+            p++;
+        }
+    }
+    return sb_take(&out);
+}

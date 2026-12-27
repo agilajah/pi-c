@@ -1,0 +1,54 @@
+#ifndef PI_SCREEN_H
+#define PI_SCREEN_H
+
+#include "str.h"
+#include <stdbool.h>
+#include <stddef.h>
+
+/* Truecolor palette matching earendil-works/pi interactive-mode */
+#define PI_BG_USER     "\x1b[48;2;43;45;58m"
+#define PI_BG_TOOL_OK  "\x1b[48;2;28;41;33m"
+#define PI_BG_TOOL_ERR "\x1b[48;2;48;26;29m"
+#define PI_BG_MODAL    "\x1b[48;2;26;28;36m"
+#define PI_BG_SEL      "\x1b[48;2;54;62;88m"
+
+#define PI_FG_TEXT     "\x1b[38;2;230;234;242m"
+#define PI_FG_DIM      "\x1b[38;2;128;134;148m"
+#define PI_FG_AMBER    "\x1b[38;2;229;192;123m"
+#define PI_FG_CYAN     "\x1b[38;2;110;200;220m"
+#define PI_FG_GREEN    "\x1b[38;2;130;210;145m"
+#define PI_FG_RED      "\x1b[38;2;235;115;115m"
+#define PI_FG_PURPLE   "\x1b[38;2;180;123;224m"
+#define PI_FG_BLUE     "\x1b[38;2;91;143;217m"
+#define PI_FG_BORDER   "\x1b[38;2;86;92;110m"
+#define PI_RST         "\x1b[0m"
+
+typedef struct PiScreen {
+    int rows;
+    int cols;
+    bool alt_active;
+    bool raw_active;
+    char **lines;
+    size_t line_count;
+    size_t line_cap;
+} PiScreen;
+
+bool pi_screen_enter(PiScreen *sc);
+void pi_screen_leave(PiScreen *sc);
+void pi_screen_refresh_size(PiScreen *sc);
+
+/* Frame builder: push styled rows, then flush atomically with sync output */
+void pi_screen_begin(PiScreen *sc);
+void pi_screen_push_line(PiScreen *sc, const char *line);
+void pi_screen_flush(const PiScreen *sc, int cursor_row, int cursor_col, bool show_cursor);
+
+/* UTF-8 / ANSI helpers */
+size_t pi_utf8_display_width(const char *s);
+void pi_append_padded_line(StrBuf *dst, const char *text, const char *bg_ansi, int width, int pad_x);
+void pi_append_repeat(StrBuf *dst, const char *utf8_ch, int count);
+
+/* Wrap plain text into display lines of at most max_width columns */
+char **pi_wrap_text(const char *text, int max_width, size_t *out_count);
+void pi_free_wrapped(char **lines, size_t count);
+
+#endif /* PI_SCREEN_H */

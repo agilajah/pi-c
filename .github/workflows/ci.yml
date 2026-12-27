@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ftlc:
+    name: Build & Test (FTLC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FTLC
+        run: |
+          curl -fsSL https://ftlc.sh | bash
+          echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
+
+      - name: Show FTLC version
+        run: ftlc --version
+
+      - name: Build with FTLC
+        run: make clean && make
+
+      - name: Run unit, E2E, and PTY tests
+        run: make test
+
+  cc-warnings:
+    name: Portability Check (gcc -Wall -Wextra)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile with gcc -std=c11 -Wall -Wextra
+        run: make check-clang

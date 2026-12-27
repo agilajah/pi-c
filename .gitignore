@@ -1,0 +1,13 @@
+# Compiled binaries & build artifacts
+/pi
+/pi.new
+/tests/test_main
+/src/ext_registry.inc
+*.o
+*.new
+pi-session.html
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo

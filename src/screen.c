@@ -1,0 +1,235 @@
+#include "screen.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+
+static struct termios g_saved_tio;
+static bool g_have_saved_tio = false;
+
+static void write_all(const char *s, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(STDOUT_FILENO, s + off, len - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+}
+
+void pi_screen_refresh_size(PiScreen *sc) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 10 && ws.ws_row > 5) {
+        sc->cols = (int)ws.ws_col;
+        sc->rows = (int)ws.ws_row;
+    } else {
+        if (sc->cols <= 0) sc->cols = 80;
+        if (sc->rows <= 0) sc->rows = 24;
+    }
+}
+
+bool pi_screen_enter(PiScreen *sc) {
+    memset(sc, 0, sizeof(*sc));
+    pi_screen_refresh_size(sc);
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return false;
+
+    if (tcgetattr(STDIN_FILENO, &g_saved_tio) != 0) return false;
+    g_have_saved_tio = true;
+
+    struct termios raw = g_saved_tio;
+    raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_iflag &= (tcflag_t)~(IXON | ICRNL | BRKINT | INPCK | ISTRIP);
+    raw.c_oflag &= (tcflag_t)~(OPOST);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return false;
+    sc->raw_active = true;
+
+    /* Alternate screen + bracketed paste + hide cursor during draw */
+    const char *seq = "\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J\x1b[H";
+    write_all(seq, strlen(seq));
+    sc->alt_active = true;
+    return true;
+}
+
+void pi_screen_leave(PiScreen *sc) {
+    if (!sc) return;
+    for (size_t i = 0; i < sc->line_count; i++) free(sc->lines[i]);
+    free(sc->lines);
+    sc->lines = NULL;
+    sc->line_count = 0;
+    sc->line_cap = 0;
+
+    if (sc->alt_active) {
+        const char *seq = "\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1049l";
+        write_all(seq, strlen(seq));
+        sc->alt_active = false;
+    }
+    if (sc->raw_active && g_have_saved_tio) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_saved_tio);
+        sc->raw_active = false;
+    }
+}
+
+void pi_screen_begin(PiScreen *sc) {
+    for (size_t i = 0; i < sc->line_count; i++) free(sc->lines[i]);
+    sc->line_count = 0;
+}
+
+void pi_screen_push_line(PiScreen *sc, const char *line) {
+    if (sc->line_count == sc->line_cap) {
+        size_t ncap = sc->line_cap ? sc->line_cap * 2 : 64;
+        char **nl = (char **)realloc(sc->lines, ncap * sizeof(char *));
+        if (!nl) return;
+        sc->lines = nl;
+        sc->line_cap = ncap;
+    }
+    sc->lines[sc->line_count++] = pi_strdup(line ? line : "");
+}
+
+void pi_screen_flush(const PiScreen *sc, int cursor_row, int cursor_col, bool show_cursor) {
+    StrBuf frame;
+    sb_init(&frame);
+    sb_puts(&frame, "\x1b[?2026h\x1b[?25l\x1b[H");
+    int max_rows = sc->rows > 0 ? sc->rows : 24;
+    for (int r = 0; r < max_rows; r++) {
+        if (r > 0) sb_puts(&frame, "\r\n");
+        sb_puts(&frame, "\x1b[0m");
+        if ((size_t)r < sc->line_count && sc->lines[r]) {
+            sb_puts(&frame, sc->lines[r]);
+        }
+        sb_puts(&frame, "\x1b[K");
+    }
+    if (show_cursor) {
+        int cr = cursor_row < 1 ? 1 : (cursor_row > max_rows ? max_rows : cursor_row);
+        int cc = cursor_col < 1 ? 1 : (cursor_col > sc->cols ? sc->cols : cursor_col);
+        sb_printf(&frame, "\x1b[%d;%dH\x1b[?25h", cr, cc);
+    }
+    sb_puts(&frame, "\x1b[?2026l");
+    write_all(frame.data, frame.len);
+    sb_free(&frame);
+}
+
+size_t pi_utf8_display_width(const char *s) {
+    if (!s) return 0;
+    size_t w = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (*p == 0x1b && p[1] == '[') {
+            p += 2;
+            while (*p && !(*p >= 0x40 && *p <= 0x7E)) p++;
+            if (*p) p++;
+            continue;
+        }
+        if (*p < 0x80) {
+            if (*p >= 32) w++;
+            p++;
+        } else if ((*p & 0xE0) == 0xC0) {
+            w++;
+            p += (p[1] ? 2 : 1);
+        } else if ((*p & 0xF0) == 0xE0) {
+            w++;
+            p += (p[1] && p[2] ? 3 : 1);
+        } else if ((*p & 0xF8) == 0xF0) {
+            w++;
+            p += (p[1] && p[2] && p[3] ? 4 : 1);
+        } else {
+            p++;
+        }
+    }
+    return w;
+}
+
+void pi_append_repeat(StrBuf *dst, const char *utf8_ch, int count) {
+    for (int i = 0; i < count; i++) sb_puts(dst, utf8_ch);
+}
+
+void pi_append_padded_line(StrBuf *dst, const char *text, const char *bg_ansi, int width, int pad_x) {
+    if (bg_ansi) sb_puts(dst, bg_ansi);
+    for (int i = 0; i < pad_x; i++) sb_putc(dst, ' ');
+    if (text) sb_puts(dst, text);
+    int used = pad_x + (int)pi_utf8_display_width(text ? text : "");
+    if (bg_ansi) sb_puts(dst, bg_ansi);
+    while (used < width) {
+        sb_putc(dst, ' ');
+        used++;
+    }
+    sb_puts(dst, PI_RST);
+}
+
+static void push_wrap_line(char ***arr, size_t *count, size_t *cap, const char *s, size_t len) {
+    if (*count == *cap) {
+        size_t ncap = *cap ? (*cap * 2) : 16;
+        char **na = (char **)realloc(*arr, ncap * sizeof(char *));
+        if (!na) return;
+        *arr = na;
+        *cap = ncap;
+    }
+    (*arr)[(*count)++] = pi_strndup(s, len);
+}
+
+char **pi_wrap_text(const char *text, int max_width, size_t *out_count) {
+    if (max_width < 8) max_width = 8;
+    char **lines = NULL;
+    size_t count = 0, cap = 0;
+    if (!text || !text[0]) {
+        push_wrap_line(&lines, &count, &cap, "", 0);
+        if (out_count) *out_count = count;
+        return lines;
+    }
+
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        const char *end = nl ? nl : (p + strlen(p));
+        size_t seg_len = (size_t)(end - p);
+        if (seg_len > 0 && p[seg_len - 1] == '\r') seg_len--;
+
+        if (seg_len == 0) {
+            push_wrap_line(&lines, &count, &cap, "", 0);
+        } else {
+            size_t off = 0;
+            while (off < seg_len) {
+                /* Skip ANSI codes when measuring column width */
+                size_t i = off;
+                int cols = 0;
+                size_t last_space = (size_t)-1;
+                while (i < seg_len && cols < max_width) {
+                    if ((unsigned char)p[i] == 0x1b && i + 1 < seg_len && p[i + 1] == '[') {
+                        i += 2;
+                        while (i < seg_len && !((unsigned char)p[i] >= 0x40 && (unsigned char)p[i] <= 0x7E)) i++;
+                        if (i < seg_len) i++;
+                        continue;
+                    }
+                    if (p[i] == ' ') last_space = i;
+                    unsigned char c = (unsigned char)p[i];
+                    if (c < 0x80) i++;
+                    else if ((c & 0xE0) == 0xC0) i += (i + 1 < seg_len ? 2 : 1);
+                    else if ((c & 0xF0) == 0xE0) i += (i + 2 < seg_len ? 3 : 1);
+                    else if ((c & 0xF8) == 0xF0) i += (i + 3 < seg_len ? 4 : 1);
+                    else i++;
+                    cols++;
+                }
+                if (i < seg_len && last_space != (size_t)-1 && last_space > off) {
+                    push_wrap_line(&lines, &count, &cap, p + off, last_space - off);
+                    off = last_space + 1;
+                } else {
+                    push_wrap_line(&lines, &count, &cap, p + off, i - off);
+                    off = i;
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (out_count) *out_count = count;
+    return lines;
+}
+
+void pi_free_wrapped(char **lines, size_t count) {
+    if (!lines) return;
+    for (size_t i = 0; i < count; i++) free(lines[i]);
+    free(lines);
+}
