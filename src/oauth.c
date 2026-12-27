@@ -390,7 +390,8 @@ static char *wait_localhost_callback(int port, const PiOAuthCallbacks *cbs, int 
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
                 "<html><body style='font-family:sans-serif;background:#111;color:#eee;padding:40px;text-align:center'>"
                 "<h2>Signed in to pi-c</h2><p>You can close this browser tab and return to your terminal.</p></body></html>";
-            (void)write(cfd, html, strlen(html));
+            ssize_t wr = write(cfd, html, strlen(html));
+            (void)wr;
         }
         close(cfd);
         if (code && code[0]) break;

@@ -12,7 +12,7 @@ EXT_SRCS := $(wildcard ext/*.c)
 
 CFLAGS := -Iinclude -Isrc -DPI_SRC_DIR=\"$(SRC_DIR)\"
 ifneq ($(findstring ftlc,$(CC)),ftlc)
-CFLAGS += -std=c11 -O2 -Wall -Wextra
+CFLAGS += -std=c11 -O2 -Wall -Wextra -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE
 endif
 
 PREFIX ?= $(HOME)/.local
@@ -38,7 +38,7 @@ test: pi
 	./tests/test_e2e.sh
 
 check-clang: src/ext_registry.inc
-	cc -std=c11 -O2 -Wall -Wextra -Iinclude -Isrc -DPI_SRC_DIR=\"$(SRC_DIR)\" -o /tmp/pi_clang_check $(CORE_SRCS) $(EXT_SRCS)
+	cc -std=c11 -O2 -Wall -Wextra -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Iinclude -Isrc -DPI_SRC_DIR=\"$(SRC_DIR)\" -o /tmp/pi_clang_check $(CORE_SRCS) $(EXT_SRCS)
 	rm -f /tmp/pi_clang_check
 
 bench: pi

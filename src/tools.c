@@ -274,7 +274,7 @@ char *pi_tool_bash(const char *cwd, const char *args_json, volatile sig_atomic_t
     }
     if (pid == 0) {
         setpgid(0, 0);
-        if (cwd && cwd[0]) (void)chdir(cwd);
+        if (cwd && cwd[0]) { int cr = chdir(cwd); (void)cr; }
         dup2(fds[1], STDOUT_FILENO);
         dup2(fds[1], STDERR_FILENO);
         close(fds[0]);
