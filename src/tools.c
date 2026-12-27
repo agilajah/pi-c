@@ -152,6 +152,46 @@ char *pi_tool_write(const char *cwd, const char *args_json, bool *is_error) {
 }
 
 /* ---------- edit ---------- */
+static char *apply_single_edit(char *content, size_t len, const char *old_text, const char *new_text, size_t *new_len_out, int *line_out, char **err_out) {
+    if (!old_text || !old_text[0]) {
+        *err_out = pi_strdup("'old_text' must not be empty");
+        return NULL;
+    }
+    size_t old_len = strlen(old_text);
+    size_t matches = 0;
+    const char *first_match = NULL;
+    const char *scan = content;
+    while ((scan = strstr(scan, old_text)) != NULL) {
+        if (!first_match) first_match = scan;
+        matches++;
+        scan += old_len;
+    }
+    if (matches == 0) {
+        *err_out = pi_strdup("edit failed: old_text not found in file");
+        return NULL;
+    }
+    if (matches > 1) {
+        StrBuf e; sb_init(&e);
+        sb_printf(&e, "edit failed: old_text matched %zu times (must be unique; add more context)", matches);
+        *err_out = sb_take(&e);
+        return NULL;
+    }
+    size_t prefix_len = (size_t)(first_match - content);
+    size_t rep_len = strlen(new_text);
+    if (line_out) {
+        int start_line = 1;
+        for (size_t i = 0; i < prefix_len; i++) if (content[i] == '\n') start_line++;
+        *line_out = start_line;
+    }
+    StrBuf updated;
+    sb_init(&updated);
+    sb_putn(&updated, content, prefix_len);
+    sb_putn(&updated, new_text, rep_len);
+    sb_putn(&updated, first_match + old_len, len - prefix_len - old_len);
+    if (new_len_out) *new_len_out = updated.len;
+    return sb_take(&updated);
+}
+
 char *pi_tool_edit(const char *cwd, const char *args_json, bool *is_error) {
     if (is_error) *is_error = false;
     char jerr[128];
@@ -159,20 +199,71 @@ char *pi_tool_edit(const char *cwd, const char *args_json, bool *is_error) {
     if (!args) { if (is_error) *is_error = true; return pi_strdup(jerr); }
 
     const char *raw_path = json_get_str(args, "path", NULL);
+    if (!raw_path || !raw_path[0]) {
+        json_free(args);
+        if (is_error) *is_error = true;
+        return pi_strdup("missing required parameter 'path'");
+    }
+
+    JsonVal *edits_arr = json_obj_get(args, "edits");
+    if (edits_arr && edits_arr->type == JSON_ARR && json_arr_len(edits_arr) > 0) {
+        char *full = pi_path_resolve(cwd, raw_path);
+        size_t len = 0;
+        char *content = pi_read_file(full, &len);
+        if (!content) {
+            char *r = err_str("cannot read file '%s'", full);
+            free(full);
+            json_free(args);
+            if (is_error) *is_error = true;
+            return r;
+        }
+        size_t count = json_arr_len(edits_arr);
+        for (size_t i = 0; i < count; i++) {
+            JsonVal *it = json_arr_get(edits_arr, i);
+            const char *ot = json_get_str(it, "old_text", NULL);
+            if (!ot) ot = json_get_str(it, "oldText", NULL);
+            const char *nt = json_get_str(it, "new_text", NULL);
+            if (!nt) nt = json_get_str(it, "newText", NULL);
+            if (!ot || !nt) {
+                free(content); free(full); json_free(args);
+                if (is_error) *is_error = true;
+                return pi_strdup("each entry in 'edits' requires oldText/old_text and newText/new_text");
+            }
+            char *err = NULL;
+            size_t next_len = 0;
+            char *next = apply_single_edit(content, len, ot, nt, &next_len, NULL, &err);
+            free(content);
+            if (!next) {
+                free(full); json_free(args);
+                if (is_error) *is_error = true;
+                return err;
+            }
+            content = next;
+            len = next_len;
+        }
+        bool ok = pi_write_file(full, content, len);
+        free(content);
+        StrBuf out; sb_init(&out);
+        if (!ok) {
+            if (is_error) *is_error = true;
+            sb_printf(&out, "failed to write updated file %s", full);
+        } else {
+            sb_printf(&out, "Applied %zu edit%s to %s", count, count == 1 ? "" : "s", full);
+        }
+        free(full);
+        json_free(args);
+        return sb_take(&out);
+    }
+
     const char *old_text = json_get_str(args, "old_text", NULL);
     if (!old_text) old_text = json_get_str(args, "oldText", NULL);
     const char *new_text = json_get_str(args, "new_text", NULL);
     if (!new_text) new_text = json_get_str(args, "newText", NULL);
 
-    if (!raw_path || !raw_path[0] || !old_text || !new_text) {
+    if (!old_text || !new_text) {
         json_free(args);
         if (is_error) *is_error = true;
         return pi_strdup("missing required parameters 'path', 'old_text', 'new_text'");
-    }
-    if (!old_text[0]) {
-        json_free(args);
-        if (is_error) *is_error = true;
-        return pi_strdup("'old_text' must not be empty");
     }
 
     char *full = pi_path_resolve(cwd, raw_path);
@@ -186,43 +277,20 @@ char *pi_tool_edit(const char *cwd, const char *args_json, bool *is_error) {
         return r;
     }
 
-    size_t old_len = strlen(old_text);
-    size_t matches = 0;
-    const char *first_match = NULL;
-    const char *scan = content;
-    while ((scan = strstr(scan, old_text)) != NULL) {
-        if (!first_match) first_match = scan;
-        matches++;
-        scan += old_len;
-    }
-
-    if (matches == 0) {
-        free(content); free(full); json_free(args);
-        if (is_error) *is_error = true;
-        return pi_strdup("edit failed: old_text not found in file");
-    }
-    if (matches > 1) {
-        free(content); free(full); json_free(args);
-        if (is_error) *is_error = true;
-        StrBuf e; sb_init(&e);
-        sb_printf(&e, "edit failed: old_text matched %zu times (must be unique; add more context)", matches);
-        return sb_take(&e);
-    }
-
-    size_t prefix_len = (size_t)(first_match - content);
-    size_t new_len = strlen(new_text);
     int start_line = 1;
-    for (size_t i = 0; i < prefix_len; i++) if (content[i] == '\n') start_line++;
-
-    StrBuf updated;
-    sb_init(&updated);
-    sb_putn(&updated, content, prefix_len);
-    sb_putn(&updated, new_text, new_len);
-    sb_putn(&updated, first_match + old_len, len - prefix_len - old_len);
-
-    bool ok = pi_write_file(full, updated.data, updated.len);
-    sb_free(&updated);
+    char *err = NULL;
+    size_t updated_len = 0;
+    char *updated = apply_single_edit(content, len, old_text, new_text, &updated_len, &start_line, &err);
     free(content);
+    if (!updated) {
+        free(full);
+        json_free(args);
+        if (is_error) *is_error = true;
+        return err;
+    }
+
+    bool ok = pi_write_file(full, updated, updated_len);
+    free(updated);
 
     StrBuf out;
     sb_init(&out);
@@ -238,115 +306,20 @@ char *pi_tool_edit(const char *cwd, const char *args_json, bool *is_error) {
 }
 
 /* ---------- bash ---------- */
-char *pi_tool_bash(const char *cwd, const char *args_json, volatile sig_atomic_t *abort_flag, bool *is_error) {
-    if (is_error) *is_error = false;
-    char jerr[128];
-    JsonVal *args = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
-    if (!args) { if (is_error) *is_error = true; return pi_strdup(jerr); }
-
-    const char *command = json_get_str(args, "command", NULL);
-    int timeout_ms = (int)json_get_num(args, "timeout_ms", 30000);
-    if (timeout_ms < 500) timeout_ms = 500;
-    if (timeout_ms > 300000) timeout_ms = 300000;
-
-    if (!command || !command[0]) {
-        json_free(args);
-        if (is_error) *is_error = true;
-        return pi_strdup("missing required parameter 'command'");
-    }
-
-    char *cmd_copy = pi_strdup(command);
-    json_free(args);
-
-    int fds[2];
-    if (pipe(fds) != 0) {
-        free(cmd_copy);
-        if (is_error) *is_error = true;
-        return pi_strdup("pipe() failed");
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(fds[0]); close(fds[1]);
-        free(cmd_copy);
-        if (is_error) *is_error = true;
-        return pi_strdup("fork() failed");
-    }
-    if (pid == 0) {
-        setpgid(0, 0);
-        if (cwd && cwd[0]) { int cr = chdir(cwd); (void)cr; }
-        dup2(fds[1], STDOUT_FILENO);
-        dup2(fds[1], STDERR_FILENO);
-        close(fds[0]);
-        close(fds[1]);
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            close(devnull);
-        }
-        execl("/bin/sh", "sh", "-c", cmd_copy, (char *)NULL);
-        _exit(127);
-    }
-
-    free(cmd_copy);
-    close(fds[1]);
-    fcntl(fds[0], F_SETFL, O_NONBLOCK);
-
-    StrBuf cap;
-    sb_init(&cap);
-    int64_t deadline = pi_now_ms() + timeout_ms;
-    bool timed_out = false;
-    bool aborted = false;
-    char buf[4096];
-
-    for (;;) {
-        if (abort_flag && *abort_flag) {
-            kill(-pid, SIGKILL);
-            aborted = true;
-            break;
-        }
-        if (pi_now_ms() >= deadline) {
-            kill(-pid, SIGKILL);
-            timed_out = true;
-            break;
-        }
-        struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, 50);
-        pi_fire_poll_tick();
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
-            ssize_t n;
-            bool eof = false;
-            while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
-                sb_putn(&cap, buf, (size_t)n);
-            }
-            if (n == 0) eof = true;
-            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) eof = true;
-            if (eof) break;
-        }
-    }
-    close(fds[0]);
-
-    int wstatus = 0;
-    waitpid(pid, &wstatus, 0);
-    int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
-
+static char *format_bash_output(StrBuf *cap, bool timed_out, bool aborted, int exit_code, int timeout_ms, bool *is_error) {
     const size_t max_out = 30 * 1024;
     StrBuf out;
     sb_init(&out);
-    if (cap.len > max_out) {
+    if (cap->len > max_out) {
         size_t head = 4096;
         size_t tail = max_out - head;
-        sb_putn(&out, cap.data, head);
-        sb_printf(&out, "\n... (truncated %zu bytes) ...\n", cap.len - max_out);
-        sb_putn(&out, cap.data + cap.len - tail, tail);
-    } else if (cap.len > 0) {
-        sb_putn(&out, cap.data, cap.len);
+        sb_putn(&out, cap->data, head);
+        sb_printf(&out, "\n... (truncated %zu bytes) ...\n", cap->len - max_out);
+        sb_putn(&out, cap->data + cap->len - tail, tail);
+    } else if (cap->len > 0) {
+        sb_putn(&out, cap->data, cap->len);
     }
-    sb_free(&cap);
+    sb_free(cap);
 
     if (timed_out) {
         sb_printf(&out, "\n[timed out after %d ms]", timeout_ms);
@@ -361,6 +334,222 @@ char *pi_tool_bash(const char *cwd, const char *args_json, volatile sig_atomic_t
         sb_puts(&out, "(no output)");
     }
     return sb_take(&out);
+}
+
+static bool parse_bash_args(const char *args_json, char **cmd_out, int *timeout_out, char **err_out) {
+    *cmd_out = NULL;
+    *timeout_out = 30000;
+    *err_out = NULL;
+    char jerr[128];
+    JsonVal *args = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
+    if (!args) {
+        *err_out = pi_strdup(jerr);
+        return false;
+    }
+    const char *command = json_get_str(args, "command", NULL);
+    int timeout_ms = (int)json_get_num(args, "timeout_ms", 30000);
+    if (timeout_ms < 500) timeout_ms = 500;
+    if (timeout_ms > 300000) timeout_ms = 300000;
+    *timeout_out = timeout_ms;
+    if (!command || !command[0]) {
+        json_free(args);
+        *err_out = pi_strdup("missing required parameter 'command'");
+        return false;
+    }
+    *cmd_out = pi_strdup(command);
+    json_free(args);
+    return true;
+}
+
+typedef struct BashProc {
+    size_t job_idx;
+    pid_t pid;
+    int fd;
+    int64_t t0;
+    int64_t deadline;
+    int timeout_ms;
+    bool timed_out;
+    bool aborted;
+    StrBuf cap;
+} BashProc;
+
+#define MAX_CONCURRENT_BASH 16
+
+static bool spawn_bash_proc(const char *cwd, size_t job_idx, char *cmd, int timeout_ms, BashProc *p, char **err_out) {
+    int fds[2];
+    if (pipe(fds) != 0) {
+        if (err_out) *err_out = pi_strdup("pipe() failed");
+        return false;
+    }
+    /* Prevent sibling children from inheriting each other's pipe FDs. */
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        if (err_out) *err_out = pi_strdup("fork() failed");
+        return false;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        if (cwd && cwd[0]) { int cr = chdir(cwd); (void)cr; }
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            close(devnull);
+        }
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+
+    close(fds[1]);
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    memset(p, 0, sizeof(*p));
+    p->job_idx = job_idx;
+    p->pid = pid;
+    p->fd = fds[0];
+    p->t0 = pi_now_ms();
+    p->timeout_ms = timeout_ms;
+    p->deadline = p->t0 + timeout_ms;
+    sb_init(&p->cap);
+    return true;
+}
+
+static void finish_bash_proc(BashProc *p, PiBashJob *job) {
+    close(p->fd);
+    p->fd = -1;
+    int wstatus = 0;
+    waitpid(p->pid, &wstatus, 0);
+    int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+    job->is_error = false;
+    job->result = format_bash_output(&p->cap, p->timed_out, p->aborted, exit_code, p->timeout_ms, &job->is_error);
+    job->elapsed_ms = pi_now_ms() - p->t0;
+}
+
+void pi_tool_bash_batch(
+    const char *cwd,
+    PiBashJob *jobs,
+    size_t count,
+    volatile sig_atomic_t *abort_flag
+) {
+    if (!jobs || count == 0) return;
+
+    char **cmds = (char **)calloc(count, sizeof(char *));
+    int *timeouts = (int *)calloc(count, sizeof(int));
+    bool *pending = (bool *)calloc(count, sizeof(bool));
+    size_t remaining = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        jobs[i].result = NULL;
+        jobs[i].is_error = false;
+        jobs[i].elapsed_ms = 0;
+        char *err = NULL;
+        if (!parse_bash_args(jobs[i].args_json, &cmds[i], &timeouts[i], &err)) {
+            jobs[i].is_error = true;
+            jobs[i].result = err;
+        } else {
+            pending[i] = true;
+            remaining++;
+        }
+    }
+
+    BashProc active[MAX_CONCURRENT_BASH];
+    size_t active_count = 0;
+    size_t next_idx = 0;
+    char buf[8192];
+
+    while (remaining > 0 || active_count > 0) {
+        while (active_count < MAX_CONCURRENT_BASH && next_idx < count) {
+            size_t ji = next_idx++;
+            if (!pending[ji]) continue;
+            pending[ji] = false;
+            remaining--;
+            if (abort_flag && *abort_flag) {
+                jobs[ji].is_error = true;
+                jobs[ji].result = pi_strdup("\n[aborted]");
+                free(cmds[ji]);
+                cmds[ji] = NULL;
+                continue;
+            }
+            char *err = NULL;
+            if (!spawn_bash_proc(cwd, ji, cmds[ji], timeouts[ji], &active[active_count], &err)) {
+                jobs[ji].is_error = true;
+                jobs[ji].result = err;
+            } else {
+                active_count++;
+            }
+            free(cmds[ji]);
+            cmds[ji] = NULL;
+        }
+
+        if (active_count == 0) break;
+
+        struct pollfd pfds[MAX_CONCURRENT_BASH];
+        for (size_t i = 0; i < active_count; i++) {
+            pfds[i].fd = active[i].fd;
+            pfds[i].events = POLLIN;
+            pfds[i].revents = 0;
+        }
+
+        int pr = poll(pfds, (nfds_t)active_count, 20);
+        pi_fire_poll_tick();
+        if (pr < 0 && errno == EINTR) continue;
+
+        int64_t now = pi_now_ms();
+        bool global_abort = (abort_flag && *abort_flag);
+
+        size_t i = 0;
+        while (i < active_count) {
+            bool done = false;
+            if (global_abort) {
+                kill(-active[i].pid, SIGKILL);
+                active[i].aborted = true;
+                done = true;
+            } else if (now >= active[i].deadline) {
+                kill(-active[i].pid, SIGKILL);
+                active[i].timed_out = true;
+                done = true;
+            } else if (pr > 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+                ssize_t n;
+                bool eof = false;
+                while ((n = read(active[i].fd, buf, sizeof(buf))) > 0) {
+                    sb_putn(&active[i].cap, buf, (size_t)n);
+                }
+                if (n == 0) eof = true;
+                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) eof = true;
+                if (eof) done = true;
+            }
+
+            if (done) {
+                finish_bash_proc(&active[i], &jobs[active[i].job_idx]);
+                active_count--;
+                if (i < active_count) {
+                    active[i] = active[active_count];
+                    pfds[i] = pfds[active_count];
+                }
+            } else {
+                i++;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < count; i++) free(cmds[i]);
+    free(cmds);
+    free(timeouts);
+    free(pending);
+}
+
+char *pi_tool_bash(const char *cwd, const char *args_json, volatile sig_atomic_t *abort_flag, bool *is_error) {
+    PiBashJob job = { .args_json = args_json, .result = NULL, .is_error = false, .elapsed_ms = 0 };
+    pi_tool_bash_batch(cwd, &job, 1, abort_flag);
+    if (is_error) *is_error = job.is_error;
+    return job.result ? job.result : pi_strdup("(no output)");
 }
 
 /* ---------- grep ---------- */
@@ -569,8 +758,8 @@ static const PiToolDef kBuiltinTools[] = {
     },
     {
         "edit",
-        "Replace an exact unique substring in a file.",
-        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to file\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact unique text to replace\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}"
+        "Replace exact unique substring(s) in a file (single old_text/new_text or 'edits' array).",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to file\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact unique text to replace\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text\"},\"edits\":{\"type\":\"array\",\"description\":\"Batch of {oldText,newText} edits applied sequentially\",\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}}}}},\"required\":[\"path\"]}"
     },
     {
         "bash",
@@ -591,6 +780,16 @@ static const PiToolDef kBuiltinTools[] = {
         "ls",
         "List directory contents sorted alphabetically.",
         "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory to list\"}}}"
+    },
+    {
+        "codemode",
+        "Run JavaScript in a sandboxed QuickJS-ng VM with async tools.<name>(args), console.log(), store(k,v), load(k), api().",
+        "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript async function body\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in ms (default 30000)\"}},\"required\":[\"code\"]}"
+    },
+    {
+        "subagent",
+        "Delegate a task (or parallel 'tasks' array) to isolated child agent(s) with fresh context.",
+        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 8 subagents in parallel\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
     }
 };
 

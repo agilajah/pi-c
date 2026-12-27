@@ -3,8 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FTLC="${HOME}/.ftlc/bin/ftlc"
-CORE_SRCS=(src/str.c src/json.c src/http.c src/settings.c src/oauth.c src/screen.c src/provider.c src/tools.c src/ext.c src/session.c src/context.c src/agent.c src/rebuild.c src/tui.c src/modes.c src/main.c)
+CORE_SRCS=(src/str.c src/json.c src/http.c src/settings.c src/oauth.c src/screen.c src/provider.c src/tools.c src/ext.c src/session.c src/context.c src/codemode.c src/mcp.c src/goal.c src/subagent.c src/agent.c src/rebuild.c src/tui.c src/modes.c src/main.c)
 EXT_SRCS=(ext/*.c)
+QJS_SRC="vendor/quickjs/quickjs-amalgam.c"
 
 TMP="$(mktemp -d /tmp/pi_bench_XXXXXX)"
 SERVER_PID=""
@@ -17,14 +18,15 @@ trap cleanup EXIT
 cd "$ROOT"
 ./scripts/gen_ext_registry.sh src/ext_registry.inc "${EXT_SRCS[@]}"
 
-echo "=== Build time ==="
-python3 - "$FTLC" "$ROOT" "$TMP" "${CORE_SRCS[@]}" -- "${EXT_SRCS[@]}" <<'PY'
+echo "=== Build time (including QuickJS-ng) ==="
+python3 - "$FTLC" "$ROOT" "$TMP" "$QJS_SRC" "${CORE_SRCS[@]}" -- "${EXT_SRCS[@]}" <<'PY'
 import subprocess, time, sys, os
 
 ftlc = sys.argv[1]
 root = sys.argv[2]
 tmp = sys.argv[3]
-rest = sys.argv[4:]
+qjs = sys.argv[4]
+rest = sys.argv[5:]
 sep = rest.index("--")
 srcs = rest[:sep] + rest[sep+1:]
 
@@ -35,8 +37,8 @@ def bench(name, cmd, out):
     sz = os.path.getsize(out) / 1024
     print(f"  {name:<16} {ms:7.1f} ms   binary: {sz:6.1f} KB")
 
-bench("ftlc", [ftlc, "-Iinclude", "-Isrc", f'-DPI_SRC_DIR="{root}"', "-o", f"{tmp}/pi_ftlc"] + srcs, f"{tmp}/pi_ftlc")
-bench("clang -O3", ["cc", "-std=c11", "-O3", "-Iinclude", "-Isrc", f'-DPI_SRC_DIR="{root}"', "-o", f"{tmp}/pi_clang"] + srcs, f"{tmp}/pi_clang")
+bench("ftlc", [ftlc, "-Iinclude", "-Isrc", "-Ivendor/quickjs", f'-DPI_SRC_DIR="{root}"', "-o", f"{tmp}/pi_ftlc"] + srcs + [qjs], f"{tmp}/pi_ftlc")
+bench("clang -O3", ["cc", "-std=c11", "-O3", "-w", "-D_POSIX_C_SOURCE=200809L", "-D_DEFAULT_SOURCE", "-D_DARWIN_C_SOURCE", "-Iinclude", "-Isrc", "-Ivendor/quickjs", f'-DPI_SRC_DIR="{root}"', "-o", f"{tmp}/pi_clang"] + srcs + [qjs, "-lm", "-lpthread"], f"{tmp}/pi_clang")
 PY
 
 echo ""

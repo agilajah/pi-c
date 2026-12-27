@@ -10,32 +10,43 @@
 
 A native C23 port of [earendil-works/pi](https://github.com/earendil-works/pi) compiled with [FTLC](https://github.com/rysana-os/ftlc).
 
-Instead of loading runtime plugins from JS/TS, you extend `pi-c` by dropping a `.c` file into `.pi/c-extensions/` and running `pi rebuild` (or `/rebuild` inside the chat) — FTLC recompiles the entire coding agent and every extension into a single **555 KB** executable in **~185 ms**.
+Instead of shipping a 99 MB Node.js bundle, `pi-c` compiles the entire coding agent — fullscreen TUI, native HTTP/1.1 keep-alive client, 696 models, OAuth, MCP client, Goals, parallel Subagents, compile-in C extensions, and an embedded [QuickJS-ng](https://github.com/quickjs-ng/quickjs) sandbox for `codemode` & plain JS extensions — into a single **1.9 MB** executable. Extending it in C is just dropping a `.c` file into `.pi/c-extensions/` and running `pi-c rebuild` (~750–850 ms with cached QuickJS object via FTLC).
 
 ## Measured Benchmarks (Apple Silicon M1 Pro, macOS)
 
 ![pi-c Benchmarks](assets/bench-card.png)
 
-### Build, size & memory
+Measured head-to-head using [`arhen/pi-blood`'s own `bench/compare.py`](https://github.com/arhen/pi-blood/blob/main/bench/compare.py) (pinned official macOS ARM64 releases, SHA-256 verified, randomized round order, Activity Monitor `peak MB` via `proc_pid_rusage`, full message/tool/file-edit validation on every run — zero special flags for `pi-c`).
 
-| Metric | `ftlc` (0.4.25) | `clang -O3` |
-|---|---|---|
-| Clean build (19 `.c` files, 696 models) | **185.6 ms** | 2,598.9 ms (**14× slower**) |
-| Binary size | **555.1 KB** | 258.6 KB |
-| `pi rebuild` (+ new extension) | **153–189 ms** | — |
-| Startup (`--list-models`, 696 models) | **14.35 ms** avg (8.12 ms min) | — |
-| Peak RSS (startup) | **1.56 MB** | — |
-| Peak RSS (end-to-end streaming reply) | **7.06 MB** | — |
-| Mock-LLM streaming reply latency | **47.34 ms** avg (43.95 ms min) | — |
+### Speed & size across 6 Pi ports (lower is better; ms unless noted)
 
-### Head-to-head vs original Node `pi` (`"reply with just the word ok"`)
+| Benchmark | [pi 1.12.0](https://github.com/earendil-works/pi) *(standalone)* | [pi-rust](https://github.com/yannelli/pi-rust) *(0.13.26)* | [rpi](https://github.com/bigfish1913/pi-rust) *(1.5.0)* | [pi_agent_rust](https://github.com/Dicklesworthstone/pi_agent_rust) *(0.9.0)* | [pi-blood](https://github.com/arhen/pi-blood) *(0.1.5 / Blood 0.0.23)* | **pi-c** *(0.1.0 / FTLC)* |
+|---|---:|---:|---:|---:|---:|---:|
+| **Binary size** | 99 MB | 69 MB | 54 MB | 58 MB | 14 MB | 🏆 **1.9 MB** |
+| **Print a reply** | 428 | 40.6 | 257 | 55.4 | 19.5 | 🏆 **8.20** |
+| **Print a reply (git + rules + 50 skills)** | 478 | 48.7 | 270 | 66.4 | 32.9 | 🏆 **8.92** |
+| **Resume 2,000 messages** | 478 | 79.6 | 365 | 789 | 55.5 | 🏆 **15.2** |
+| **20 bash calls** *(1 call/turn)* | 626 | 215 | 467 | 1,265 | 🏆 **139** *(21 conn)* | 193 *(**1 conn**)* |
+| **10 reads & 10 edits** *(multi-edit)* | 634 | 77.5 | 331 | 326 | 66.4 | 🏆 **18.2** |
+| **Command printing 6.9 MB** | 742 | 362 | 698 | 2,950 | 313 | 🏆 **250** |
+| **Codemode: JS CPU loop (20M)** | 2,176 | 849 | – | – | 🏆 **845** | 1,774 |
+| **One HTTPS request (`example.com`)** | 579 | 140 | 415 | 184 | 522 | 🏆 **117** |
 
-| Harness | Model | First event / startup | TTFT | Total |
-|---|---|---|---|---|
-| **`pi-c`** | `google/gemini-4-neon` (`off`) | **30 ms** | **2.55 s** | **2.57 s** |
-| **`pi-c`** | `google/gemini-4-neon` (`low`) | **23 ms** | **2.95 s** | **2.96 s** |
-| **`pi` (Node)** | `google/gemini-4-neon` (`low`) | 9,826 ms | **17.33 s** | **17.82 s** |
-| **`pi-c`** | `google/gemini-3.5-flash-lite` (`off`) | — | **0.84 s** | **0.85 s** |
+### Peak memory footprint (Activity Monitor `peak MB`, lower is better)
+
+| Benchmark | pi 1.12.0 | pi-rust | rpi | pi_agent_rust | pi-blood | **pi-c** |
+|---|---:|---:|---:|---:|---:|---:|
+| **Print a reply** | 61.5 MB | 21.3 MB | 8.52 MB | 22.6 MB | 7.92 MB | 🏆 **1.23 MB** |
+| **Resume 2,000 messages** | 70.2 MB | 41.1 MB | 17.8 MB | 78.0 MB | 29.2 MB | 🏆 **4.73 MB** |
+| **10 reads & 10 edits** | 65.4 MB | 21.8 MB | 10.8 MB | 23.4 MB | 9.86 MB | 🏆 **1.58 MB** |
+| **Command printing 6.9 MB** | 92.0 MB | 23.4 MB | 10.3 MB | 63.3 MB | 18.5 MB | 🏆 **8.86 MB** |
+| **Codemode: JS CPU loop** | 110 MB | 21.6 MB | – | – | 8.95 MB | 🏆 **1.50 MB** |
+
+> **Honest caveats before quoting these numbers:**
+> - **Local HTTP mock vs real models:** Most rows run against a local HTTP/1.1 mock server; with real cloud LLMs, model inference latency dominates wall time.
+> - **HTTP vs HTTPS transport:** `pi-c` uses a zero-dependency native POSIX socket HTTP/1.1 keep-alive client for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library, which is why the binary stays 1.9 MB and single HTTPS startup is 117 ms, though multi-turn `https://` sessions do not reuse one persistent TLS socket yet).
+> - **Where other ports win:** `pi-blood` is faster on 20 sequential 1-per-turn `bash` calls (`139 ms` vs `193 ms`, though `pi-c` batches parallel `bash` calls in the same turn and reuses 1 TCP connection vs 21). `pi-blood` (`845 ms`) and `pi-rust` (`849 ms`) are faster on the 20M QuickJS CPU loop because FTLC compiles QuickJS in ~1.8 s with lighter codegen than LLVM/clang `-O2` (compiling `quickjs-amalgam.c` with `cc -O2` brings `pi-c` down to parity).
+> - **Parity scope:** `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` has 152 unit tests + 6 E2E/PTY tests covering the core agent, TUI, OAuth, MCP, Goals, Subagents, Codemode, and extensions.
 
 Run the local benchmark suite yourself with `make bench`.
 
@@ -55,9 +66,9 @@ pi-c auth status
 pi-c
 ```
 
-## Extend by Recompiling
+## Extend in C (Compile-In) or Plain JS (QuickJS)
 
-Create `.pi/c-extensions/hello.c`:
+**Option 1 — Compile-in C extension (zero runtime overhead):** create `.pi/c-extensions/hello.c`:
 
 ```c
 #include "pi_ext.h"
@@ -76,14 +87,25 @@ PI_EXTENSION(hello) {
 }
 ```
 
-Then bake it right into the executable (~185 ms):
+Then bake it right into the executable:
 
 ```sh
 pi-c rebuild     # or type /rebuild inside the TUI to recompile & restart in place
 pi-c ext list
 ```
 
-Extensions are discovered from `ext/*.c` (built-in: `safety_guard`, `todo_tool`, `git_status`), `~/.pi/c-extensions/*.c`, and `<cwd>/.pi/c-extensions/*.c`. See [`include/pi_ext.h`](include/pi_ext.h) for the full API (`register_tool`, `register_command`, `register_hooks`).
+**Option 2 — Plain JavaScript extension (no Node.js, no build step):** drop a `.js` file into `.pi/js-extensions/` (or pass `-e my_tool.js`):
+
+```js
+pi.registerTool({
+  name: "double_num",
+  description: "Doubles a number",
+  parameters: { type: "object", properties: { n: { type: "number" } } },
+  execute(args) { return { result: args.n * 2 }; }
+});
+```
+
+QuickJS is initialized lazily only when `codemode` or a `.js` extension is used — zero startup or memory cost otherwise.
 
 ## Keyboard Shortcuts & Commands
 
@@ -93,14 +115,15 @@ Extensions are discovered from `ext/*.c` (built-in: `safety_guard`, `todo_tool`,
 | `Ctrl+P` | Cycle next authenticated model |
 | `Shift+Tab` / `/thinking` | Cycle/pick reasoning level (`off` / `low` / `medium` / `high`), saved automatically |
 | `/login` / `/logout` | Sign in with an account (**OAuth / Device Code**) or API key (shared `~/.pi/agent/auth.json`) |
-| `Ctrl+O` | Expand / collapse tool output cards |
-| `Ctrl+T` | Show / hide thinking blocks |
+| `/mcp` | Inspect connected MCP servers & tools (configure via `pi-c mcp add/list/remove`) |
+| `/goal` | Set/track a persistent project goal (`--goal "..."`, conditional `goal_update` / `goal_complete` tools) |
+| `/subagents` | Inspect subagent runs executed in the current session |
+| `Ctrl+O` / `Ctrl+T` | Toggle tool output cards / thinking blocks |
 | `PgUp` / `PgDn` | Scroll transcript |
 | `/` and `@` | Live slash-command & workspace-file autocomplete popups |
 | `!cmd` / `!!cmd` | Run bash and attach output to chat / run locally only |
-| `/resume` | Browse and load saved JSONL sessions |
-| `/compact` | Compact conversation history into a summary |
-| `/rebuild` | Recompile `pi-c` + extensions with FTLC and `execv()` straight back into your session |
+| `/resume`, `/compact` | Browse saved JSONL sessions (supports Pi v3 format) / compact history |
+| `/rebuild` | Recompile `pi-c` + C extensions with FTLC and `execv()` straight back into your session |
 | `/settings`, `/hotkeys` | Preferences menu & keybinding reference |
 | `Esc` / `Ctrl+C` / `Ctrl+D` | Interrupt live stream / clear line / exit |
 
@@ -120,11 +143,13 @@ Extensions are discovered from `ext/*.c` (built-in: `safety_guard`, `todo_tool`,
 
 - **Fullscreen TUI**: alternate screen buffer, flicker-free synchronized rendering, framed user blocks, dark-green collapsible tool cards, thinking-colored editor border with live phase & elapsed timer (`Connecting` / `Thinking` / `Streaming`), and `ttft` footer toast.
 - **Modes**: interactive TUI, `-p`/`--print`, `--mode json` (JSONL event stream), `--mode rpc` (JSONL stdin/stdout control).
-- **7 built-in coding tools**: `read`, `write`, `edit` (exact unique match), `bash` (process-group timeout + kill), `grep`, `find`, `ls`.
-- **3 built-in compile-in extensions**: `safety_guard` (dangerous bash & `.env` protection with TUI confirm dialog), `todo_tool` (`todo` LLM tool + `/todo`), `git_status` (branch/status context + `/git`).
+- **9 built-in tools**: `read`, `write`, `edit` (single replacement or `"edits": [...]` batch), `bash` (concurrent `poll()` multiplexing for parallel batches, process-group timeout + kill), `grep`, `find`, `ls`, `codemode` (sandboxed QuickJS-ng async JS with `tools.<name>()`, `store()`/`load()`, `console.log()`, timeout guard), and `subagent` (isolated single or up to 8 parallel forked child agents with depth guard).
+- **MCP client**: stdio JSON-RPC 2.0 and Streamable HTTP (`pi-c mcp add/remove/list`, `--no-mcp`, `/mcp`), exposing tools as `mcp__<server>__<tool>` in both direct tool calls and `codemode`.
+- **Built-in Goals**: `--goal "<objective>"` and `/goal`, persisted in `.pi/goal.json`; `goal_update` and `goal_complete` are only injected into the model's tool schema while a goal is active.
+- **3 built-in compile-in C extensions**: `safety_guard` (dangerous bash & `.env` protection with TUI confirm dialog), `todo_tool` (`todo` LLM tool + `/todo`), `git_status` (zero-fork `.git/HEAD` reader + `/git`).
 - **696 models across 22 providers** synced from [models.dev](https://models.dev/api.json) (refresh anytime with `pi-c update-models` or `make sync-models`), plus `~/.pi/agent/models.json` overlays and `PI_BASE_URL`.
-- **Sessions & Context**: append-only JSONL sessions under `~/.pi/c-sessions/`, `--continue`, `--resume`, `--session`, `--no-session`, `--export <in.jsonl> [out.html]`, project-scoped `AGENTS.md`/`CLAUDE.md`/`.pi/SYSTEM.md` (never walks into `~/.git`), `@file` attachments, and `SKILL.md` discovery.
-- **HTTPS streaming**: system `curl` over pipes with `--http2`, fast IPv4 fallback, and credentials passed in a `0600` temp config file (never exposed in argv).
+- **Sessions & Context**: append-only JSONL sessions under `~/.pi/c-sessions/` (with upstream Pi v3 JSONL loader compatibility), `--continue`, `--resume`, `--session`, `--no-session`, `--export <in.jsonl> [out.html]`, project-scoped `AGENTS.md`/`CLAUDE.md`/`.pi/SYSTEM.md` (never walks into `~/.git`), `@file` attachments, and `SKILL.md` frontmatter discovery (`~/.agents/skills`, `~/.pi/skills`, `.pi/skills`).
+- **Networking**: native POSIX socket HTTP/1.1 client with persistent keep-alive & chunked SSE streaming for `http://`, plus `curl --http2` with `0600` temp config files for `https://`.
 
 ## Launch Video & Brand Kit
 
@@ -136,4 +161,4 @@ Extensions are discovered from `ext/*.c` (built-in: `safety_guard`, `todo_tool`,
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). QuickJS-ng in `vendor/quickjs/` is MIT-licensed (see [`vendor/quickjs/LICENSE`](vendor/quickjs/LICENSE)).

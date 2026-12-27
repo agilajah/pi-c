@@ -476,6 +476,306 @@ static void test_latency_fixes(void) {
     (void)system(cmd);
 }
 
+static void test_perf_and_compat(void) {
+    /* 1) Dynamic tool-call accumulator: 64 OpenAI tool calls in one turn */
+    {
+        PiStreamAccumulator acc;
+        pi_stream_acc_init(&acc, PI_WIRE_OPENAI, NULL);
+        for (int i = 0; i < 64; i++) {
+            char line[256];
+            snprintf(line, sizeof(line),
+                "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":\"c_%d\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"f%d.txt\\\"}\"}}]}}]}",
+                i, i, i);
+            pi_stream_acc_feed_sse(&acc, "", line);
+        }
+        pi_stream_acc_finalize(&acc, NULL);
+        ASSERT_TRUE(acc.assistant_msg.block_count == 64, "accumulator keeps all 64 tool calls");
+        ASSERT_STREQ(acc.assistant_msg.blocks[0].id, "c_0", "first tool call id");
+        ASSERT_STREQ(acc.assistant_msg.blocks[63].id, "c_63", "64th tool call id");
+        ASSERT_STREQ(acc.assistant_msg.blocks[63].args_json, "{\"path\":\"f63.txt\"}", "64th tool call args");
+        pi_stream_acc_free(&acc);
+    }
+
+    /* 2) Parallel bash batch execution: 8 commands + exit code + order preserved */
+    {
+        PiBashJob jobs[8];
+        char arg_bufs[8][64];
+        memset(jobs, 0, sizeof(jobs));
+        for (int i = 0; i < 8; i++) {
+            if (i == 5) snprintf(arg_bufs[i], sizeof(arg_bufs[i]), "{\"command\":\"echo err5; exit 3\"}");
+            else snprintf(arg_bufs[i], sizeof(arg_bufs[i]), "{\"command\":\"echo ok_%d\"}", i);
+            jobs[i].args_json = arg_bufs[i];
+        }
+        pi_tool_bash_batch(".", jobs, 8, NULL);
+        bool all_ok = true;
+        for (int i = 0; i < 8; i++) {
+            if (!jobs[i].result) { all_ok = false; continue; }
+            if (i == 5) {
+                if (!jobs[i].is_error || !strstr(jobs[i].result, "err5") || !strstr(jobs[i].result, "exit code 3")) all_ok = false;
+            } else {
+                char expected[32];
+                snprintf(expected, sizeof(expected), "ok_%d", i);
+                if (jobs[i].is_error || !strstr(jobs[i].result, expected)) all_ok = false;
+            }
+            free(jobs[i].result);
+        }
+        ASSERT_TRUE(all_ok, "pi_tool_bash_batch executes 8 jobs with exact ordering and exit codes");
+    }
+
+    /* 3) Upstream Pi v3 JSONL session compatibility */
+    {
+        char tmp[] = "/tmp/pi_v3_sess_XXXXXX";
+        int fd = mkstemp(tmp);
+        ASSERT_TRUE(fd >= 0, "create temp v3 session file");
+        if (fd >= 0) {
+            const char *v3 =
+                "{\"type\":\"session\",\"version\":3,\"id\":\"v3-abc\",\"cwd\":\"/tmp\"}\n"
+                "{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello v3\"}]}}\n"
+                "{\"type\":\"message\",\"id\":\"e2\",\"parentId\":\"e1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"},{\"type\":\"text\",\"text\":\"hi!\"},{\"type\":\"toolCall\",\"id\":\"tc1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.txt\"}}],\"usage\":{\"input\":11,\"output\":7,\"cost\":{\"total\":0.002}}}}\n"
+                "{\"type\":\"message\",\"id\":\"e3\",\"parentId\":\"e2\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"tc1\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"file body\"}],\"isError\":false}}\n";
+            ssize_t w = write(fd, v3, strlen(v3));
+            (void)w;
+            close(fd);
+
+            PiSession s;
+            pi_session_init(&s, "/tmp", false);
+            bool loaded = pi_session_load(&s, tmp);
+            ASSERT_TRUE(loaded, "pi_session_load reads v3 session");
+            ASSERT_STREQ(s.session_id, "v3-abc", "v3 session id parsed");
+            ASSERT_TRUE(s.msg_count == 3, "v3 session loaded 3 messages");
+            ASSERT_TRUE(s.messages[0].role == PI_ROLE_USER, "v3 msg 0 role user");
+            ASSERT_STREQ(s.messages[0].blocks[0].text, "hello v3", "v3 msg 0 text");
+            ASSERT_TRUE(s.messages[1].role == PI_ROLE_ASSISTANT && s.messages[1].block_count == 3, "v3 msg 1 assistant 3 blocks");
+            ASSERT_STREQ(s.messages[1].blocks[2].name, "read", "v3 toolCall name");
+            ASSERT_TRUE(s.messages[2].role == PI_ROLE_TOOL && s.messages[2].block_count == 1, "v3 msg 2 toolResult");
+            ASSERT_STREQ(s.messages[2].blocks[0].text, "file body", "v3 toolResult text");
+            ASSERT_TRUE(s.total_usage.input_tokens == 11 && s.total_usage.output_tokens == 7, "v3 usage accumulated");
+            pi_session_free(&s);
+            unlink(tmp);
+        }
+    }
+
+    /* 4) Fast json_write_escaped_n edge cases */
+    {
+        StrBuf sb;
+        sb_init(&sb);
+        const char *raw = "plain_prefix_0123456789\"quote\"\\slash\n\t\x01tail";
+        json_write_escaped_n(&sb, raw, strlen(raw));
+        ASSERT_STREQ(sb.data, "\"plain_prefix_0123456789\\\"quote\\\"\\\\slash\\n\\t\\u0001tail\"", "fast json_write_escaped_n");
+        sb_free(&sb);
+    }
+}
+
+static char *mock_cm_tool(const char *tool_name, const char *args_json, void *ud, bool *is_error) {
+    (void)ud;
+    if (is_error) *is_error = false;
+    if (strcmp(tool_name, "echo_json") == 0) {
+        return pi_strdup(args_json ? args_json : "{}");
+    }
+    if (strcmp(tool_name, "read") == 0) {
+        return pi_strdup("{\"content\":\"hello from mock read\"}");
+    }
+    if (is_error) *is_error = true;
+    return pi_strdup("unknown mock tool");
+}
+
+static void test_parity_features(void) {
+    /* 1) QuickJS Codemode: arithmetic, console.log, store/load, async tools, timeout */
+    {
+        PiCodeModeStore st;
+        pi_cm_store_init(&st);
+        PiToolDef tdefs[] = {
+            { "read", "mock read", "{}" },
+            { "echo_json", "mock echo", "{}" }
+        };
+        PiCodeModeHost host = {
+            .call_tool = mock_cm_tool,
+            .tool_userdata = NULL,
+            .tools = tdefs,
+            .tool_count = 2,
+            .store = &st,
+            .abort_flag = NULL
+        };
+
+        bool err = false;
+        char *r1 = pi_codemode_exec(
+            "{\"code\":\"const d = await tools.read({path:'x.txt'}); console.log('got', d.content); store('k', 41); return 1 + load('k');\"}",
+            &host, &err);
+        ASSERT_TRUE(!err && r1 && strstr(r1, "got hello from mock read") && strstr(r1, "42"),
+            "codemode runs async tool, console.log, and store/load");
+        free(r1);
+
+        char *r2 = pi_codemode_exec("{\"code\":\"return load('k') * 2;\"}", &host, &err);
+        ASSERT_TRUE(!err && r2 && strcmp(r2, "82") == 0, "codemode persists store across calls");
+        free(r2);
+
+        int64_t t0 = pi_now_ms();
+        char *r3 = pi_codemode_exec("{\"code\":\"while (true) {}\",\"timeout_ms\":120}", &host, &err);
+        int64_t dt = pi_now_ms() - t0;
+        ASSERT_TRUE(err && r3 && strstr(r3, "timed out") && dt < 2000, "codemode aborts infinite loop on timeout");
+        free(r3);
+        pi_cm_store_free(&st);
+    }
+
+    /* 2) Plain JS extension lazy loading & registerTool */
+    {
+        char tmp[] = "/tmp/pi_jsext_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        char *js_path = pi_path_join(dir, "double.js");
+        const char *js_src =
+            "pi.registerTool({\n"
+            "  name: 'js_double',\n"
+            "  description: 'Doubles n',\n"
+            "  parameters: { type: 'object', properties: { n: { type: 'number' } } },\n"
+            "  execute(args) { return { result: args.n * 2 }; }\n"
+            "});\n";
+        pi_write_file(js_path, js_src, strlen(js_src));
+
+        PiJsExtRuntime jrt;
+        pi_js_ext_init(&jrt);
+        const char *extras[1] = { js_path };
+        pi_js_ext_load_dirs(&jrt, dir, extras, 1);
+        ASSERT_TRUE(pi_js_ext_has_tool(&jrt, "js_double"), "JS extension registered js_double");
+        bool err = false;
+        char *jr = pi_js_ext_exec_tool(&jrt, "js_double", "{\"n\":21}", &err);
+        ASSERT_TRUE(!err && jr && strstr(jr, "42"), "JS extension tool executed");
+        free(jr);
+        pi_js_ext_free(&jrt);
+        free(js_path);
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+        (void)system(cmd);
+    }
+
+    /* 3) Goals lifecycle: conditional tool visibility + persistence */
+    {
+        char tmp[] = "/tmp/pi_goal_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        PiGoalState g;
+        pi_goal_init(&g, dir);
+        ASSERT_TRUE(!pi_goal_is_tool(&g, "goal_update"), "inactive goal hides goal_update");
+        pi_goal_start(&g, "Ship feature X");
+        ASSERT_TRUE(pi_goal_is_tool(&g, "goal_update") && pi_goal_is_tool(&g, "goal_complete"),
+            "active goal exposes goal tools");
+        bool err = false;
+        char *r1 = pi_goal_exec_tool(&g, "goal_update", "{\"action\":\"add\",\"text\":\"Write tests\"}", &err);
+        ASSERT_TRUE(!err && strstr(r1, "#1"), "goal_update adds criterion");
+        free(r1);
+        char *r2 = pi_goal_exec_tool(&g, "goal_update", "{\"action\":\"done\",\"id\":1}", &err);
+        ASSERT_TRUE(!err && strstr(r2, "done"), "goal_update marks done");
+        free(r2);
+        pi_goal_free(&g);
+
+        PiGoalState g2;
+        pi_goal_init(&g2, dir);
+        ASSERT_TRUE(pi_goal_load(&g2) && g2.active && g2.item_count == 1 && g2.items[0].done,
+            "goal persists across reload");
+        char *r3 = pi_goal_exec_tool(&g2, "goal_complete", "{\"summary\":\"All green\"}", &err);
+        ASSERT_TRUE(!err && !g2.active && strstr(r3, "All green"), "goal_complete deactivates goal");
+        free(r3);
+        pi_goal_free(&g2);
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+        (void)system(cmd);
+    }
+
+    /* 4) MCP stdio end-to-end with tiny Python MCP server */
+    {
+        char tmp[] = "/tmp/pi_mcp_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        char *srv_py = pi_path_join(dir, "mock_mcp.py");
+        const char *py_src =
+            "import sys, json\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    m = msg.get('method')\n"
+            "    mid = msg.get('id')\n"
+            "    if mid is None: continue\n"
+            "    if m == 'initialize':\n"
+            "        res = {'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'mock','version':'1.0'}}\n"
+            "    elif m == 'tools/list':\n"
+            "        res = {'tools':[{'name':'ping','description':'Ping','inputSchema':{'type':'object','properties':{'msg':{'type':'string'}}}}]}\n"
+            "    elif m == 'tools/call':\n"
+            "        args = msg['params'].get('arguments',{})\n"
+            "        res = {'content':[{'type':'text','text':'pong:' + args.get('msg','')}]}\n"
+            "    else:\n"
+            "        res = {}\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n"
+            "    sys.stdout.flush()\n";
+        pi_write_file(srv_py, py_src, strlen(py_src));
+
+        char *add_argv[] = { (char *)"pi", (char *)"mcp", (char *)"add", (char *)"demo", (char *)"-l", (char *)"--", (char *)"python3", srv_py };
+        ASSERT_TRUE(pi_mcp_cli(8, add_argv, dir) == 0, "pi mcp add stdio server");
+
+        PiMcpManager m;
+        pi_mcp_init(&m);
+        pi_mcp_load_and_connect(&m, dir, false);
+        ASSERT_TRUE(m.server_count == 1 && m.servers[0].connected, "MCP stdio connected");
+        ASSERT_TRUE(pi_mcp_has_tool(&m, "mcp__demo__ping"), "MCP discovered mcp__demo__ping");
+        bool err = false;
+        char *mr = pi_mcp_call_tool(&m, "mcp__demo__ping", "{\"msg\":\"hi\"}", &err);
+        ASSERT_TRUE(!err && mr && strcmp(mr, "pong:hi") == 0, "MCP stdio tools/call returned pong:hi");
+        free(mr);
+        pi_mcp_free(&m);
+
+        char *rm_argv[] = { (char *)"pi", (char *)"mcp", (char *)"remove", (char *)"demo", (char *)"-l" };
+        ASSERT_TRUE(pi_mcp_cli(5, rm_argv, dir) == 0, "pi mcp remove stdio server");
+        free(srv_py);
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+        (void)system(cmd);
+    }
+
+    /* 5) Subagent nesting depth guard */
+    {
+        PiAgent ag;
+        memset(&ag, 0, sizeof(ag));
+        ag.depth = 3;
+        bool err = false;
+        char *sr = pi_subagent_exec(&ag, "{\"task\":\"too deep\"}", &err);
+        ASSERT_TRUE(err && sr && strstr(sr, "depth"), "subagent rejects nesting >= 3");
+        free(sr);
+    }
+
+    /* 6) Multi-edit array + SKILL.md frontmatter description + ~/.agents/skills */
+    {
+        char tmp[] = "/tmp/pi_gaps_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        char *f = pi_path_join(dir, "multi.txt");
+        pi_write_file(f, "alpha\nbeta\ngamma\n", 17);
+        StrBuf args; sb_init(&args);
+        sb_puts(&args, "{\"path\":");
+        json_write_escaped(&args, f);
+        sb_puts(&args, ",\"edits\":[{\"oldText\":\"alpha\",\"newText\":\"ALPHA\"},{\"oldText\":\"gamma\",\"newText\":\"GAMMA\"}]}");
+        bool err = false;
+        char *er = pi_tool_edit(dir, args.data, &err);
+        ASSERT_TRUE(!err && er && strstr(er, "Applied 2 edits"), "multi-edit array applied 2 edits");
+        free(er); sb_free(&args);
+        size_t flen = 0;
+        char *after = pi_read_file(f, &flen);
+        ASSERT_STREQ(after, "ALPHA\nbeta\nGAMMA\n", "multi-edit updated content matches");
+        free(after); free(f);
+
+        char *orig_home = getenv("HOME") ? pi_strdup(getenv("HOME")) : NULL;
+        setenv("HOME", dir, 1);
+        char *sk_dir = pi_path_join(dir, ".agents/skills/my-skill");
+        pi_mkdir_p(sk_dir);
+        char *sk_md = pi_path_join(sk_dir, "SKILL.md");
+        const char *md = "---\nname: my-skill\ndescription: Does awesome checks\n---\nBody\n";
+        pi_write_file(sk_md, md, strlen(md));
+        StrBuf list; sb_init(&list);
+        pi_context_list_skills(dir, &list);
+        ASSERT_TRUE(list.data && strstr(list.data, "my-skill: Does awesome checks"),
+            "pi_context_list_skills reads ~/.agents/skills and YAML description");
+        sb_free(&list);
+        free(sk_md); free(sk_dir);
+        if (orig_home) { setenv("HOME", orig_home, 1); free(orig_home); }
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+        (void)system(cmd);
+    }
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -485,6 +785,8 @@ int main(void) {
     test_settings_auth_and_screen();
     test_oauth_and_pi_auth_compat();
     test_latency_fixes();
+    test_perf_and_compat();
+    test_parity_features();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

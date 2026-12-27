@@ -191,10 +191,78 @@ bool pi_session_append_compaction(PiSession *s, const char *summary, size_t drop
     return ok;
 }
 
+static bool move_msg_into_session(PiSession *s, PiMessage *src) {
+    if (s->msg_count == s->msg_cap) {
+        size_t ncap = s->msg_cap ? s->msg_cap * 2 : 16;
+        PiMessage *nm = (PiMessage *)realloc(s->messages, ncap * sizeof(PiMessage));
+        if (!nm) return false;
+        s->messages = nm;
+        s->msg_cap = ncap;
+    }
+    s->messages[s->msg_count++] = *src;
+    memset(src, 0, sizeof(*src));
+    return true;
+}
+
 static PiRole parse_role(const char *r) {
     if (r && strcmp(r, "assistant") == 0) return PI_ROLE_ASSISTANT;
-    if (r && strcmp(r, "tool") == 0) return PI_ROLE_TOOL;
+    if (r && (strcmp(r, "tool") == 0 || strcmp(r, "toolResult") == 0)) return PI_ROLE_TOOL;
     return PI_ROLE_USER;
+}
+
+static void add_v3_content_blocks(PiMessage *m, JsonVal *content) {
+    if (!content) return;
+    if (content->type == JSON_STR) {
+        pi_msg_add_text(m, content->str_val);
+        return;
+    }
+    size_t cl = json_arr_len(content);
+    for (size_t i = 0; i < cl; i++) {
+        JsonVal *b = json_arr_get(content, i);
+        const char *bt = json_get_str(b, "type", "");
+        if (strcmp(bt, "text") == 0) {
+            pi_msg_add_text(m, json_get_str(b, "text", ""));
+        } else if (strcmp(bt, "thinking") == 0) {
+            const char *t = json_get_str(b, "thinking", NULL);
+            if (!t) t = json_get_str(b, "text", "");
+            pi_msg_add_thinking(m, t);
+        } else if (strcmp(bt, "toolCall") == 0 || strcmp(bt, "tool_call") == 0) {
+            JsonVal *args_v = json_obj_get(b, "arguments");
+            if (!args_v) args_v = json_obj_get(b, "args");
+            char *args_str = NULL;
+            if (args_v && args_v->type == JSON_STR) {
+                args_str = pi_strdup(args_v->str_val);
+            } else if (args_v) {
+                StrBuf asb;
+                sb_init(&asb);
+                json_stringify(args_v, &asb);
+                args_str = sb_take(&asb);
+            }
+            pi_msg_add_tool_call(m,
+                json_get_str(b, "id", ""),
+                json_get_str(b, "name", ""),
+                args_str ? args_str : "{}");
+            free(args_str);
+        } else if (strcmp(bt, "toolResult") == 0 || strcmp(bt, "tool_result") == 0) {
+            pi_msg_add_tool_result(m,
+                json_get_str(b, "id", ""),
+                json_get_str(b, "name", ""),
+                json_get_str(b, "text", ""),
+                json_get_bool(b, "is_error", json_get_bool(b, "isError", false)));
+        }
+    }
+}
+
+static void add_usage_from_obj(PiSession *s, JsonVal *u) {
+    if (!u) return;
+    s->total_usage.input_tokens += (int)json_get_num(u, "input", 0);
+    s->total_usage.output_tokens += (int)json_get_num(u, "output", 0);
+    JsonVal *cost = json_obj_get(u, "cost");
+    if (cost && cost->type == JSON_OBJ) {
+        s->total_usage.cost_usd += json_get_num(cost, "total", 0.0);
+    } else {
+        s->total_usage.cost_usd += json_get_num(u, "cost", 0.0);
+    }
 }
 
 bool pi_session_load(PiSession *s, const char *path) {
@@ -222,7 +290,7 @@ bool pi_session_load(PiSession *s, const char *path) {
                     free(s->last_entry_id);
                     s->last_entry_id = pi_strdup(id);
                 }
-                if (strcmp(type, "header") == 0) {
+                if (strcmp(type, "header") == 0 || strcmp(type, "session") == 0) {
                     if (id) {
                         free(s->session_id);
                         s->session_id = pi_strdup(id);
@@ -237,32 +305,61 @@ bool pi_session_load(PiSession *s, const char *path) {
                     sb_printf(&sb, "[Previous conversation summary]\n%s", sum);
                     pi_msg_add_text(&cm, sb.data);
                     sb_free(&sb);
-                    clone_msg_into_session(s, &cm);
-                    pi_msg_free(&cm);
+                    if (!move_msg_into_session(s, &cm)) pi_msg_free(&cm);
                     s->compactions++;
                 } else if (strcmp(type, "message") == 0) {
-                    PiMessage m;
-                    pi_msg_init(&m, parse_role(json_get_str(obj, "role", "user")));
                     JsonVal *blocks = json_obj_get(obj, "blocks");
-                    size_t bl = json_arr_len(blocks);
-                    for (size_t i = 0; i < bl; i++) {
-                        JsonVal *b = json_arr_get(blocks, i);
-                        const char *bt = json_get_str(b, "type", "");
-                        if (strcmp(bt, "text") == 0) pi_msg_add_text(&m, json_get_str(b, "text", ""));
-                        else if (strcmp(bt, "thinking") == 0) pi_msg_add_thinking(&m, json_get_str(b, "text", ""));
-                        else if (strcmp(bt, "tool_call") == 0) pi_msg_add_tool_call(&m,
-                            json_get_str(b, "id", ""), json_get_str(b, "name", ""), json_get_str(b, "args", "{}"));
-                        else if (strcmp(bt, "tool_result") == 0) pi_msg_add_tool_result(&m,
-                            json_get_str(b, "id", ""), json_get_str(b, "name", ""), json_get_str(b, "text", ""),
-                            json_get_bool(b, "is_error", false));
-                    }
-                    clone_msg_into_session(s, &m);
-                    pi_msg_free(&m);
-                    JsonVal *u = json_obj_get(obj, "usage");
-                    if (u) {
-                        s->total_usage.input_tokens += (int)json_get_num(u, "input", 0);
-                        s->total_usage.output_tokens += (int)json_get_num(u, "output", 0);
-                        s->total_usage.cost_usd += json_get_num(u, "cost", 0.0);
+                    JsonVal *msg_obj = json_obj_get(obj, "message");
+                    if (blocks) {
+                        /* pi-c native v1 JSONL */
+                        PiMessage m;
+                        pi_msg_init(&m, parse_role(json_get_str(obj, "role", "user")));
+                        size_t bl = json_arr_len(blocks);
+                        for (size_t i = 0; i < bl; i++) {
+                            JsonVal *b = json_arr_get(blocks, i);
+                            const char *bt = json_get_str(b, "type", "");
+                            if (strcmp(bt, "text") == 0) pi_msg_add_text(&m, json_get_str(b, "text", ""));
+                            else if (strcmp(bt, "thinking") == 0) pi_msg_add_thinking(&m, json_get_str(b, "text", ""));
+                            else if (strcmp(bt, "tool_call") == 0) pi_msg_add_tool_call(&m,
+                                json_get_str(b, "id", ""), json_get_str(b, "name", ""), json_get_str(b, "args", "{}"));
+                            else if (strcmp(bt, "tool_result") == 0) pi_msg_add_tool_result(&m,
+                                json_get_str(b, "id", ""), json_get_str(b, "name", ""), json_get_str(b, "text", ""),
+                                json_get_bool(b, "is_error", false));
+                        }
+                        if (!move_msg_into_session(s, &m)) pi_msg_free(&m);
+                        add_usage_from_obj(s, json_obj_get(obj, "usage"));
+                    } else if (msg_obj && msg_obj->type == JSON_OBJ) {
+                        /* Upstream Pi v3 JSONL */
+                        const char *role_str = json_get_str(msg_obj, "role", "user");
+                        PiMessage m;
+                        pi_msg_init(&m, parse_role(role_str));
+                        JsonVal *content = json_obj_get(msg_obj, "content");
+                        if (strcmp(role_str, "toolResult") == 0) {
+                            StrBuf txt;
+                            sb_init(&txt);
+                            if (content && content->type == JSON_STR) {
+                                sb_puts(&txt, content->str_val);
+                            } else {
+                                size_t cl = json_arr_len(content);
+                                for (size_t i = 0; i < cl; i++) {
+                                    JsonVal *cb = json_arr_get(content, i);
+                                    if (strcmp(json_get_str(cb, "type", ""), "text") == 0) {
+                                        if (txt.len > 0) sb_putc(&txt, '\n');
+                                        sb_puts(&txt, json_get_str(cb, "text", ""));
+                                    }
+                                }
+                            }
+                            pi_msg_add_tool_result(&m,
+                                json_get_str(msg_obj, "toolCallId", ""),
+                                json_get_str(msg_obj, "toolName", ""),
+                                txt.data ? txt.data : "",
+                                json_get_bool(msg_obj, "isError", false));
+                            sb_free(&txt);
+                        } else {
+                            add_v3_content_blocks(&m, content);
+                        }
+                        if (!move_msg_into_session(s, &m)) pi_msg_free(&m);
+                        add_usage_from_obj(s, json_obj_get(msg_obj, "usage"));
                     }
                 }
                 json_free(obj);

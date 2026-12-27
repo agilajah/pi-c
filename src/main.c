@@ -24,6 +24,7 @@ static void print_usage(void) {
         "  pi rebuild [--no-default-ext] [--with <file.c>]\n"
         "  pi update-models   (sync 600+ models from models.dev & rebuild)\n"
         "  pi auth <status|login <provider> [--api-key]|logout <provider>>\n"
+        "  pi mcp <list|add <name> [-l] (--url <url> | -- <cmd> [args])|remove <name> [-l]>\n"
         "  pi ext <list|new <name>|add <file.c>> [--global]\n\n"
         "Options:\n"
         "  -p, --print              Run prompt once, print reply to stdout, exit\n"
@@ -32,6 +33,9 @@ static void print_usage(void) {
         "      --model <pattern>    Model ID, alias (sonnet, gpt4o, gemini-flash), or provider/id:thinking\n"
         "      --thinking <level>   off | low | medium | high\n"
         "      --api-key <key>      Override API key for this run\n"
+        "      --goal <objective>   Set an active goal with goal_update/goal_complete tools\n"
+        "  -e, --extension <file.js>  Load a plain JS extension in embedded QuickJS\n"
+        "      --no-mcp             Skip connecting configured MCP servers\n"
         "      --list-models [q]    List built-in models and exit\n"
         "  -c, --continue           Continue the most recent session for this directory\n"
         "  -r, --resume             List saved sessions and exit (pass --session <file> to open)\n"
@@ -158,6 +162,12 @@ int main(int argc, char **argv) {
         return rc;
     }
 
+    if (argc >= 2 && strcmp(argv[1], "mcp") == 0) {
+        int rc = pi_mcp_cli(argc, argv, cwd);
+        free(cwd);
+        return rc;
+    }
+
     /* Subcommand: update-models / update --models */
     if (argc >= 2 && (strcmp(argv[1], "update-models") == 0 ||
         (strcmp(argv[1], "update") == 0 && argc >= 3 && strcmp(argv[2], "--models") == 0))) {
@@ -244,6 +254,10 @@ int main(int argc, char **argv) {
     bool resume_list = false;
     const char *session_file = NULL;
     bool no_session = false;
+    bool no_mcp = false;
+    const char *goal_opt = NULL;
+    const char *js_exts[32];
+    size_t js_ext_count = 0;
     const char *export_in = NULL;
     const char *export_out = NULL;
 
@@ -295,6 +309,12 @@ int main(int argc, char **argv) {
             session_file = argv[++i];
         } else if (!stop_opts && strcmp(a, "--no-session") == 0) {
             no_session = true;
+        } else if (!stop_opts && strcmp(a, "--no-mcp") == 0) {
+            no_mcp = true;
+        } else if (!stop_opts && strcmp(a, "--goal") == 0 && i + 1 < argc) {
+            goal_opt = argv[++i];
+        } else if (!stop_opts && (strcmp(a, "-e") == 0 || strcmp(a, "--extension") == 0) && i + 1 < argc && js_ext_count < 32) {
+            js_exts[js_ext_count++] = argv[++i];
         } else if (!stop_opts && strcmp(a, "--export") == 0 && i + 1 < argc) {
             export_in = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != '-') export_out = argv[++i];
@@ -362,6 +382,12 @@ int main(int argc, char **argv) {
         ag.custom_model = custom_model;
         ag.model = &ag.custom_model;
     }
+    if (goal_opt && goal_opt[0]) {
+        pi_goal_start(&ag.goal, goal_opt);
+        pi_agent_refresh_system(&ag);
+    }
+    pi_agent_load_js_ext(&ag, js_exts, js_ext_count);
+    pi_agent_load_mcp(&ag, no_mcp);
 
     if (session_file) {
         pi_session_load(&ag.session, session_file);

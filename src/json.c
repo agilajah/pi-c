@@ -381,21 +381,28 @@ JsonVal *json_arr_get(const JsonVal *arr, size_t idx) {
 }
 
 void json_write_escaped_n(StrBuf *sb, const char *s, size_t n) {
+    sb_reserve(sb, n + 2);
     sb_putc(sb, '"');
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
+    size_t i = 0;
+    while (i < n) {
+        size_t start = i;
+        while (i < n) {
+            unsigned char c = (unsigned char)s[i];
+            if (c < 0x20 || c == '"' || c == '\\') break;
+            i++;
+        }
+        if (i > start) sb_putn(sb, s + start, i - start);
+        if (i >= n) break;
+        unsigned char c = (unsigned char)s[i++];
         switch (c) {
-            case '"':  sb_puts(sb, "\\\""); break;
-            case '\\': sb_puts(sb, "\\\\"); break;
-            case '\b': sb_puts(sb, "\\b"); break;
-            case '\f': sb_puts(sb, "\\f"); break;
-            case '\n': sb_puts(sb, "\\n"); break;
-            case '\r': sb_puts(sb, "\\r"); break;
-            case '\t': sb_puts(sb, "\\t"); break;
-            default:
-                if (c < 0x20) sb_printf(sb, "\\u%04x", (unsigned int)c);
-                else sb_putc(sb, (char)c);
-                break;
+            case '"':  sb_putn(sb, "\\\"", 2); break;
+            case '\\': sb_putn(sb, "\\\\", 2); break;
+            case '\b': sb_putn(sb, "\\b", 2); break;
+            case '\f': sb_putn(sb, "\\f", 2); break;
+            case '\n': sb_putn(sb, "\\n", 2); break;
+            case '\r': sb_putn(sb, "\\r", 2); break;
+            case '\t': sb_putn(sb, "\\t", 2); break;
+            default:   sb_printf(sb, "\\u%04x", (unsigned int)c); break;
         }
     }
     sb_putc(sb, '"');

@@ -184,6 +184,9 @@ static const SlashEntry kBuiltinSlash[] = {
     { "compact",  "Summarize older messages to shrink context" },
     { "settings", "Toggle UI preferences and save defaults" },
     { "hotkeys",  "Show keyboard shortcuts" },
+    { "mcp",      "Show configured MCP servers and connected tools" },
+    { "goal",     "Manage active goal (/goal [status|add|done|cancel|<text>])" },
+    { "subagents","Show recent subagent runs in this session" },
     { "ext",      "List compiled-in extensions" },
     { "rebuild",  "Recompile pi-c + extensions with FTLC and restart" },
     { "export",   "Export current session to HTML" },
@@ -1971,6 +1974,42 @@ static void run_slash_command(TuiState *ts, const char *line) {
         pi_agent_compact(ts->ag, &sum);
         add_item(ts, ITEM_NOTICE, sum.data);
         sb_free(&sum);
+    } else if (strcmp(copy, "mcp") == 0) {
+        char *st = pi_mcp_format_status(&ts->ag->mcp);
+        add_item(ts, ITEM_NOTICE, st);
+        free(st);
+    } else if (strcmp(copy, "subagents") == 0) {
+        char *log = pi_subagent_format_log(&ts->ag->subagent_log);
+        add_item(ts, ITEM_NOTICE, log);
+        free(log);
+    } else if (strcmp(copy, "goal") == 0) {
+        if (!args[0] || strcmp(args, "status") == 0) {
+            char *st = pi_goal_format_status(&ts->ag->goal);
+            add_item(ts, ITEM_NOTICE, st);
+            free(st);
+        } else if (strcmp(args, "cancel") == 0) {
+            pi_goal_cancel(&ts->ag->goal);
+            pi_agent_refresh_system(ts->ag);
+            set_toast(ts, "Goal cancelled");
+        } else if (strcmp(args, "done") == 0) {
+            pi_goal_complete(&ts->ag->goal, "Completed via /goal done");
+            pi_agent_refresh_system(ts->ag);
+            set_toast(ts, "Goal marked done");
+        } else if (pi_starts_with(args, "add ")) {
+            StrBuf j; sb_init(&j);
+            sb_puts(&j, "{\"action\":\"add\",\"text\":");
+            json_write_escaped(&j, args + 4);
+            sb_putc(&j, '}');
+            bool gerr = false;
+            char *gr = pi_goal_exec_tool(&ts->ag->goal, "goal_update", j.data, &gerr);
+            add_item(ts, gerr ? ITEM_ERROR : ITEM_NOTICE, gr);
+            free(gr); sb_free(&j);
+            pi_agent_refresh_system(ts->ag);
+        } else {
+            pi_goal_start(&ts->ag->goal, args);
+            pi_agent_refresh_system(ts->ag);
+            set_toast(ts, "Goal activated");
+        }
     } else if (strcmp(copy, "ext") == 0) {
         StrBuf msg; sb_init(&msg);
         sb_printf(&msg, "Compiled-in extensions (%zu):\n", ts->ag->ext.ext_count);

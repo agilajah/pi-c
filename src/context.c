@@ -38,6 +38,38 @@ static void append_file_if_present(StrBuf *sb, const char *path, const char *lab
     free(txt);
 }
 
+static char *read_skill_description(const char *skill_md_path) {
+    FILE *f = fopen(skill_md_path, "rb");
+    if (!f) return NULL;
+    char buf[1025];
+    size_t n = fread(buf, 1, 1024, f);
+    fclose(f);
+    buf[n] = '\0';
+    if (!pi_starts_with(buf, "---")) return NULL;
+    char *p = strchr(buf, '\n');
+    if (!p) return NULL;
+    p++;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char *t = pi_trim_inplace(p);
+        if (strcmp(t, "---") == 0) break;
+        if (pi_starts_with(t, "description:")) {
+            char *val = pi_trim_inplace(t + 12);
+            size_t vl = strlen(val);
+            if (vl >= 2 && ((val[0] == '"' && val[vl - 1] == '"') || (val[0] == '\'' && val[vl - 1] == '\''))) {
+                val[vl - 1] = '\0';
+                val++;
+            }
+            if (val[0]) return pi_strdup(val);
+            return NULL;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return NULL;
+}
+
 static void scan_skills_dir(const char *dir, StrBuf *out) {
     DIR *d = opendir(dir);
     if (!d) return;
@@ -47,7 +79,13 @@ static void scan_skills_dir(const char *dir, StrBuf *out) {
         char *sub = pi_path_join(dir, ent->d_name);
         char *skill = pi_path_join(sub, "SKILL.md");
         if (pi_file_exists(skill)) {
-            sb_printf(out, "- %s (%s)\n", ent->d_name, skill);
+            char *desc = read_skill_description(skill);
+            if (desc && desc[0]) {
+                sb_printf(out, "- %s: %s (%s)\n", ent->d_name, desc, skill);
+            } else {
+                sb_printf(out, "- %s (%s)\n", ent->d_name, skill);
+            }
+            free(desc);
         }
         free(skill);
         free(sub);
@@ -60,6 +98,9 @@ void pi_context_list_skills(const char *cwd, StrBuf *out) {
     scan_skills_dir(local, out);
     free(local);
     char *home = pi_home_dir();
+    char *agents = pi_path_join(home, ".agents/skills");
+    scan_skills_dir(agents, out);
+    free(agents);
     char *global = pi_path_join(home, ".pi/skills");
     scan_skills_dir(global, out);
     free(global);

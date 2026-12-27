@@ -5,14 +5,18 @@ CC := $(FTLC)
 endif
 
 CORE_SRCS := src/str.c src/json.c src/http.c src/settings.c src/oauth.c src/screen.c src/provider.c src/tools.c src/ext.c \
-             src/session.c src/context.c src/agent.c src/rebuild.c src/tui.c src/modes.c src/main.c
+             src/session.c src/context.c src/codemode.c src/mcp.c src/goal.c src/subagent.c src/agent.c src/rebuild.c src/tui.c src/modes.c src/main.c
 TEST_SRCS := src/str.c src/json.c src/http.c src/settings.c src/oauth.c src/screen.c src/provider.c src/tools.c src/ext.c \
-             src/session.c src/context.c src/agent.c src/rebuild.c tests/test_main.c
+             src/session.c src/context.c src/codemode.c src/mcp.c src/goal.c src/subagent.c src/agent.c src/rebuild.c tests/test_main.c
 EXT_SRCS := $(wildcard ext/*.c)
+QJS_SRC := vendor/quickjs/quickjs-amalgam.c
+QJS_OBJ := vendor/quickjs/quickjs-amalgam.o
 
-CFLAGS := -Iinclude -Isrc -DPI_SRC_DIR=\"$(SRC_DIR)\"
+CFLAGS := -Iinclude -Isrc -Ivendor/quickjs -DPI_SRC_DIR=\"$(SRC_DIR)\"
+LDFLAGS :=
 ifneq ($(findstring ftlc,$(CC)),ftlc)
 CFLAGS += -std=c11 -O2 -Wall -Wextra -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE
+LDFLAGS += -lm -lpthread
 endif
 
 PREFIX ?= $(HOME)/.local
@@ -28,18 +32,26 @@ src/ext_registry.inc: $(EXT_SRCS) scripts/gen_ext_registry.sh
 	@chmod +x scripts/gen_ext_registry.sh
 	@./scripts/gen_ext_registry.sh src/ext_registry.inc $(EXT_SRCS)
 
-pi: src/ext_registry.inc src/models_catalog.inc $(CORE_SRCS) $(EXT_SRCS) include/pi_ext.h
-	$(CC) $(CFLAGS) -o pi $(CORE_SRCS) $(EXT_SRCS)
+$(QJS_OBJ): $(QJS_SRC) vendor/quickjs/quickjs.h
+ifneq ($(findstring ftlc,$(CC)),ftlc)
+	$(CC) -std=c11 -O2 -w -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Ivendor/quickjs -c -o $(QJS_OBJ) $(QJS_SRC)
+else
+	$(CC) -Ivendor/quickjs -c -o $(QJS_OBJ) $(QJS_SRC)
+endif
+
+pi: src/ext_registry.inc src/models_catalog.inc $(CORE_SRCS) $(EXT_SRCS) $(QJS_OBJ) include/pi_ext.h
+	$(CC) $(CFLAGS) -o pi $(CORE_SRCS) $(EXT_SRCS) $(QJS_OBJ) $(LDFLAGS)
 
 test: pi
-	$(CC) $(CFLAGS) -o tests/test_main $(TEST_SRCS) $(EXT_SRCS)
+	$(CC) $(CFLAGS) -o tests/test_main $(TEST_SRCS) $(EXT_SRCS) $(QJS_OBJ) $(LDFLAGS)
 	./tests/test_main
 	chmod +x tests/test_e2e.sh
 	./tests/test_e2e.sh
 
 check-clang: src/ext_registry.inc
-	cc -std=c11 -O2 -Wall -Wextra -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Iinclude -Isrc -DPI_SRC_DIR=\"$(SRC_DIR)\" -o /tmp/pi_clang_check $(CORE_SRCS) $(EXT_SRCS)
-	rm -f /tmp/pi_clang_check
+	cc -std=c11 -O2 -w -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Ivendor/quickjs -c -o /tmp/pi_qjs_check.o $(QJS_SRC)
+	cc -std=c11 -O2 -Wall -Wextra -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Iinclude -Isrc -isystem vendor/quickjs -DPI_SRC_DIR=\"$(SRC_DIR)\" -o /tmp/pi_clang_check $(CORE_SRCS) $(EXT_SRCS) /tmp/pi_qjs_check.o -lm -lpthread
+	rm -f /tmp/pi_clang_check /tmp/pi_qjs_check.o
 
 bench: pi
 	chmod +x bench/bench.sh
@@ -52,4 +64,4 @@ install: pi
 	@echo "Installed pi-c to $(PREFIX)/bin/pi-c"
 
 clean:
-	rm -f pi pi.new tests/test_main src/ext_registry.inc
+	rm -f pi pi.new tests/test_main src/ext_registry.inc $(QJS_OBJ)

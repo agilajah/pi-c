@@ -114,6 +114,14 @@ char *pi_get_api_key(const char *provider, const char *override_key);
 char *pi_get_base_url(const PiModelInfo *model);
 
 /* Pure request builders & SSE stream decoders (exposed for unit tests) */
+typedef struct PiAccTool {
+    char *id;
+    char *name;
+    StrBuf args;
+    bool active;
+    bool emitted_start;
+} PiAccTool;
+
 typedef struct PiStreamAccumulator {
     PiWireFormat wire;
     PiMessage assistant_msg;
@@ -121,21 +129,17 @@ typedef struct PiStreamAccumulator {
     char *stop_reason;
     PiStreamCallbacks cbs;
 
-    /* Per-index scratch for streaming tool calls */
-    struct {
-        char *id;
-        char *name;
-        StrBuf args;
-        bool active;
-        bool emitted_start;
-    } tools[32];
+    /* Dynamic per-index scratch for streaming tool calls */
+    PiAccTool *tools;
     size_t tool_count;
+    size_t tool_cap;
 
     /* Scratch for text/thinking block assembly */
     StrBuf text_buf;
     StrBuf think_buf;
-    int anthropic_block_type[32]; /* 0=text, 1=thinking, 2=tool_use */
-    int anthropic_tool_idx[32];
+    int *anthropic_block_type; /* 0=text, 1=thinking, 2=tool_use */
+    int *anthropic_tool_idx;
+    size_t anthropic_block_cap;
     bool done_called;
     char err_msg[512];
 } PiStreamAccumulator;

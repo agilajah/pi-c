@@ -242,27 +242,33 @@ bool pi_rebuild_self(const PiRebuildOptions *opts, StrBuf *log_out) {
 
     char *inc_dir = pi_path_join(src_dir, "include");
     char *src_sub = pi_path_join(src_dir, "src");
-    StrBuf inc_flag, src_flag, def_flag;
+    char *qjs_dir = pi_path_join(src_dir, "vendor/quickjs");
+    char *qjs_obj = pi_path_join(qjs_dir, "quickjs-amalgam.o");
+    char *qjs_src = pi_path_join(qjs_dir, "quickjs-amalgam.c");
+    StrBuf inc_flag, src_flag, qjs_flag, def_flag;
     sb_init(&inc_flag); sb_printf(&inc_flag, "-I%s", inc_dir);
     sb_init(&src_flag); sb_printf(&src_flag, "-I%s", src_sub);
+    sb_init(&qjs_flag); sb_printf(&qjs_flag, "-I%s", qjs_dir);
     sb_init(&def_flag); sb_printf(&def_flag, "-DPI_SRC_DIR=\"%s\"", src_dir);
 
     const char *core_files[] = {
         "str.c", "json.c", "http.c", "settings.c", "oauth.c", "screen.c", "provider.c", "tools.c", "ext.c",
-        "session.c", "context.c", "agent.c", "rebuild.c", "tui.c", "modes.c", "main.c", NULL
+        "session.c", "context.c", "codemode.c", "mcp.c", "goal.c", "subagent.c", "agent.c", "rebuild.c", "tui.c", "modes.c", "main.c", NULL
     };
 
     char *argv[128];
-    char *owned[32];
+    char *owned[40];
     size_t owned_n = 0;
     int argc = 0;
+    bool is_ftlc = (strstr(cc, "ftlc") != NULL);
     argv[argc++] = cc;
-    if (strstr(cc, "ftlc") == NULL) {
+    if (!is_ftlc) {
         argv[argc++] = (char *)"-std=c11";
         argv[argc++] = (char *)"-O2";
     }
     argv[argc++] = inc_flag.data;
     argv[argc++] = src_flag.data;
+    argv[argc++] = qjs_flag.data;
     argv[argc++] = def_flag.data;
     argv[argc++] = (char *)"-o";
     argv[argc++] = tmp_bin.data;
@@ -272,8 +278,17 @@ bool pi_rebuild_self(const PiRebuildOptions *opts, StrBuf *log_out) {
         owned[owned_n++] = f;
         argv[argc++] = f;
     }
-    for (size_t i = 0; i < ext_count && argc < 126; i++) {
+    for (size_t i = 0; i < ext_count && argc < 122; i++) {
         argv[argc++] = exts[i].path;
+    }
+    if (pi_file_exists(qjs_obj)) {
+        argv[argc++] = qjs_obj;
+    } else if (pi_file_exists(qjs_src)) {
+        argv[argc++] = qjs_src;
+    }
+    if (!is_ftlc && argc < 125) {
+        argv[argc++] = (char *)"-lm";
+        argv[argc++] = (char *)"-lpthread";
     }
     argv[argc] = NULL;
 
@@ -341,10 +356,14 @@ bool pi_rebuild_self(const PiRebuildOptions *opts, StrBuf *log_out) {
     for (size_t i = 0; i < ext_count; i++) { free(exts[i].path); free(exts[i].slug); }
     sb_free(&inc_flag);
     sb_free(&src_flag);
+    sb_free(&qjs_flag);
     sb_free(&def_flag);
     sb_free(&tmp_bin);
     free(inc_dir);
     free(src_sub);
+    free(qjs_dir);
+    free(qjs_obj);
+    free(qjs_src);
     free(target);
     free(cc);
     free(src_dir);

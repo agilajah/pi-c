@@ -57,6 +57,20 @@ char *pi_tools_execute(
 );
 
 /* Direct helpers for testing / CLI */
+typedef struct PiBashJob {
+    const char *args_json;
+    char *result;      /* heap-allocated output, caller frees */
+    bool is_error;
+    int64_t elapsed_ms;
+} PiBashJob;
+
+void pi_tool_bash_batch(
+    const char *cwd,
+    PiBashJob *jobs,
+    size_t count,
+    volatile sig_atomic_t *abort_flag
+);
+
 char *pi_tool_read(const char *cwd, const char *args_json, bool *is_error);
 char *pi_tool_write(const char *cwd, const char *args_json, bool *is_error);
 char *pi_tool_edit(const char *cwd, const char *args_json, bool *is_error);

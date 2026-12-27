@@ -822,6 +822,7 @@ void pi_build_request_json(
     PiThinkingLevel thinking,
     StrBuf *out
 ) {
+    sb_reserve(out, msg_count * 128 + 4096);
     if (model->wire == PI_WIRE_ANTHROPIC) {
         build_anthropic_request(model, system_prompt, messages, msg_count, tools, tool_count, thinking, out);
     } else if (model->wire == PI_WIRE_GOOGLE) {
@@ -833,6 +834,52 @@ void pi_build_request_json(
 
 /* ---------- SSE Stream Accumulator & Decoders ---------- */
 
+#define PI_MAX_ACC_ITEMS 4096
+
+static bool ensure_acc_tool(PiStreamAccumulator *acc, size_t idx) {
+    if (idx >= PI_MAX_ACC_ITEMS) return false;
+    if (idx < acc->tool_cap) return true;
+    size_t ncap = acc->tool_cap ? acc->tool_cap : 32;
+    while (ncap <= idx) {
+        ncap *= 2;
+        if (ncap > PI_MAX_ACC_ITEMS) ncap = PI_MAX_ACC_ITEMS;
+    }
+    PiAccTool *nt = (PiAccTool *)realloc(acc->tools, ncap * sizeof(PiAccTool));
+    if (!nt) return false;
+    for (size_t i = acc->tool_cap; i < ncap; i++) {
+        memset(&nt[i], 0, sizeof(PiAccTool));
+        sb_init(&nt[i].args);
+    }
+    acc->tools = nt;
+    acc->tool_cap = ncap;
+    return true;
+}
+
+static bool ensure_anthropic_block(PiStreamAccumulator *acc, size_t idx) {
+    if (idx >= PI_MAX_ACC_ITEMS) return false;
+    if (idx < acc->anthropic_block_cap) return true;
+    size_t ncap = acc->anthropic_block_cap ? acc->anthropic_block_cap : 32;
+    while (ncap <= idx) {
+        ncap *= 2;
+        if (ncap > PI_MAX_ACC_ITEMS) ncap = PI_MAX_ACC_ITEMS;
+    }
+    int *nb = (int *)realloc(acc->anthropic_block_type, ncap * sizeof(int));
+    if (!nb) return false;
+    int *ni = (int *)realloc(acc->anthropic_tool_idx, ncap * sizeof(int));
+    if (!ni) {
+        acc->anthropic_block_type = nb;
+        return false;
+    }
+    for (size_t i = acc->anthropic_block_cap; i < ncap; i++) {
+        nb[i] = 0;
+        ni[i] = -1;
+    }
+    acc->anthropic_block_type = nb;
+    acc->anthropic_tool_idx = ni;
+    acc->anthropic_block_cap = ncap;
+    return true;
+}
+
 void pi_stream_acc_init(PiStreamAccumulator *acc, PiWireFormat wire, const PiStreamCallbacks *cbs) {
     memset(acc, 0, sizeof(*acc));
     acc->wire = wire;
@@ -840,7 +887,6 @@ void pi_stream_acc_init(PiStreamAccumulator *acc, PiWireFormat wire, const PiStr
     if (cbs) acc->cbs = *cbs;
     sb_init(&acc->text_buf);
     sb_init(&acc->think_buf);
-    for (int i = 0; i < 32; i++) sb_init(&acc->tools[i].args);
 }
 
 void pi_stream_acc_free(PiStreamAccumulator *acc) {
@@ -848,11 +894,14 @@ void pi_stream_acc_free(PiStreamAccumulator *acc) {
     free(acc->stop_reason);
     sb_free(&acc->text_buf);
     sb_free(&acc->think_buf);
-    for (int i = 0; i < 32; i++) {
+    for (size_t i = 0; i < acc->tool_cap; i++) {
         free(acc->tools[i].id);
         free(acc->tools[i].name);
         sb_free(&acc->tools[i].args);
     }
+    free(acc->tools);
+    free(acc->anthropic_block_type);
+    free(acc->anthropic_tool_idx);
 }
 
 static void feed_anthropic_sse(PiStreamAccumulator *acc, const char *event, const char *data) {
@@ -878,22 +927,22 @@ static void feed_anthropic_sse(PiStreamAccumulator *acc, const char *event, cons
         int idx = (int)json_get_num(root, "index", 0);
         JsonVal *cb = json_obj_get(root, "content_block");
         const char *bt = json_get_str(cb, "type", "");
-        if (idx >= 0 && idx < 32) {
+        if (idx >= 0 && ensure_anthropic_block(acc, (size_t)idx)) {
             if (strcmp(bt, "thinking") == 0) {
                 acc->anthropic_block_type[idx] = 1;
             } else if (strcmp(bt, "tool_use") == 0) {
                 acc->anthropic_block_type[idx] = 2;
-                int ti = (int)acc->tool_count;
-                if (ti < 32) {
+                size_t ti = acc->tool_count;
+                if (ensure_acc_tool(acc, ti)) {
                     acc->tool_count++;
-                    acc->anthropic_tool_idx[idx] = ti;
+                    acc->anthropic_tool_idx[idx] = (int)ti;
                     acc->tools[ti].active = true;
                     free(acc->tools[ti].id);
                     free(acc->tools[ti].name);
                     acc->tools[ti].id = pi_strdup(json_get_str(cb, "id", ""));
                     acc->tools[ti].name = pi_strdup(json_get_str(cb, "name", ""));
                     if (acc->cbs.on_tool_call_delta) {
-                        acc->cbs.on_tool_call_delta(ti, acc->tools[ti].id, acc->tools[ti].name, "", acc->cbs.userdata);
+                        acc->cbs.on_tool_call_delta((int)ti, acc->tools[ti].id, acc->tools[ti].name, "", acc->cbs.userdata);
                     }
                 }
             } else {
@@ -916,10 +965,10 @@ static void feed_anthropic_sse(PiStreamAccumulator *acc, const char *event, cons
                 sb_puts(&acc->think_buf, txt);
                 if (acc->cbs.on_thinking_delta) acc->cbs.on_thinking_delta(txt, acc->cbs.userdata);
             }
-        } else if (strcmp(dt, "input_json_delta") == 0 && idx >= 0 && idx < 32) {
+        } else if (strcmp(dt, "input_json_delta") == 0 && idx >= 0 && (size_t)idx < acc->anthropic_block_cap) {
             int ti = acc->anthropic_tool_idx[idx];
             const char *pj = json_get_str(d, "partial_json", "");
-            if (ti >= 0 && ti < 32 && pj[0]) {
+            if (ti >= 0 && (size_t)ti < acc->tool_cap && pj[0]) {
                 sb_puts(&acc->tools[ti].args, pj);
                 if (acc->cbs.on_tool_call_delta) {
                     acc->cbs.on_tool_call_delta(ti, acc->tools[ti].id, acc->tools[ti].name, pj, acc->cbs.userdata);
@@ -987,7 +1036,7 @@ static void feed_openai_sse(PiStreamAccumulator *acc, const char *data) {
             for (size_t i = 0; i < tlen; i++) {
                 JsonVal *tc = json_arr_get(tcs, i);
                 int idx = (int)json_get_num(tc, "index", (double)i);
-                if (idx < 0 || idx >= 32) continue;
+                if (idx < 0 || !ensure_acc_tool(acc, (size_t)idx)) continue;
                 if ((size_t)(idx + 1) > acc->tool_count) acc->tool_count = (size_t)(idx + 1);
                 acc->tools[idx].active = true;
                 const char *id = json_get_str(tc, "id", NULL);
@@ -1058,19 +1107,19 @@ static void feed_google_sse(PiStreamAccumulator *acc, const char *data) {
             }
             JsonVal *fc = json_obj_get(part, "functionCall");
             if (fc) {
-                int ti = (int)acc->tool_count;
-                if (ti < 32) {
+                size_t ti = acc->tool_count;
+                if (ensure_acc_tool(acc, ti)) {
                     acc->tool_count++;
                     acc->tools[ti].active = true;
                     char idbuf[32];
-                    snprintf(idbuf, sizeof(idbuf), "call_g_%d", ti + 1);
+                    snprintf(idbuf, sizeof(idbuf), "call_g_%zu", ti + 1);
                     acc->tools[ti].id = pi_strdup(idbuf);
                     acc->tools[ti].name = pi_strdup(json_get_str(fc, "name", ""));
                     JsonVal *args = json_obj_get(fc, "args");
                     if (args) json_stringify(args, &acc->tools[ti].args);
                     else sb_puts(&acc->tools[ti].args, "{}");
                     if (acc->cbs.on_tool_call_delta) {
-                        acc->cbs.on_tool_call_delta(ti, acc->tools[ti].id, acc->tools[ti].name,
+                        acc->cbs.on_tool_call_delta((int)ti, acc->tools[ti].id, acc->tools[ti].name,
                             acc->tools[ti].args.data ? acc->tools[ti].args.data : "{}", acc->cbs.userdata);
                     }
                 }
@@ -1093,7 +1142,7 @@ void pi_stream_acc_finalize(PiStreamAccumulator *acc, const PiModelInfo *model) 
     if (acc->text_buf.len > 0) {
         pi_msg_add_text(&acc->assistant_msg, acc->text_buf.data);
     }
-    for (size_t i = 0; i < acc->tool_count && i < 32; i++) {
+    for (size_t i = 0; i < acc->tool_count && i < acc->tool_cap; i++) {
         if (!acc->tools[i].active) continue;
         char fallback_id[32];
         snprintf(fallback_id, sizeof(fallback_id), "call_%zu", i + 1);

@@ -1,0 +1,297 @@
+#include "subagent.h"
+#include "agent.h"
+#include "json.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define PI_MAX_SUBAGENT_DEPTH 3
+#define PI_MAX_PARALLEL_SUBAGENTS 8
+
+void pi_subagent_log_init(PiSubagentLog *log) {
+    memset(log, 0, sizeof(*log));
+}
+
+void pi_subagent_log_free(PiSubagentLog *log) {
+    if (!log) return;
+    for (size_t i = 0; i < log->count; i++) {
+        free(log->items[i].role);
+        free(log->items[i].task_preview);
+    }
+    memset(log, 0, sizeof(*log));
+}
+
+void pi_subagent_log_add(PiSubagentLog *log, const char *role, const char *task, bool ok, int64_t elapsed_ms) {
+    if (!log) return;
+    if (log->count >= 32) {
+        free(log->items[0].role);
+        free(log->items[0].task_preview);
+        memmove(&log->items[0], &log->items[1], 31 * sizeof(PiSubagentRecord));
+        log->count = 31;
+    }
+    PiSubagentRecord *r = &log->items[log->count++];
+    r->role = pi_strdup(role && role[0] ? role : "worker");
+    size_t tl = task ? strlen(task) : 0;
+    if (tl > 64) tl = 64;
+    r->task_preview = task ? pi_strndup(task, tl) : pi_strdup("");
+    r->ok = ok;
+    r->elapsed_ms = elapsed_ms;
+}
+
+char *pi_subagent_format_log(const PiSubagentLog *log) {
+    StrBuf sb;
+    sb_init(&sb);
+    if (!log || log->count == 0) {
+        sb_puts(&sb, "No subagent runs yet in this session.");
+        return sb_take(&sb);
+    }
+    sb_printf(&sb, "Subagent runs (%zu):\n", log->count);
+    for (size_t i = 0; i < log->count; i++) {
+        const PiSubagentRecord *r = &log->items[i];
+        sb_printf(&sb, "  - [%s] %s (%lld ms): %s\n",
+            r->ok ? "ok" : "err", r->role, (long long)r->elapsed_ms, r->task_preview);
+    }
+    return sb_take(&sb);
+}
+
+static char *run_single_subagent(
+    PiAgent *parent,
+    const char *task,
+    const char *role,
+    const char *model_opt,
+    int max_turns,
+    bool *is_error
+) {
+    if (is_error) *is_error = false;
+    if (max_turns < 1) max_turns = 15;
+    if (max_turns > 30) max_turns = 30;
+
+    PiAgent child;
+    const PiModelInfo *use_model = parent->model;
+    PiModelInfo custom_m;
+    PiThinkingLevel tl = parent->thinking;
+    if (model_opt && model_opt[0]) {
+        char merr[128];
+        const PiModelInfo *resolved = pi_resolve_model(NULL, model_opt, parent->api_key, &tl, &custom_m, merr, sizeof(merr));
+        if (resolved) {
+            use_model = resolved;
+        }
+    }
+
+    pi_agent_init(&child, parent->cwd, use_model, parent->api_key, tl, false, false);
+    if (use_model == &custom_m) {
+        child.custom_model = custom_m;
+        child.model = &child.custom_model;
+    }
+    free(child.base_url);
+    child.base_url = parent->base_url ? pi_strdup(parent->base_url) : pi_get_base_url(child.model);
+    child.depth = parent->depth + 1;
+    child.max_turns = max_turns;
+    child.no_mcp = parent->no_mcp;
+
+    StrBuf out, err;
+    sb_init(&out);
+    sb_init(&err);
+    int64_t t0 = pi_now_ms();
+    bool ok = pi_agent_prompt(&child, task, NULL, &out, &err);
+    int64_t elapsed = pi_now_ms() - t0;
+    pi_agent_free(&child);
+
+    pi_subagent_log_add(&parent->subagent_log, role, task, ok, elapsed);
+
+    StrBuf res;
+    sb_init(&res);
+    if (!ok) {
+        if (is_error) *is_error = true;
+        sb_printf(&res, "[subagent:%s error] %s", role && role[0] ? role : "worker", err.data ? err.data : "failed");
+    } else {
+        sb_printf(&res, "[subagent:%s]\n%s", role && role[0] ? role : "worker", out.data ? out.data : "");
+    }
+    sb_free(&out);
+    sb_free(&err);
+    return sb_take(&res);
+}
+
+typedef struct SubProc {
+    size_t idx;
+    pid_t pid;
+    int fd;
+    StrBuf cap;
+    int64_t t0;
+} SubProc;
+
+char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
+    if (is_error) *is_error = false;
+    if (!parent) {
+        if (is_error) *is_error = true;
+        return pi_strdup("subagent parent unavailable");
+    }
+    if (parent->depth >= PI_MAX_SUBAGENT_DEPTH) {
+        if (is_error) *is_error = true;
+        return pi_strdup("subagent max nesting depth (3) reached");
+    }
+
+    char jerr[128];
+    JsonVal *args = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
+    if (!args) {
+        if (is_error) *is_error = true;
+        return pi_strdup(jerr);
+    }
+
+    JsonVal *tasks = json_obj_get(args, "tasks");
+    if (tasks && tasks->type == JSON_ARR && json_arr_len(tasks) > 0) {
+        size_t n = json_arr_len(tasks);
+        if (n > PI_MAX_PARALLEL_SUBAGENTS) n = PI_MAX_PARALLEL_SUBAGENTS;
+
+        char **task_strs = (char **)calloc(n, sizeof(char *));
+        char **roles = (char **)calloc(n, sizeof(char *));
+        char **models = (char **)calloc(n, sizeof(char *));
+        int *turns = (int *)calloc(n, sizeof(int));
+        char **results = (char **)calloc(n, sizeof(char *));
+        bool *oks = (bool *)calloc(n, sizeof(bool));
+        int64_t *elapsed_arr = (int64_t *)calloc(n, sizeof(int64_t));
+
+        for (size_t i = 0; i < n; i++) {
+            JsonVal *it = json_arr_get(tasks, i);
+            const char *t = json_get_str(it, "task", "");
+            const char *r = json_get_str(it, "role", "worker");
+            const char *m = json_get_str(it, "model", NULL);
+            task_strs[i] = pi_strdup(t);
+            roles[i] = pi_strdup(r && r[0] ? r : "worker");
+            models[i] = m ? pi_strdup(m) : NULL;
+            turns[i] = (int)json_get_num(it, "max_turns", 15);
+        }
+        json_free(args);
+
+        SubProc procs[PI_MAX_PARALLEL_SUBAGENTS];
+        size_t active = 0;
+        for (size_t i = 0; i < n; i++) {
+            int fds[2];
+            if (pipe(fds) != 0) {
+                results[i] = pi_strdup("pipe() failed");
+                continue;
+            }
+            fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+            fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+            pid_t pid = fork();
+            if (pid < 0) {
+                close(fds[0]); close(fds[1]);
+                results[i] = pi_strdup("fork() failed");
+                continue;
+            }
+            if (pid == 0) {
+                close(fds[0]);
+                bool serr = false;
+                char *sr = run_single_subagent(parent, task_strs[i], roles[i], models[i], turns[i], &serr);
+                unsigned char status_byte = serr ? 1 : 0;
+                ssize_t w0 = write(fds[1], &status_byte, 1);
+                (void)w0;
+                size_t slen = sr ? strlen(sr) : 0;
+                size_t off = 0;
+                while (off < slen) {
+                    ssize_t w = write(fds[1], sr + off, slen - off);
+                    if (w <= 0) break;
+                    off += (size_t)w;
+                }
+                free(sr);
+                close(fds[1]);
+                _exit(0);
+            }
+            close(fds[1]);
+            fcntl(fds[0], F_SETFL, O_NONBLOCK);
+            procs[active].idx = i;
+            procs[active].pid = pid;
+            procs[active].fd = fds[0];
+            procs[active].t0 = pi_now_ms();
+            sb_init(&procs[active].cap);
+            active++;
+        }
+
+        char buf[4096];
+        while (active > 0) {
+            struct pollfd pfds[PI_MAX_PARALLEL_SUBAGENTS];
+            for (size_t i = 0; i < active; i++) {
+                pfds[i].fd = procs[i].fd;
+                pfds[i].events = POLLIN;
+                pfds[i].revents = 0;
+            }
+            int pr = poll(pfds, (nfds_t)active, 50);
+            if (pr < 0 && errno == EINTR) continue;
+            size_t i = 0;
+            while (i < active) {
+                bool done = false;
+                if (pr > 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    ssize_t r;
+                    while ((r = read(procs[i].fd, buf, sizeof(buf))) > 0) {
+                        sb_putn(&procs[i].cap, buf, (size_t)r);
+                    }
+                    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) done = true;
+                }
+                if (done) {
+                    close(procs[i].fd);
+                    int wst = 0;
+                    waitpid(procs[i].pid, &wst, 0);
+                    size_t idx = procs[i].idx;
+                    elapsed_arr[idx] = pi_now_ms() - procs[i].t0;
+                    if (procs[i].cap.len > 0) {
+                        oks[idx] = (procs[i].cap.data[0] == 0);
+                        results[idx] = pi_strndup(procs[i].cap.data + 1, procs[i].cap.len - 1);
+                    } else {
+                        oks[idx] = false;
+                        results[idx] = pi_strdup("subagent produced no output");
+                    }
+                    sb_free(&procs[i].cap);
+                    active--;
+                    if (i < active) procs[i] = procs[active];
+                } else {
+                    i++;
+                }
+            }
+        }
+
+        StrBuf merged;
+        sb_init(&merged);
+        bool any_err = false;
+        for (size_t i = 0; i < n; i++) {
+            pi_subagent_log_add(&parent->subagent_log, roles[i], task_strs[i], oks[i], elapsed_arr[i]);
+            if (!oks[i]) any_err = true;
+            if (i > 0) sb_puts(&merged, "\n\n");
+            sb_printf(&merged, "--- subagent #%zu (%s) ---\n%s", i + 1, roles[i], results[i] ? results[i] : "");
+            free(task_strs[i]);
+            free(roles[i]);
+            free(models[i]);
+            free(results[i]);
+        }
+        free(task_strs); free(roles); free(models); free(turns);
+        free(results); free(oks); free(elapsed_arr);
+        if (any_err && is_error) *is_error = true;
+        return sb_take(&merged);
+    }
+
+    const char *task = json_get_str(args, "task", NULL);
+    const char *role = json_get_str(args, "role", "worker");
+    const char *model_opt = json_get_str(args, "model", NULL);
+    int max_turns = (int)json_get_num(args, "max_turns", 15);
+    if (!task || !task[0]) {
+        json_free(args);
+        if (is_error) *is_error = true;
+        return pi_strdup("subagent requires 'task' string or 'tasks' array");
+    }
+    char *task_copy = pi_strdup(task);
+    char *role_copy = pi_strdup(role && role[0] ? role : "worker");
+    char *model_copy = model_opt ? pi_strdup(model_opt) : NULL;
+    json_free(args);
+
+    char *res = run_single_subagent(parent, task_copy, role_copy, model_copy, max_turns, is_error);
+    free(task_copy);
+    free(role_copy);
+    free(model_copy);
+    return res;
+}
