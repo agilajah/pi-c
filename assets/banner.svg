@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" fill="none" role="img" aria-label="pi-c 0.1.0 banner light">
+  <defs>
+    <radialGradient id="pb-light-glow" cx="212" cy="276" r="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E45238" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#E45238" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#FAFAFA" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="pb-light-clip">
+      <rect x="0" y="0" width="224" height="224" rx="34"/>
+    </clipPath>
+  </defs>
+
+  <rect width="1280" height="640" fill="#FAFAFA"/>
+  <rect width="1280" height="640" fill="url(#pb-light-glow)"/>
+
+  <!-- Editorial hairline grid -->
+  <line x1="72" y1="0" x2="72" y2="640" stroke="#18181B" stroke-opacity="0.09" stroke-width="1"/>
+  <line x1="1208" y1="0" x2="1208" y2="640" stroke="#18181B" stroke-opacity="0.09" stroke-width="1"/>
+  <line x1="0" y1="84" x2="1280" y2="84" stroke="#18181B" stroke-opacity="0.09" stroke-width="1"/>
+  <line x1="0" y1="468" x2="1280" y2="468" stroke="#18181B" stroke-opacity="0.14" stroke-width="1"/>
+  <line x1="356" y1="468" x2="356" y2="640" stroke="#18181B" stroke-opacity="0.09" stroke-width="1"/>
+  <line x1="640" y1="468" x2="640" y2="640" stroke="#18181B" stroke-opacity="0.09" stroke-width="1"/>
+  <line x1="924" y1="468" x2="924" y2="640" stroke="#18181B" stroke-opacity="0.09" stroke-width="1"/>
+
+  <text x="96" y="51" fill="#18181B" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="600" letter-spacing="1.6">PI-C / 0.1.0</text>
+  <text x="1184" y="51" text-anchor="end" fill="#52525B" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="500" letter-spacing="1.1">SINGLE 555 KB BINARY · C23 + FTLC · MIT</text>
+
+  <g transform="translate(96, 164)">
+    <g clip-path="url(#pb-light-clip)">
+      <rect width="224" height="224" fill="#FFFFFF"/>
+      <rect x="46" y="56" width="132" height="24" rx="7" fill="#E45238"/>
+      <path d="M70 80H94V160C94 168 88 173 80 173H72C68 173 66 170 67 166L70 80Z" fill="#E45238"/>
+      <rect x="130" y="74" width="24" height="99" rx="7" fill="#E45238"/>
+      <rect x="163" y="156" width="16" height="16" rx="4" fill="#18181B"/>
+    </g>
+    <rect x="0.75" y="0.75" width="222.5" height="222.5" rx="33.25" stroke="#18181B" stroke-opacity="0.14" stroke-width="1.5"/>
+  </g>
+
+  <text x="372" y="294" fill="#18181B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="164" font-weight="800" letter-spacing="-7">pi-c</text>
+  <rect x="652" y="269" width="24" height="24" rx="5" fill="#E45238"/>
+  <text x="376" y="366" fill="#27272A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="27" font-weight="500" letter-spacing="-0.4">Minimal coding agent in C. Extend by recompiling in 185 ms.</text>
+  <text x="376" y="402" fill="#52525B" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="16" letter-spacing="0.1">555 KB binary · 696 models / 22 providers · OAuth + API keys · Fullscreen TUI</text>
+
+  <text x="96" y="544" fill="#E45238" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.6">555 KB</text>
+  <text x="96" y="582" fill="#52525B" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13" letter-spacing="1.0">SINGLE NATIVE BINARY</text>
+
+  <text x="384" y="544" fill="#18181B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.6">185 ms</text>
+  <text x="384" y="582" fill="#52525B" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13" letter-spacing="1.0">FTLC REBUILD · 14X VS CLANG</text>
+
+  <text x="668" y="544" fill="#18181B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.6">1.56 MB</text>
+  <text x="668" y="582" fill="#52525B" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13" letter-spacing="1.0">STARTUP RAM · 6.8X TTFT</text>
+
+  <text x="952" y="544" fill="#18181B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.6">696</text>
+  <text x="952" y="582" fill="#52525B" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13" letter-spacing="1.0">MODELS · 22 PROVIDERS</text>
+</svg>

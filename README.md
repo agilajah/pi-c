@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner.png">
+    <img alt="pi-c — Native C23 port of pi compiled with FTLC" src="assets/banner-dark.png" width="100%">
+  </picture>
+</p>
+
 # pi-c
 
 A native C23 port of [earendil-works/pi](https://github.com/earendil-works/pi) compiled with [FTLC](https://github.com/rysana-os/ftlc).
@@ -5,6 +13,8 @@ A native C23 port of [earendil-works/pi](https://github.com/earendil-works/pi) c
 Instead of loading runtime plugins from JS/TS, you extend `pi-c` by dropping a `.c` file into `.pi/c-extensions/` and running `pi rebuild` (or `/rebuild` inside the chat) — FTLC recompiles the entire coding agent and every extension into a single **555 KB** executable in **~185 ms**.
 
 ## Measured Benchmarks (Apple Silicon M1 Pro, macOS)
+
+![pi-c Benchmarks](assets/bench-card.png)
 
 ### Build, size & memory
 
@@ -115,6 +125,14 @@ Extensions are discovered from `ext/*.c` (built-in: `safety_guard`, `todo_tool`,
 - **696 models across 22 providers** synced from [models.dev](https://models.dev/api.json) (refresh anytime with `pi-c update-models` or `make sync-models`), plus `~/.pi/agent/models.json` overlays and `PI_BASE_URL`.
 - **Sessions & Context**: append-only JSONL sessions under `~/.pi/c-sessions/`, `--continue`, `--resume`, `--session`, `--no-session`, `--export <in.jsonl> [out.html]`, project-scoped `AGENTS.md`/`CLAUDE.md`/`.pi/SYSTEM.md` (never walks into `~/.git`), `@file` attachments, and `SKILL.md` discovery.
 - **HTTPS streaming**: system `curl` over pipes with `--http2`, fast IPv4 fallback, and credentials passed in a `0600` temp config file (never exposed in argv).
+
+## Launch Video & Brand Kit
+
+- **Launch video:** [`assets/pi-c-launch.mp4`](assets/pi-c-launch.mp4) — 24s, 1080p60 launch film rendered with Bloodshot (120 BPM score + sculpted 3D `π.` monolith + measured benchmarks).
+- **Hero banners:** [`assets/banner-dark.png`](assets/banner-dark.png) / [`assets/banner.png`](assets/banner.png) (plus matching `.svg` sources).
+- **Logos:** [`assets/logo-dark.png`](assets/logo-dark.png) / [`assets/logo.png`](assets/logo.png) (512×512 @2×, plus `.svg` sources).
+- **Benchmark card:** [`assets/bench-card.png`](assets/bench-card.png) (1280×720 @2×, plus `.svg` source).
+- **GitHub Social Preview:** [`assets/social-card.png`](assets/social-card.png) (1280×640 @2×) — ready to upload under *Repo Settings → Social preview*.
 
 ## License
 

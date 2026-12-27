@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none" role="img" aria-label="pi-c logo light">
+  <defs>
+    <clipPath id="pl-clip">
+      <rect x="0" y="0" width="512" height="512" rx="96"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#pl-clip)">
+    <rect width="512" height="512" fill="#FAFAFA"/>
+    <rect x="116" y="138" width="280" height="48" rx="14" fill="#E45238"/>
+    <path d="M168 186H216V356C216 371 204 382 188 382H172C164 382 160 376 162 368L168 186Z" fill="#E45238"/>
+    <rect x="294" y="186" width="48" height="196" rx="16" fill="#E45238"/>
+    <rect x="362" y="346" width="34" height="34" rx="8" fill="#18181B"/>
+  </g>
+  <rect x="3" y="3" width="506" height="506" rx="93" stroke="#18181B" stroke-opacity="0.12" stroke-width="6"/>
+</svg>

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none" role="img" aria-label="pi-c logo dark">
+  <defs>
+    <radialGradient id="pld-glow" cx="256" cy="210" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F06449" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#F06449" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#141418" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="pld-clip">
+      <rect x="0" y="0" width="512" height="512" rx="96"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#pld-clip)">
+    <rect width="512" height="512" fill="#141418"/>
+    <rect width="512" height="512" fill="url(#pld-glow)"/>
+    <!-- Crisp geometric pi monolith -->
+    <rect x="116" y="138" width="280" height="48" rx="14" fill="#F06449"/>
+    <path d="M168 186H216V356C216 371 204 382 188 382H172C164 382 160 376 162 368L168 186Z" fill="#F06449"/>
+    <rect x="294" y="186" width="48" height="196" rx="16" fill="#F06449"/>
+    <rect x="362" y="346" width="34" height="34" rx="8" fill="#FAFAFA"/>
+  </g>
+  <rect x="3" y="3" width="506" height="506" rx="93" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="6"/>
+</svg>
