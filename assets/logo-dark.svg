@@ -1,31 +1,39 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
   <defs>
-    <radialGradient id="studioD" cx="24%" cy="18%" r="86%">
-      <stop offset="0%" stop-color="#1C1A18"/>
-      <stop offset="52%" stop-color="#0C0D11"/>
-      <stop offset="100%" stop-color="#07080B"/>
+    <radialGradient id="dawnGlowD" cx="72%" cy="86%" r="78%">
+      <stop offset="0%" stop-color="#F6C978" stop-opacity="0.45"/>
+      <stop offset="32%" stop-color="#2563EB" stop-opacity="0.32"/>
+      <stop offset="70%" stop-color="#0A1633"/>
+      <stop offset="100%" stop-color="#050B1B"/>
     </radialGradient>
-    <linearGradient id="metalD" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#F8F9FB"/>
-      <stop offset="55%" stop-color="#D8DCE4"/>
-      <stop offset="100%" stop-color="#9CA3B0"/>
+    <linearGradient id="piLightD" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
     </linearGradient>
+    <filter id="dotGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
   </defs>
 
-  <rect width="512" height="512" rx="112" fill="url(#studioD)"/>
-  <rect x="2" y="2" width="508" height="508" rx="110" fill="none" stroke="#F2F4F8" stroke-opacity="0.12" stroke-width="2"/>
+  <rect width="512" height="512" rx="112" fill="url(#dawnGlowD)"/>
+  <rect x="2" y="2" width="508" height="508" rx="110" fill="none" stroke="#93C5FD" stroke-opacity="0.22" stroke-width="2.5"/>
 
-  <!-- Subtle architectural ripple hairline -->
-  <circle cx="256" cy="256" r="196" fill="none" stroke="#F2F4F8" stroke-opacity="0.06" stroke-width="1"/>
-  <circle cx="256" cy="256" r="158" fill="none" stroke="#F2F4F8" stroke-opacity="0.04" stroke-width="1"/>
+  <!-- Delicate pinpoint stars -->
+  <circle cx="96" cy="108" r="1.8" fill="#FFFFFF" opacity="0.75"/>
+  <circle cx="176" cy="78" r="1.3" fill="#BFDBFE" opacity="0.6"/>
+  <circle cx="408" cy="118" r="1.6" fill="#FEF3C7" opacity="0.8"/>
+  <circle cx="432" cy="196" r="1.2" fill="#FFFFFF" opacity="0.5"/>
+  <circle cx="76" cy="242" r="1.2" fill="#DBEAFE" opacity="0.45"/>
 
-  <!-- Brushed silver geometric pi mark -->
-  <g fill="url(#metalD)">
+  <!-- Luminous silver-white geometric pi -->
+  <g fill="url(#piLightD)">
     <rect x="118" y="146" width="234" height="42" rx="10"/>
     <rect x="160" y="180" width="42" height="196" rx="9" transform="skewX(-4) translate(14 0)"/>
     <rect x="264" y="180" width="42" height="196" rx="9"/>
   </g>
 
-  <!-- Restrained warm tungsten period dot -->
-  <rect x="334" y="334" width="42" height="42" rx="8" fill="#D8B782"/>
+  <!-- Solar gold period dot -->
+  <rect x="334" y="334" width="42" height="42" rx="9" fill="#F6C978" filter="url(#dotGlow)"/>
+  <rect x="334" y="334" width="42" height="42" rx="9" fill="#FDE68A"/>
 </svg>

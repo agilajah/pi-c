@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/banner.png">
-    <img alt="pi-c — Native C23 port of pi compiled with FTLC" src="assets/banner-dark.png" width="100%">
+    <img alt="pi-c — Native C23 port of pi compiled with FTLC" src="assets/banner.png" width="100%">
   </picture>
 </p>
 
@@ -128,7 +128,7 @@ Extensions are discovered from `ext/*.c` (built-in: `safety_guard`, `todo_tool`,
 
 ## Launch Video & Brand Kit
 
-- **Launch video:** [`assets/pi-c-launch.mp4`](assets/pi-c-launch.mp4) — 20s, 1080p physical-cinema film rendered with Bloodshot (procedural oxidized cast-iron/bronze macro gears, SDF liquid-mercury `π` over concentric ripple water, minimalist editorial benchmarks, and luminous `PI-C / FTLC` lockup).
+- **Launch video:** [`assets/pi-c-launch.mp4`](assets/pi-c-launch.mp4) — 18s, 1080p film rendered with Bloodshot (deep-space orbital dawn with mirror-silver SDF `π` & optical glass ring, bright sunlit daylight sky, light-mode editorial benchmarks, and `PI-C / FTLC` sunrise horizon lockup + uplifting D-major score).
 - **Hero banners:** [`assets/banner-dark.png`](assets/banner-dark.png) / [`assets/banner.png`](assets/banner.png) (plus matching `.svg` sources).
 - **Logos:** [`assets/logo-dark.png`](assets/logo-dark.png) / [`assets/logo.png`](assets/logo.png) (512×512 @2×, plus `.svg` sources).
 - **Benchmark card:** [`assets/bench-card.png`](assets/bench-card.png) (1280×720 @2×, plus `.svg` source).
