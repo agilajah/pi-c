@@ -1,44 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <defs>
-    <linearGradient id="ringGradL" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0284C7"/>
-      <stop offset="52%" stop-color="#6D28D9"/>
-      <stop offset="100%" stop-color="#4C1D95"/>
-    </linearGradient>
-    <clipPath id="frontL">
-      <rect x="-256" y="0" width="512" height="256"/>
-    </clipPath>
-    <clipPath id="backL">
-      <rect x="-256" y="-256" width="512" height="256"/>
-    </clipPath>
-  </defs>
+  <rect width="512" height="512" rx="112" fill="#F8F8F6"/>
+  <rect x="2" y="2" width="508" height="508" rx="110" fill="none" stroke="#0B0D12" stroke-opacity="0.10" stroke-width="2.5"/>
 
-  <rect width="512" height="512" rx="112" fill="#F7F9FC"/>
-  <rect x="2" y="2" width="508" height="508" rx="110" fill="none" stroke="#CBD5E1" stroke-width="4"/>
+  <circle cx="256" cy="256" r="196" fill="none" stroke="#0B0D12" stroke-opacity="0.055" stroke-width="1"/>
+  <circle cx="256" cy="256" r="158" fill="none" stroke="#0B0D12" stroke-opacity="0.04" stroke-width="1"/>
 
-  <!-- Back arc of tilted orbital warp ring -->
-  <g transform="translate(256 260)">
-    <g transform="rotate(-22)" clip-path="url(#backL)">
-      <ellipse cx="0" cy="0" rx="194" ry="56" fill="none" stroke="url(#ringGradL)" stroke-width="14" stroke-opacity="0.45"/>
-    </g>
+  <g fill="#0B0D12">
+    <rect x="118" y="146" width="234" height="42" rx="10"/>
+    <rect x="160" y="180" width="42" height="196" rx="9" transform="skewX(-4) translate(14 0)"/>
+    <rect x="264" y="180" width="42" height="196" rx="9"/>
   </g>
 
-  <!-- Midnight navy geometric pi mark -->
-  <g fill="#0B101B">
-    <rect x="122" y="144" width="232" height="44" rx="12"/>
-    <rect x="164" y="180" width="42" height="196" rx="10" transform="skewX(-4.5) translate(16 0)"/>
-    <rect x="266" y="180" width="42" height="196" rx="10"/>
-  </g>
-
-  <!-- Cyan photon period dot -->
-  <rect x="334" y="330" width="42" height="42" rx="10" fill="#0284C7"/>
-
-  <!-- Front arc of tilted orbital warp ring -->
-  <g transform="translate(256 260)">
-    <g transform="rotate(-22)" clip-path="url(#frontL)">
-      <ellipse cx="0" cy="0" rx="194" ry="56" fill="none" stroke="url(#ringGradL)" stroke-width="16"/>
-    </g>
-  </g>
-
-  <circle cx="408" cy="142" r="4" fill="#6D28D9" opacity="0.55"/>
+  <rect x="334" y="334" width="42" height="42" rx="8" fill="#7C5D32"/>
 </svg>

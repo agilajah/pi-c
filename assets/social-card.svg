@@ -1,70 +1,45 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
   <defs>
-    <radialGradient id="sGlowV" cx="76%" cy="50%" r="58%">
-      <stop offset="0%" stop-color="#6D28D9" stop-opacity="0.46"/>
-      <stop offset="55%" stop-color="#1E1B4B" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#070A12" stop-opacity="0"/>
+    <radialGradient id="socWarm" cx="8%" cy="50%" r="52%">
+      <stop offset="0%" stop-color="#6B4A24" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#07080B" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="sGlowC" cx="22%" cy="84%" r="48%">
-      <stop offset="0%" stop-color="#0284C7" stop-opacity="0.26"/>
-      <stop offset="100%" stop-color="#070A12" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="sRing" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="50%" stop-color="#B98EFF"/>
-      <stop offset="100%" stop-color="#6D28D9"/>
+    <linearGradient id="socMetal" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#D5DAE2"/>
+      <stop offset="100%" stop-color="#949CA8"/>
     </linearGradient>
-    <filter id="sBlur" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="6" result="b"/>
-      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-    <pattern id="gridS" width="64" height="64" patternUnits="userSpaceOnUse">
-      <path d="M 64 0 L 0 0 0 64" fill="none" stroke="#94A3B8" stroke-opacity="0.06" stroke-width="1"/>
+    <pattern id="gridS2" width="64" height="64" patternUnits="userSpaceOnUse">
+      <path d="M 64 0 L 0 0 0 64" fill="none" stroke="#F2F4F8" stroke-opacity="0.04" stroke-width="1"/>
     </pattern>
-    <clipPath id="piFrontS"><rect x="-320" y="0" width="640" height="320"/></clipPath>
-    <clipPath id="piBackS"><rect x="-320" y="-320" width="640" height="320"/></clipPath>
   </defs>
 
-  <rect width="1280" height="640" fill="#070A12"/>
-  <rect width="1280" height="640" fill="url(#gridS)"/>
-  <rect width="1280" height="640" fill="url(#sGlowV)"/>
-  <rect width="1280" height="640" fill="url(#sGlowC)"/>
+  <rect width="1280" height="640" fill="#07080B"/>
+  <rect width="1280" height="640" fill="url(#gridS2)"/>
+  <rect width="1280" height="640" fill="url(#socWarm)"/>
+  <rect x="32" y="32" width="1216" height="576" fill="none" stroke="#F2F4F8" stroke-opacity="0.10" stroke-width="1"/>
 
-  <!-- Corner frame -->
-  <rect x="28" y="28" width="1224" height="584" fill="none" stroke="#94A3B8" stroke-opacity="0.16" stroke-width="1"/>
-
-  <!-- Right Alcubierre warp mark -->
-  <g transform="translate(946 318)">
-    <ellipse cx="0" cy="0" rx="250" ry="112" transform="rotate(-18)" fill="none" stroke="#B98EFF" stroke-opacity="0.18" stroke-width="1.5"/>
-    <ellipse cx="0" cy="0" rx="206" ry="82" transform="rotate(-18)" fill="none" stroke="#38BDF8" stroke-opacity="0.26" stroke-width="1.5"/>
-    <g transform="rotate(-22)" clip-path="url(#piBackS)">
-      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="url(#sRing)" stroke-width="13" stroke-opacity="0.64"/>
+  <g transform="translate(956 320)">
+    <circle cx="0" cy="0" r="220" fill="none" stroke="#F2F4F8" stroke-opacity="0.055" stroke-width="1"/>
+    <circle cx="0" cy="0" r="180" fill="none" stroke="#F2F4F8" stroke-opacity="0.085" stroke-width="1"/>
+    <circle cx="0" cy="0" r="140" fill="none" stroke="#D8B782" stroke-opacity="0.14" stroke-width="1"/>
+    <g transform="translate(-112 -112) scale(0.96)" fill="url(#socMetal)">
+      <rect x="0" y="0" width="212" height="36" rx="9"/>
+      <rect x="38" y="28" width="36" height="174" rx="8" transform="skewX(-4) translate(12 0)"/>
+      <rect x="130" y="28" width="36" height="174" rx="8"/>
+      <rect x="188" y="164" width="36" height="36" rx="7" fill="#D8B782"/>
     </g>
-    <g transform="translate(-112 -112) scale(0.95)" fill="#F4F7FF">
-      <rect x="0" y="0" width="212" height="36" rx="10"/>
-      <rect x="38" y="28" width="36" height="174" rx="9" transform="skewX(-4.5) translate(14 0)"/>
-      <rect x="130" y="28" width="36" height="174" rx="9"/>
-      <rect x="188" y="164" width="36" height="36" rx="9" fill="#38BDF8" filter="url(#sBlur)"/>
-    </g>
-    <g transform="rotate(-22)" clip-path="url(#piFrontS)">
-      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="url(#sRing)" stroke-width="15" filter="url(#sBlur)"/>
-      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="#F4F7FF" stroke-width="2.5" stroke-opacity="0.9"/>
-    </g>
-    <circle cx="152" cy="-120" r="3" fill="#F5C56B"/>
-    <circle cx="-178" cy="100" r="2.8" fill="#38BDF8" filter="url(#sBlur)"/>
   </g>
 
-  <!-- Left bold card text -->
-  <g transform="translate(88 0)">
-    <rect x="0" y="112" width="166" height="34" rx="17" fill="#172036" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.2"/>
-    <text x="83" y="134" text-anchor="middle" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" letter-spacing="2">C23 + FTLC</text>
+  <g transform="translate(96 0)">
+    <text x="0" y="148" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" letter-spacing="3.5" font-weight="500">C23  ·  FTLC</text>
 
-    <text x="-6" y="306" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="168" font-weight="800" letter-spacing="-6">pi-c</text>
-    <text x="292" y="306" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="140" font-weight="800">.</text>
+    <text x="-6" y="304" fill="#F2F4F8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="164" font-weight="700" letter-spacing="-5">pi-c</text>
+    <text x="292" y="304" fill="#D8B782" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="142" font-weight="700">.</text>
 
-    <text x="0" y="378" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="30" font-weight="600">Pi coding agent, compiled faster than light.</text>
-    <text x="0" y="424" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="21" font-weight="500">185ms rebuild  ·  555 KB  ·  696 models</text>
+    <text x="0" y="378" fill="#C7CDD8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="29" font-weight="400">Pi coding agent, compiled in C23 with FTLC.</text>
+    <text x="0" y="422" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="20">185 ms rebuild  ·  555 KB  ·  696 models</text>
 
-    <text x="0" y="534" fill="#B98EFF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="600" letter-spacing="0.5">github.com/agilajah/pi-c</text>
+    <text x="0" y="534" fill="#D8B782" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="500">github.com/agilajah/pi-c</text>
   </g>
 </svg>

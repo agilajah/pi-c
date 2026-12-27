@@ -1,106 +1,74 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
   <defs>
-    <radialGradient id="bGlow" cx="85%" cy="18%" r="55%">
-      <stop offset="0%" stop-color="#4C1D95" stop-opacity="0.34"/>
-      <stop offset="100%" stop-color="#070A12" stop-opacity="0"/>
+    <radialGradient id="benchWarm" cx="8%" cy="16%" r="55%">
+      <stop offset="0%" stop-color="#5B3F1E" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#07080B" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="barV" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#6D28D9"/>
-      <stop offset="100%" stop-color="#B98EFF"/>
-    </linearGradient>
-    <linearGradient id="barC" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#0284C7"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
-    </linearGradient>
-    <pattern id="gridB" width="64" height="64" patternUnits="userSpaceOnUse">
-      <path d="M 64 0 L 0 0 0 64" fill="none" stroke="#94A3B8" stroke-opacity="0.055" stroke-width="1"/>
-    </pattern>
   </defs>
 
-  <rect width="1280" height="720" fill="#070A12"/>
-  <rect width="1280" height="720" fill="url(#gridB)"/>
-  <rect width="1280" height="720" fill="url(#bGlow)"/>
-  <rect x="28" y="28" width="1224" height="664" fill="none" stroke="#94A3B8" stroke-opacity="0.14" stroke-width="1"/>
+  <rect width="1280" height="720" fill="#07080B"/>
+  <rect width="1280" height="720" fill="url(#benchWarm)"/>
+  <rect x="32" y="32" width="1216" height="656" fill="none" stroke="#F2F4F8" stroke-opacity="0.10" stroke-width="1"/>
 
   <!-- Header -->
-  <g transform="translate(72 86)">
-    <text x="0" y="0" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" letter-spacing="3.5" font-weight="600">MEASURED BENCHMARKS  ·  APPLE SILICON M1 PRO (MACOS)</text>
-    <text x="0" y="54" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="44" font-weight="800" letter-spacing="-1">Built to start before you blink.</text>
-    <text x="1136" y="48" text-anchor="end" fill="#B98EFF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="700" letter-spacing="2">pi-c / FTLC</text>
+  <g transform="translate(96 102)">
+    <text x="0" y="0" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" letter-spacing="3">MEASURED ON APPLE SILICON M1 PRO  ·  MACOS</text>
+    <text x="0" y="54" fill="#F2F4F8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="44" font-weight="700" letter-spacing="-1">Benchmarks</text>
+    <text x="1088" y="48" text-anchor="end" fill="#D8B782" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="600" letter-spacing="3">PI-C / FTLC</text>
   </g>
 
-  <!-- Two main comparison panels -->
-  <!-- Panel 1: Clean Build Speed -->
-  <g transform="translate(72 190)">
-    <rect width="548" height="284" rx="14" fill="#0E1322" stroke="#334155" stroke-width="1.2"/>
-    <text x="32" y="44" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="2.2">CLEAN BUILD (19 C FILES, 696 MODELS)</text>
-    <text x="516" y="44" text-anchor="end" fill="#B98EFF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700">14.0× FASTER</text>
+  <line x1="96" y1="196" x2="1184" y2="196" stroke="#F2F4F8" stroke-opacity="0.12" stroke-width="1"/>
 
-    <!-- FTLC bar -->
-    <g transform="translate(32 92)">
-      <text x="0" y="0" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="18" font-weight="700">ftlc 0.4.25</text>
-      <text x="484" y="0" text-anchor="end" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">185.6 ms</text>
-      <rect x="0" y="18" width="484" height="28" rx="6" fill="#172036"/>
-      <rect x="0" y="18" width="35" height="28" rx="6" fill="url(#barC)"/>
-    </g>
+  <!-- Row 1: Clean Build -->
+  <g transform="translate(96 238)">
+    <text x="0" y="0" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="2.4">CLEAN BUILD  (19 C FILES, 696 MODELS)</text>
+    <text x="1088" y="46" text-anchor="end" fill="#D8B782" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="76" font-weight="700">14.0×</text>
 
-    <!-- clang bar -->
-    <g transform="translate(32 184)">
-      <text x="0" y="0" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="18" font-weight="600">clang -O3</text>
-      <text x="484" y="0" text-anchor="end" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="600">2,598.9 ms</text>
-      <rect x="0" y="18" width="484" height="28" rx="6" fill="#172036"/>
-      <rect x="0" y="18" width="484" height="28" rx="6" fill="#475569"/>
-    </g>
+    <text x="0" y="44" fill="#F2F4F8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="20" font-weight="600">ftlc 0.4.25</text>
+    <rect x="176" y="34" width="46" height="6" fill="#F2F4F8"/>
+    <text x="240" y="44" fill="#F2F4F8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="500">185.6 ms</text>
+
+    <text x="0" y="88" fill="#8E96A4" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="18" font-weight="400">clang -O3</text>
+    <rect x="176" y="80" width="640" height="3" fill="#444A56"/>
+    <text x="834" y="87" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15">2,598.9 ms</text>
   </g>
 
-  <!-- Panel 2: Head-to-head TTFT -->
-  <g transform="translate(660 190)">
-    <rect width="548" height="284" rx="14" fill="#0E1322" stroke="#334155" stroke-width="1.2"/>
-    <text x="32" y="44" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="2.2">LIVE TTFT (GEMINI-4-NEON, "REPLY OK")</text>
-    <text x="516" y="44" text-anchor="end" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700">6.8× FASTER</text>
+  <line x1="96" y1="364" x2="1184" y2="364" stroke="#F2F4F8" stroke-opacity="0.10" stroke-width="1"/>
 
-    <!-- pi-c bar -->
-    <g transform="translate(32 92)">
-      <text x="0" y="0" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="18" font-weight="700">pi-c (off · 30ms startup)</text>
-      <text x="484" y="0" text-anchor="end" fill="#B98EFF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">2.55 s</text>
-      <rect x="0" y="18" width="484" height="28" rx="6" fill="#172036"/>
-      <rect x="0" y="18" width="71" height="28" rx="6" fill="url(#barV)"/>
-    </g>
+  <!-- Row 2: Live TTFT -->
+  <g transform="translate(96 406)">
+    <text x="0" y="0" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="2.4">LIVE TTFT  (GEMINI-4-NEON, "REPLY OK")</text>
+    <text x="1088" y="46" text-anchor="end" fill="#D8B782" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="76" font-weight="700">6.8×</text>
 
-    <!-- Node pi bar -->
-    <g transform="translate(32 184)">
-      <text x="0" y="0" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="18" font-weight="600">Node pi (low · 9.8s startup)</text>
-      <text x="484" y="0" text-anchor="end" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="600">17.33 s</text>
-      <rect x="0" y="18" width="484" height="28" rx="6" fill="#172036"/>
-      <rect x="0" y="18" width="484" height="28" rx="6" fill="#475569"/>
-    </g>
+    <text x="0" y="44" fill="#F2F4F8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="20" font-weight="600">pi-c (off)</text>
+    <rect x="176" y="34" width="94" height="6" fill="#F2F4F8"/>
+    <text x="288" y="44" fill="#F2F4F8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="500">2.55 s</text>
+    <text x="380" y="43" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">30 ms startup</text>
+
+    <text x="0" y="88" fill="#8E96A4" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="18" font-weight="400">node pi (low)</text>
+    <rect x="176" y="80" width="640" height="3" fill="#444A56"/>
+    <text x="834" y="87" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15">17.33 s  (9.8 s startup)</text>
   </g>
 
-  <!-- Bottom 4 KPI cards -->
-  <g transform="translate(72 512)">
+  <line x1="96" y1="534" x2="1184" y2="534" stroke="#F2F4F8" stroke-opacity="0.10" stroke-width="1"/>
+
+  <!-- Bottom 4 quiet editorial stats -->
+  <g transform="translate(96 584)">
     <g>
-      <rect width="268" height="128" rx="12" fill="#0E1322" stroke="#38BDF8" stroke-opacity="0.38" stroke-width="1.2"/>
-      <text x="26" y="42" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2">BINARY SIZE</text>
-      <text x="26" y="88" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="40" font-weight="800">555 KB</text>
-      <text x="26" y="110" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">single static exe</text>
+      <text x="0" y="0" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" letter-spacing="2">SINGLE BINARY</text>
+      <text x="0" y="38" fill="#F2F4F8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="36" font-weight="700">555 KB</text>
     </g>
-    <g transform="translate(289 0)">
-      <rect width="268" height="128" rx="12" fill="#0E1322" stroke="#8B5CF6" stroke-opacity="0.45" stroke-width="1.2"/>
-      <text x="26" y="42" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2">PEAK RSS (START)</text>
-      <text x="26" y="88" fill="#B98EFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="40" font-weight="800">1.56 MB</text>
-      <text x="26" y="110" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">7.06 MB streaming</text>
+    <g transform="translate(278 0)">
+      <text x="0" y="0" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" letter-spacing="2">PEAK RSS (START)</text>
+      <text x="0" y="38" fill="#F2F4F8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="36" font-weight="700">1.56 MB</text>
     </g>
-    <g transform="translate(578 0)">
-      <rect width="268" height="128" rx="12" fill="#0E1322" stroke="#334155" stroke-width="1.2"/>
-      <text x="26" y="42" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2">COLD START</text>
-      <text x="26" y="88" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="40" font-weight="800">14.3 ms</text>
-      <text x="26" y="110" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">8.12 ms min (696 models)</text>
+    <g transform="translate(556 0)">
+      <text x="0" y="0" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" letter-spacing="2">STREAM RSS</text>
+      <text x="0" y="38" fill="#F2F4F8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="36" font-weight="700">7.06 MB</text>
     </g>
-    <g transform="translate(867 0)">
-      <rect width="269" height="128" rx="12" fill="#0E1322" stroke="#334155" stroke-width="1.2"/>
-      <text x="26" y="42" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2">EXT REBUILD</text>
-      <text x="26" y="88" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="40" font-weight="800">153–189</text>
-      <text x="26" y="110" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">ms (+ execv in place)</text>
+    <g transform="translate(834 0)">
+      <text x="0" y="0" fill="#8E96A4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" letter-spacing="2">EXT REBUILD</text>
+      <text x="0" y="38" fill="#D8B782" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="36" font-weight="700">153–189 ms</text>
     </g>
   </g>
 </svg>

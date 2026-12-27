@@ -1,92 +1,58 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
   <defs>
-    <radialGradient id="washV" cx="80%" cy="46%" r="54%">
-      <stop offset="0%" stop-color="#6D28D9" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#F7F9FC" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="washC" cx="68%" cy="76%" r="44%">
-      <stop offset="0%" stop-color="#0284C7" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#F7F9FC" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="ringL" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0284C7"/>
-      <stop offset="52%" stop-color="#6D28D9"/>
-      <stop offset="100%" stop-color="#4C1D95"/>
-    </linearGradient>
-    <linearGradient id="ruleL" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#0284C7"/>
-      <stop offset="55%" stop-color="#6D28D9"/>
-      <stop offset="100%" stop-color="#6D28D9" stop-opacity="0"/>
-    </linearGradient>
-    <pattern id="gridL" width="64" height="64" patternUnits="userSpaceOnUse">
-      <path d="M 64 0 L 0 0 0 64" fill="none" stroke="#0B101B" stroke-opacity="0.055" stroke-width="1"/>
+    <pattern id="gridL2" width="64" height="64" patternUnits="userSpaceOnUse">
+      <path d="M 64 0 L 0 0 0 64" fill="none" stroke="#0B0D12" stroke-opacity="0.045" stroke-width="1"/>
     </pattern>
-    <clipPath id="piFrontBL"><rect x="-320" y="0" width="640" height="320"/></clipPath>
-    <clipPath id="piBackBL"><rect x="-320" y="-320" width="640" height="320"/></clipPath>
   </defs>
 
-  <rect width="1280" height="640" fill="#F7F9FC"/>
-  <rect width="1280" height="640" fill="url(#gridL)"/>
-  <rect width="1280" height="640" fill="url(#washV)"/>
-  <rect width="1280" height="640" fill="url(#washC)"/>
-  <rect x="28" y="28" width="1224" height="584" fill="none" stroke="#0B101B" stroke-opacity="0.12" stroke-width="1"/>
+  <rect width="1280" height="640" fill="#F8F8F6"/>
+  <rect width="1280" height="640" fill="url(#gridL2)"/>
+  <rect x="32" y="32" width="1216" height="576" fill="none" stroke="#0B0D12" stroke-opacity="0.10" stroke-width="1"/>
 
-  <!-- Orbital warp emblem on the right -->
-  <g transform="translate(950 302)">
-    <ellipse cx="0" cy="0" rx="260" ry="118" transform="rotate(-18)" fill="none" stroke="#6D28D9" stroke-opacity="0.16" stroke-width="1.5"/>
-    <ellipse cx="0" cy="0" rx="212" ry="86" transform="rotate(-18)" fill="none" stroke="#0284C7" stroke-opacity="0.22" stroke-width="1.5"/>
+  <g transform="translate(960 320)">
+    <circle cx="0" cy="0" r="228" fill="none" stroke="#0B0D12" stroke-opacity="0.055" stroke-width="1"/>
+    <circle cx="0" cy="0" r="186" fill="none" stroke="#0B0D12" stroke-opacity="0.085" stroke-width="1"/>
+    <circle cx="0" cy="0" r="144" fill="none" stroke="#7C5D32" stroke-opacity="0.18" stroke-width="1"/>
 
-    <g transform="rotate(-22)" clip-path="url(#piBackBL)">
-      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="url(#ringL)" stroke-width="12" stroke-opacity="0.48"/>
+    <g transform="translate(-112 -112) scale(0.96)" fill="#0B0D12">
+      <rect x="0" y="0" width="212" height="36" rx="9"/>
+      <rect x="38" y="28" width="36" height="174" rx="8" transform="skewX(-4) translate(12 0)"/>
+      <rect x="130" y="28" width="36" height="174" rx="8"/>
+      <rect x="188" y="164" width="36" height="36" rx="7" fill="#7C5D32"/>
     </g>
-
-    <g transform="translate(-108 -108) scale(0.92)" fill="#0B101B">
-      <rect x="0" y="0" width="212" height="36" rx="10"/>
-      <rect x="38" y="28" width="36" height="174" rx="9" transform="skewX(-4.5) translate(14 0)"/>
-      <rect x="130" y="28" width="36" height="174" rx="9"/>
-      <rect x="188" y="164" width="36" height="36" rx="9" fill="#0284C7"/>
-    </g>
-
-    <g transform="rotate(-22)" clip-path="url(#piFrontBL)">
-      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="url(#ringL)" stroke-width="14"/>
-    </g>
-
-    <circle cx="-186" cy="-84" r="3" fill="#0284C7"/>
-    <circle cx="176" cy="96" r="3.5" fill="#6D28D9"/>
   </g>
 
-  <!-- Left editorial lockup -->
-  <g transform="translate(88 0)">
-    <text x="0" y="148" fill="#0284C7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" letter-spacing="3.5" font-weight="700">PORT OF EARENDIL-WORKS/PI  ·  C23 + FTLC</text>
+  <g transform="translate(92 0)">
+    <text x="0" y="152" fill="#646C79" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" letter-spacing="3.5" font-weight="600">C23  ·  FTLC  ·  PORT OF EARENDIL-WORKS/PI</text>
 
-    <text x="-6" y="294" fill="#0B101B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="148" font-weight="800" letter-spacing="-5">pi-c</text>
-    <text x="276" y="294" fill="#6D28D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="96" font-weight="300" opacity="0.6">/</text>
-    <text x="322" y="294" fill="#0284C7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="68" font-weight="700" letter-spacing="5">FTLC</text>
+    <text x="-6" y="294" fill="#0B0D12" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="146" font-weight="700" letter-spacing="-4">pi-c</text>
+    <text x="278" y="294" fill="#646C79" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="84" font-weight="200">/</text>
+    <text x="320" y="294" fill="#7C5D32" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="60" font-weight="600" letter-spacing="5">FTLC</text>
 
-    <rect x="0" y="330" width="540" height="2.5" fill="url(#ruleL)"/>
+    <line x1="0" y1="330" x2="520" y2="330" stroke="#0B0D12" stroke-opacity="0.16" stroke-width="1"/>
 
-    <text x="0" y="382" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="26" font-weight="500">Zero runtime plugins. Extend by recompiling everything</text>
-    <text x="0" y="418" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="26" font-weight="500">into one 555 KB binary in 185 ms.</text>
+    <text x="0" y="382" fill="#3B424E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="25" font-weight="400">Zero runtime plugins. Extend by recompiling</text>
+    <text x="0" y="416" fill="#3B424E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="25" font-weight="400">everything into one 555 KB binary.</text>
 
     <g transform="translate(0 492)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
       <g>
-        <text x="0" y="0" fill="#64748B" font-size="12" letter-spacing="2">REBUILD</text>
-        <text x="0" y="32" fill="#0284C7" font-size="26" font-weight="700">185ms</text>
+        <text x="0" y="0" fill="#646C79" font-size="11.5" letter-spacing="2">REBUILD</text>
+        <text x="0" y="30" fill="#0B0D12" font-size="24" font-weight="600">185 ms</text>
       </g>
-      <line x1="126" y1="-16" x2="126" y2="36" stroke="#CBD5E1" stroke-width="1"/>
-      <g transform="translate(154 0)">
-        <text x="0" y="0" fill="#64748B" font-size="12" letter-spacing="2">BINARY</text>
-        <text x="0" y="32" fill="#0B101B" font-size="26" font-weight="700">555 KB</text>
+      <line x1="128" y1="-16" x2="128" y2="34" stroke="#0B0D12" stroke-opacity="0.12" stroke-width="1"/>
+      <g transform="translate(156 0)">
+        <text x="0" y="0" fill="#646C79" font-size="11.5" letter-spacing="2">BINARY</text>
+        <text x="0" y="30" fill="#0B0D12" font-size="24" font-weight="600">555 KB</text>
       </g>
-      <line x1="296" y1="-16" x2="296" y2="36" stroke="#CBD5E1" stroke-width="1"/>
-      <g transform="translate(324 0)">
-        <text x="0" y="0" fill="#64748B" font-size="12" letter-spacing="2">RAM</text>
-        <text x="0" y="32" fill="#6D28D9" font-size="26" font-weight="700">1.56 MB</text>
+      <line x1="294" y1="-16" x2="294" y2="34" stroke="#0B0D12" stroke-opacity="0.12" stroke-width="1"/>
+      <g transform="translate(322 0)">
+        <text x="0" y="0" fill="#646C79" font-size="11.5" letter-spacing="2">STARTUP</text>
+        <text x="0" y="30" fill="#7C5D32" font-size="24" font-weight="600">1.56 MB</text>
       </g>
-      <line x1="478" y1="-16" x2="478" y2="36" stroke="#CBD5E1" stroke-width="1"/>
-      <g transform="translate(506 0)">
-        <text x="0" y="0" fill="#64748B" font-size="12" letter-spacing="2">CATALOG</text>
-        <text x="0" y="32" fill="#0B101B" font-size="26" font-weight="700">696</text>
+      <line x1="472" y1="-16" x2="472" y2="34" stroke="#0B0D12" stroke-opacity="0.12" stroke-width="1"/>
+      <g transform="translate(500 0)">
+        <text x="0" y="0" fill="#646C79" font-size="11.5" letter-spacing="2">MODELS</text>
+        <text x="0" y="30" fill="#0B0D12" font-size="24" font-weight="600">696</text>
       </g>
     </g>
   </g>
