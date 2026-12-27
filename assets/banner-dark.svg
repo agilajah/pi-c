@@ -1,59 +1,113 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" fill="none" role="img" aria-label="pi-c 0.1.0 banner dark">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
   <defs>
-    <radialGradient id="pb-dark-glow" cx="212" cy="276" r="340" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F06449" stop-opacity="0.24"/>
-      <stop offset="55%" stop-color="#F06449" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#09090B" stop-opacity="0"/>
+    <radialGradient id="nebulaR" cx="80%" cy="46%" r="58%">
+      <stop offset="0%" stop-color="#4C1D95" stop-opacity="0.46"/>
+      <stop offset="48%" stop-color="#1E1B4B" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#070A12" stop-opacity="0"/>
     </radialGradient>
-    <clipPath id="pb-dark-clip">
-      <rect x="0" y="0" width="224" height="224" rx="34"/>
-    </clipPath>
+    <radialGradient id="nebulaC" cx="68%" cy="76%" r="44%">
+      <stop offset="0%" stop-color="#0284C7" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#070A12" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ringA" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#B98EFF"/>
+      <stop offset="100%" stop-color="#6D28D9"/>
+    </linearGradient>
+    <linearGradient id="ruleBeam" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#B98EFF"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="softGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <pattern id="gridD" width="64" height="64" patternUnits="userSpaceOnUse">
+      <path d="M 64 0 L 0 0 0 64" fill="none" stroke="#94A3B8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+    <clipPath id="piFrontB"><rect x="-320" y="0" width="640" height="320"/></clipPath>
+    <clipPath id="piBackB"><rect x="-320" y="-320" width="640" height="320"/></clipPath>
   </defs>
 
-  <rect width="1280" height="640" fill="#09090B"/>
-  <rect width="1280" height="640" fill="url(#pb-dark-glow)"/>
+  <rect width="1280" height="640" fill="#070A12"/>
+  <rect width="1280" height="640" fill="url(#gridD)"/>
+  <rect width="1280" height="640" fill="url(#nebulaR)"/>
+  <rect width="1280" height="640" fill="url(#nebulaC)"/>
 
-  <!-- Editorial hairline grid -->
-  <line x1="72" y1="0" x2="72" y2="640" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1"/>
-  <line x1="1208" y1="0" x2="1208" y2="640" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1"/>
-  <line x1="0" y1="84" x2="1280" y2="84" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1"/>
-  <line x1="0" y1="468" x2="1280" y2="468" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
-  <line x1="356" y1="468" x2="356" y2="640" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1"/>
-  <line x1="640" y1="468" x2="640" y2="640" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1"/>
-  <line x1="924" y1="468" x2="924" y2="640" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1"/>
+  <!-- Subtle outer frame lines -->
+  <rect x="28" y="28" width="1224" height="584" fill="none" stroke="#94A3B8" stroke-opacity="0.14" stroke-width="1"/>
 
-  <!-- Top meta bar -->
-  <text x="96" y="51" fill="#FAFAFA" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="600" letter-spacing="1.6">PI-C / 0.1.0</text>
-  <text x="1184" y="51" text-anchor="end" fill="#A1A1AA" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="500" letter-spacing="1.1">SINGLE 555 KB BINARY · C23 + FTLC · MIT</text>
+  <!-- Orbital warp emblem on the right -->
+  <g transform="translate(950 302)">
+    <!-- Ambient concentric spacetime rings -->
+    <ellipse cx="0" cy="0" rx="260" ry="118" transform="rotate(-18)" fill="none" stroke="#B98EFF" stroke-opacity="0.16" stroke-width="1.5"/>
+    <ellipse cx="0" cy="0" rx="212" ry="86" transform="rotate(-18)" fill="none" stroke="#38BDF8" stroke-opacity="0.22" stroke-width="1.5"/>
 
-  <!-- Geometric pi mark -->
-  <g transform="translate(96, 164)">
-    <g clip-path="url(#pb-dark-clip)">
-      <rect width="224" height="224" fill="#141418"/>
-      <rect x="46" y="56" width="132" height="24" rx="7" fill="#F06449"/>
-      <path d="M70 80H94V160C94 168 88 173 80 173H72C68 173 66 170 67 166L70 80Z" fill="#F06449"/>
-      <rect x="130" y="74" width="24" height="99" rx="7" fill="#F06449"/>
-      <rect x="163" y="156" width="16" height="16" rx="4" fill="#FAFAFA"/>
+    <!-- Back arc -->
+    <g transform="rotate(-22)" clip-path="url(#piBackB)">
+      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="url(#ringA)" stroke-width="12" stroke-opacity="0.62"/>
     </g>
-    <rect x="0.75" y="0.75" width="222.5" height="222.5" rx="33.25" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5"/>
+
+    <!-- Sculpted chrome pi -->
+    <g transform="translate(-108 -108) scale(0.92)" fill="#F4F7FF">
+      <rect x="0" y="0" width="212" height="36" rx="10"/>
+      <rect x="38" y="28" width="36" height="174" rx="9" transform="skewX(-4.5) translate(14 0)"/>
+      <rect x="130" y="28" width="36" height="174" rx="9"/>
+      <rect x="188" y="164" width="36" height="36" rx="9" fill="#38BDF8" filter="url(#softGlow)"/>
+    </g>
+
+    <!-- Front luminous arc -->
+    <g transform="rotate(-22)" clip-path="url(#piFrontB)">
+      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="url(#ringA)" stroke-width="14" filter="url(#softGlow)"/>
+      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="#F4F7FF" stroke-width="2.5" stroke-opacity="0.88"/>
+    </g>
+
+    <!-- Photon particles -->
+    <circle cx="-186" cy="-84" r="3" fill="#38BDF8" filter="url(#softGlow)"/>
+    <circle cx="176" cy="96" r="3.5" fill="#B98EFF" filter="url(#softGlow)"/>
+    <circle cx="138" cy="-126" r="2.8" fill="#F5C56B"/>
+    <circle cx="-142" cy="128" r="2" fill="#F4F7FF" opacity="0.75"/>
   </g>
 
-  <!-- Wordmark + copy -->
-  <text x="372" y="294" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="164" font-weight="800" letter-spacing="-7">pi-c</text>
-  <rect x="652" y="269" width="24" height="24" rx="5" fill="#F06449"/>
-  <text x="376" y="366" fill="#E4E4E7" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="27" font-weight="500" letter-spacing="-0.4">Minimal coding agent in C. Extend by recompiling in 185 ms.</text>
-  <text x="376" y="402" fill="#A1A1AA" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="16" letter-spacing="0.1">555 KB binary · 696 models / 22 providers · OAuth + API keys · Fullscreen TUI</text>
+  <!-- Left editorial lockup -->
+  <g transform="translate(88 0)">
+    <!-- Eyebrow tag -->
+    <text x="0" y="148" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" letter-spacing="3.5" font-weight="600">PORT OF EARENDIL-WORKS/PI  ·  C23 + FTLC</text>
 
-  <!-- Bottom 4-column metric bar -->
-  <text x="96" y="544" fill="#F06449" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.6">555 KB</text>
-  <text x="96" y="582" fill="#A1A1AA" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13" letter-spacing="1.0">SINGLE NATIVE BINARY</text>
+    <!-- Main lockup: pi-c / FTLC -->
+    <text x="-6" y="294" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="148" font-weight="800" letter-spacing="-5">pi-c</text>
+    <text x="276" y="294" fill="#B98EFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="96" font-weight="300" opacity="0.7">/</text>
+    <text x="322" y="294" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="68" font-weight="700" letter-spacing="5">FTLC</text>
 
-  <text x="384" y="544" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.6">185 ms</text>
-  <text x="384" y="582" fill="#A1A1AA" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13" letter-spacing="1.0">FTLC REBUILD · 14X VS CLANG</text>
+    <!-- Luminous beam divider -->
+    <rect x="0" y="330" width="540" height="2.5" fill="url(#ruleBeam)"/>
 
-  <text x="668" y="544" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.6">1.56 MB</text>
-  <text x="668" y="582" fill="#A1A1AA" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13" letter-spacing="1.0">STARTUP RAM · 6.8X TTFT</text>
+    <!-- Subtitle -->
+    <text x="0" y="382" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="26" font-weight="500">Zero runtime plugins. Extend by recompiling everything</text>
+    <text x="0" y="418" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="26" font-weight="500">into one 555 KB binary in 185 ms.</text>
 
-  <text x="952" y="544" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.6">696</text>
-  <text x="952" y="582" fill="#A1A1AA" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="13" letter-spacing="1.0">MODELS · 22 PROVIDERS</text>
+    <!-- Telemetry strip -->
+    <g transform="translate(0 492)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+      <g>
+        <text x="0" y="0" fill="#94A3B8" font-size="12" letter-spacing="2">REBUILD</text>
+        <text x="0" y="32" fill="#38BDF8" font-size="26" font-weight="700">185ms</text>
+      </g>
+      <line x1="126" y1="-16" x2="126" y2="36" stroke="#334155" stroke-width="1"/>
+      <g transform="translate(154 0)">
+        <text x="0" y="0" fill="#94A3B8" font-size="12" letter-spacing="2">BINARY</text>
+        <text x="0" y="32" fill="#F4F7FF" font-size="26" font-weight="700">555 KB</text>
+      </g>
+      <line x1="296" y1="-16" x2="296" y2="36" stroke="#334155" stroke-width="1"/>
+      <g transform="translate(324 0)">
+        <text x="0" y="0" fill="#94A3B8" font-size="12" letter-spacing="2">RAM</text>
+        <text x="0" y="32" fill="#B98EFF" font-size="26" font-weight="700">1.56 MB</text>
+      </g>
+      <line x1="478" y1="-16" x2="478" y2="36" stroke="#334155" stroke-width="1"/>
+      <g transform="translate(506 0)">
+        <text x="0" y="0" fill="#94A3B8" font-size="12" letter-spacing="2">CATALOG</text>
+        <text x="0" y="32" fill="#F4F7FF" font-size="26" font-weight="700">696</text>
+      </g>
+    </g>
+  </g>
 </svg>

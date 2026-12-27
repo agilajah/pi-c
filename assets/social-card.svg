@@ -1,65 +1,70 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" fill="none" role="img" aria-label="pi-c social preview card">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
   <defs>
-    <radialGradient id="sc-glow" cx="180" cy="140" r="420" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F06449" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#09090B" stop-opacity="0"/>
+    <radialGradient id="sGlowV" cx="76%" cy="50%" r="58%">
+      <stop offset="0%" stop-color="#6D28D9" stop-opacity="0.46"/>
+      <stop offset="55%" stop-color="#1E1B4B" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#070A12" stop-opacity="0"/>
     </radialGradient>
-    <clipPath id="sc-clip">
-      <rect x="0" y="0" width="128" height="128" rx="22"/>
-    </clipPath>
+    <radialGradient id="sGlowC" cx="22%" cy="84%" r="48%">
+      <stop offset="0%" stop-color="#0284C7" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#070A12" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sRing" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#B98EFF"/>
+      <stop offset="100%" stop-color="#6D28D9"/>
+    </linearGradient>
+    <filter id="sBlur" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <pattern id="gridS" width="64" height="64" patternUnits="userSpaceOnUse">
+      <path d="M 64 0 L 0 0 0 64" fill="none" stroke="#94A3B8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+    <clipPath id="piFrontS"><rect x="-320" y="0" width="640" height="320"/></clipPath>
+    <clipPath id="piBackS"><rect x="-320" y="-320" width="640" height="320"/></clipPath>
   </defs>
 
-  <rect width="1280" height="640" fill="#09090B"/>
-  <rect width="1280" height="640" fill="url(#sc-glow)"/>
-  <rect x="44" y="44" width="1192" height="552" rx="24" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1.5"/>
+  <rect width="1280" height="640" fill="#070A12"/>
+  <rect width="1280" height="640" fill="url(#gridS)"/>
+  <rect width="1280" height="640" fill="url(#sGlowV)"/>
+  <rect width="1280" height="640" fill="url(#sGlowC)"/>
 
-  <!-- Top icon + wordmark + version pill -->
-  <g transform="translate(88, 92)">
-    <g clip-path="url(#sc-clip)">
-      <rect width="128" height="128" fill="#141418"/>
-      <rect x="26" y="32" width="76" height="14" rx="4" fill="#F06449"/>
-      <path d="M40 46H54V92C54 96 50 99 46 99H41C39 99 38 97 38 95L40 46Z" fill="#F06449"/>
-      <rect x="74" y="42" width="14" height="57" rx="4" fill="#F06449"/>
-      <rect x="93" y="89" width="10" height="10" rx="2.5" fill="#FAFAFA"/>
+  <!-- Corner frame -->
+  <rect x="28" y="28" width="1224" height="584" fill="none" stroke="#94A3B8" stroke-opacity="0.16" stroke-width="1"/>
+
+  <!-- Right Alcubierre warp mark -->
+  <g transform="translate(946 318)">
+    <ellipse cx="0" cy="0" rx="250" ry="112" transform="rotate(-18)" fill="none" stroke="#B98EFF" stroke-opacity="0.18" stroke-width="1.5"/>
+    <ellipse cx="0" cy="0" rx="206" ry="82" transform="rotate(-18)" fill="none" stroke="#38BDF8" stroke-opacity="0.26" stroke-width="1.5"/>
+    <g transform="rotate(-22)" clip-path="url(#piBackS)">
+      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="url(#sRing)" stroke-width="13" stroke-opacity="0.64"/>
     </g>
-    <rect x="0.75" y="0.75" width="126.5" height="126.5" rx="21.25" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5"/>
-
-    <text x="164" y="102" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Arial, sans-serif" font-size="112" font-weight="800" letter-spacing="-5">pi-c</text>
-    <rect x="358" y="84" width="17" height="17" rx="4" fill="#F06449"/>
-
-    <rect x="404" y="54" width="96" height="34" rx="17" fill="#F06449" fill-opacity="0.12" stroke="#F06449" stroke-opacity="0.45"/>
-    <text x="452" y="76" text-anchor="middle" fill="#F06449" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="14" font-weight="600">v0.1.0</text>
+    <g transform="translate(-112 -112) scale(0.95)" fill="#F4F7FF">
+      <rect x="0" y="0" width="212" height="36" rx="10"/>
+      <rect x="38" y="28" width="36" height="174" rx="9" transform="skewX(-4.5) translate(14 0)"/>
+      <rect x="130" y="28" width="36" height="174" rx="9"/>
+      <rect x="188" y="164" width="36" height="36" rx="9" fill="#38BDF8" filter="url(#sBlur)"/>
+    </g>
+    <g transform="rotate(-22)" clip-path="url(#piFrontS)">
+      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="url(#sRing)" stroke-width="15" filter="url(#sBlur)"/>
+      <ellipse cx="0" cy="0" rx="184" ry="52" fill="none" stroke="#F4F7FF" stroke-width="2.5" stroke-opacity="0.9"/>
+    </g>
+    <circle cx="152" cy="-120" r="3" fill="#F5C56B"/>
+    <circle cx="-178" cy="100" r="2.8" fill="#38BDF8" filter="url(#sBlur)"/>
   </g>
-  <text x="1192" y="128" text-anchor="end" fill="#71717A" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="14" letter-spacing="1.2">MIT · C23 · FTLC</text>
 
-  <!-- Headline & sub -->
-  <text x="88" y="294" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Arial, sans-serif" font-size="40" font-weight="700" letter-spacing="-1">555 KB coding agent in C — extend by recompiling.</text>
-  <text x="88" y="336" fill="#A1A1AA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Arial, sans-serif" font-size="23">Port of earendil-works/pi compiled with FTLC. Zero runtime plugins, full OAuth &amp; TUI.</text>
+  <!-- Left bold card text -->
+  <g transform="translate(88 0)">
+    <rect x="0" y="112" width="166" height="34" rx="17" fill="#172036" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.2"/>
+    <text x="83" y="134" text-anchor="middle" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" letter-spacing="2">C23 + FTLC</text>
 
-  <!-- Command pill -->
-  <rect x="88" y="368" width="448" height="50" rx="10" fill="#14161D" stroke="#FFFFFF" stroke-opacity="0.14"/>
-  <text x="114" y="400" fill="#F06449" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="18" font-weight="600">$</text>
-  <text x="138" y="400" fill="#FAFAFA" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="18">make &amp;&amp; make test &amp;&amp; make install</text>
+    <text x="-6" y="306" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="168" font-weight="800" letter-spacing="-6">pi-c</text>
+    <text x="292" y="306" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="140" font-weight="800">.</text>
 
-  <!-- 4 Stat Tiles -->
-  <g transform="translate(88, 452)">
-    <rect width="260" height="108" rx="14" fill="#111216" stroke="#F06449" stroke-opacity="0.38"/>
-    <text x="24" y="56" fill="#F06449" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Arial, sans-serif" font-size="40" font-weight="800" letter-spacing="-1.2">555 KB</text>
-    <text x="24" y="84" fill="#71717A" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="12" letter-spacing="0.8">SINGLE BINARY</text>
-  </g>
-  <g transform="translate(368, 452)">
-    <rect width="260" height="108" rx="14" fill="#111216" stroke="#FFFFFF" stroke-opacity="0.11"/>
-    <text x="24" y="56" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Arial, sans-serif" font-size="40" font-weight="800" letter-spacing="-1.2">185 ms</text>
-    <text x="24" y="84" fill="#71717A" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="12" letter-spacing="0.8">FTLC REBUILD</text>
-  </g>
-  <g transform="translate(648, 452)">
-    <rect width="260" height="108" rx="14" fill="#111216" stroke="#FFFFFF" stroke-opacity="0.11"/>
-    <text x="24" y="56" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Arial, sans-serif" font-size="40" font-weight="800" letter-spacing="-1.2">6.8x</text>
-    <text x="24" y="84" fill="#71717A" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="12" letter-spacing="0.8">FASTER TTFT VS PI</text>
-  </g>
-  <g transform="translate(928, 452)">
-    <rect width="264" height="108" rx="14" fill="#111216" stroke="#FFFFFF" stroke-opacity="0.11"/>
-    <text x="24" y="56" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Arial, sans-serif" font-size="40" font-weight="800" letter-spacing="-1.2">696</text>
-    <text x="24" y="84" fill="#71717A" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="12" letter-spacing="0.8">MODELS · 22 PROVIDERS</text>
+    <text x="0" y="378" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="30" font-weight="600">Pi coding agent, compiled faster than light.</text>
+    <text x="0" y="424" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="21" font-weight="500">185ms rebuild  ·  555 KB  ·  696 models</text>
+
+    <text x="0" y="534" fill="#B98EFF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="600" letter-spacing="0.5">github.com/agilajah/pi-c</text>
   </g>
 </svg>
