@@ -1353,15 +1353,18 @@ static void test_wave2_parity(void) {
         PiAgent ag;
         pi_agent_init(&ag, dir, &gm, NULL, PI_THINK_OFF, false, false);
         ASSERT_TRUE(ag.api_key_override == NULL, "PiAgent keeps api_key_override NULL so OAuth auto-refresh runs");
+        pi_agent_free(&ag);
 
         /* Early pi_provider_stream failure (offline mode) must zero assistant_out safely (no SIGSEGV) */
+        PiAgent ag_off;
+        pi_agent_init(&ag_off, dir, &gm, "dummy-key", PI_THINK_OFF, false, false);
         pi_settings_set_offline(true);
         StrBuf perr; sb_init(&perr);
-        bool ok_off = pi_agent_prompt(&ag, "hi", NULL, NULL, &perr);
+        bool ok_off = pi_agent_prompt(&ag_off, "hi", NULL, NULL, &perr);
         ASSERT_TRUE(!ok_off && strstr(perr.data, "offline") != NULL, "offline mode fails cleanly without crashing");
         sb_free(&perr);
         pi_settings_set_offline(false);
-        pi_agent_free(&ag);
+        pi_agent_free(&ag_off);
     }
 
     char cmd[256];
