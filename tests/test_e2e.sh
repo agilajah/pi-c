@@ -411,6 +411,7 @@ send({"id":"p1","type":"prompt","message":"run parallel"})
 evs1 = recv_until(lambda e: e.get("type") == "tool_approval_request")
 req1 = evs1[-1]
 assert req1.get("request_id") == "p1"
+assert req1.get("tool") == "bash" and isinstance(req1.get("args"), dict) and req1["args"].get("command") == "echo PAR_A", f"expected structured tool+args in approval request: {req1}"
 send({"id":"a1","type":"tool_approval_response","approval_id":req1["approval_id"],"allow":False})
 evs2 = recv_until(lambda e: e.get("type") == "tool_approval_request")
 req2 = evs2[-1]
@@ -460,6 +461,16 @@ send({"id":"ab","type":"abort"})
 evs = recv_until(lambda e: e.get("type") == "agent_end" and e.get("request_id") == "pslow", timeout=3.0)
 dt = time.time() - t_abort
 assert evs[-1]["aborted"] is True and dt < 2.0, f"abort too slow or flag missing: dt={dt:.2f} ev={evs[-1]}"
+
+# 8. Idle steer returns not running; idle follow_up runs with its own request_id
+send({"id":"st_idle","type":"steer","message":"late steer"})
+evs = recv_until(lambda e: e.get("id") == "st_idle")
+assert evs[-1]["success"] is False and "not running" in evs[-1].get("error", ""), f"expected idle steer error: {evs[-1]}"
+
+state["mode"] = "parallel_bash"
+send({"id":"fu_1","type":"follow_up","message":"run follow_up"})
+evs = recv_until(lambda e: e.get("type") == "agent_end" and e.get("request_id") == "fu_1", timeout=5.0)
+assert evs[-1]["ok"] is True
 
 send({"id":"sh","type":"shutdown"})
 recv_until(lambda e: e.get("id") == "sh")

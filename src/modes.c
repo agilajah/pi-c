@@ -47,6 +47,7 @@ static void json_emit_line(const char *line) {
 }
 
 typedef struct RpcQueueNode {
+    char *req_id;
     char *text;
     struct RpcQueueNode *next;
 } RpcQueueNode;
@@ -56,10 +57,11 @@ typedef struct RpcQueue {
     RpcQueueNode *tail;
 } RpcQueue;
 
-static void rpc_q_push(RpcQueue *q, const char *text) {
+static void rpc_q_push_req(RpcQueue *q, const char *req_id, const char *text) {
     if (!q || !text) return;
     RpcQueueNode *n = (RpcQueueNode *)calloc(1, sizeof(RpcQueueNode));
     if (!n) return;
+    n->req_id = (req_id && req_id[0]) ? pi_strdup(req_id) : NULL;
     n->text = pi_strdup(text);
     if (!q->tail) {
         q->head = q->tail = n;
@@ -69,14 +71,25 @@ static void rpc_q_push(RpcQueue *q, const char *text) {
     }
 }
 
-static char *rpc_q_pop(RpcQueue *q) {
+static void rpc_q_push(RpcQueue *q, const char *text) {
+    rpc_q_push_req(q, NULL, text);
+}
+
+static char *rpc_q_pop_req(RpcQueue *q, char **req_id_out) {
+    if (req_id_out) *req_id_out = NULL;
     if (!q || !q->head) return NULL;
     RpcQueueNode *n = q->head;
     q->head = n->next;
     if (!q->head) q->tail = NULL;
     char *t = n->text;
+    if (req_id_out) *req_id_out = n->req_id;
+    else free(n->req_id);
     free(n);
     return t;
+}
+
+static char *rpc_q_pop(RpcQueue *q) {
+    return rpc_q_pop_req(q, NULL);
 }
 
 static void rpc_q_free(RpcQueue *q) {
@@ -510,7 +523,7 @@ static void rpc_handle_midturn_line(RpcState *rpc, const char *raw_line) {
         emit_simple_ack("steer", id, msg[0] != '\0', msg[0] ? NULL : "empty message");
     } else if (strcmp(type, "follow_up") == 0) {
         const char *msg = json_get_str(cmd, "message", "");
-        if (msg[0]) rpc_q_push(&rpc->follow_up_queue, msg);
+        if (msg[0]) rpc_q_push_req(&rpc->follow_up_queue, id, msg);
         emit_simple_ack("follow_up", id, msg[0] != '\0', msg[0] ? NULL : "empty message");
     } else if (strcmp(type, "tool_approval_response") == 0) {
         const char *aid = json_get_str(cmd, "approval_id", "");
@@ -579,6 +592,12 @@ static bool rpc_ext_confirm(const char *title, const char *question, void *host_
     json_write_escaped(&ev, title ? title : "Tool Approval");
     sb_puts(&ev, ",\"question\":");
     json_write_escaped(&ev, question ? question : "Allow?");
+    if (rpc->ag && rpc->ag->pending_approval_tool && rpc->ag->pending_approval_tool[0]) {
+        sb_puts(&ev, ",\"tool\":");
+        json_write_escaped(&ev, rpc->ag->pending_approval_tool);
+        sb_puts(&ev, ",\"args\":");
+        write_json_args_obj(&ev, rpc->ag->pending_approval_args);
+    }
     append_req_id(&ev, rpc);
     sb_putc(&ev, '}');
     json_emit_line(ev.data);
@@ -645,9 +664,12 @@ static void rpc_run_prompt(RpcState *rpc, const char *req_id, const char *msg, b
 
     /* Automatically drain follow_up prompts unless aborted */
     if (!ag->abort_flag) {
+        char *fu_rid = NULL;
         char *fu;
-        while ((fu = rpc_q_pop(&rpc->follow_up_queue)) != NULL) {
-            rpc_run_prompt(rpc, req_id, fu, false);
+        while ((fu = rpc_q_pop_req(&rpc->follow_up_queue, &fu_rid)) != NULL) {
+            const char *use_rid = (fu_rid && fu_rid[0]) ? fu_rid : req_id;
+            rpc_run_prompt(rpc, use_rid, fu, false);
+            free(fu_rid);
             free(fu);
             if (ag->abort_flag) break;
         }
@@ -893,10 +915,16 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
     } else if (strcmp(type, "abort") == 0 || strcmp(type, "cancel") == 0) {
         ag->abort_flag = 1;
         emit_simple_ack(type, id, true, NULL);
-    } else if (strcmp(type, "steer") == 0 || strcmp(type, "follow_up") == 0) {
+    } else if (strcmp(type, "steer") == 0) {
+        emit_simple_ack("steer", id, false, "not running");
+    } else if (strcmp(type, "follow_up") == 0) {
         const char *msg = json_get_str(cmd, "message", "");
-        if (msg[0]) rpc_q_push(&rpc->follow_up_queue, msg);
-        emit_simple_ack(type, id, msg[0] != '\0', msg[0] ? NULL : "empty message");
+        if (!msg[0]) {
+            emit_simple_ack("follow_up", id, false, "empty message");
+        } else {
+            emit_simple_ack("follow_up", id, true, NULL);
+            rpc_run_prompt(rpc, id, msg, false);
+        }
     } else if (strcmp(type, "tool_approval_response") == 0) {
         emit_simple_ack("tool_approval_response", id, true, NULL);
     } else if (strcmp(type, "prompt") == 0) {

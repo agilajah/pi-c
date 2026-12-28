@@ -396,7 +396,11 @@ static bool agent_confirm_tool(PiAgent *ag, const char *name, const char *args_j
     StrBuf q; sb_init(&q);
     sb_printf(&q, "Allow %s with %s?", name, args_json ? args_json : "{}");
     if (q.len > 400) { q.data[400] = '\0'; q.len = 400; sb_puts(&q, "..."); }
+    ag->pending_approval_tool = name;
+    ag->pending_approval_args = args_json;
     bool ok = ag->ext.ctx.confirm("Tool Approval", q.data, ag->ext.ctx.host_ctx);
+    ag->pending_approval_tool = NULL;
+    ag->pending_approval_args = NULL;
     sb_free(&q);
     return ok;
 }
