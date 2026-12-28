@@ -3,6 +3,7 @@
 #include "json.h"
 #include "oauth.h"
 #include "settings.h"
+#include "sigv4.h"
 
 #include <poll.h>
 #include <stdio.h>
@@ -41,6 +42,10 @@ static const ProviderMeta kProviderMeta[] = {
     { "kimi-coding",    "KIMI_API_KEY",      NULL,                 PI_WIRE_OPENAI,    "https://api.kimi.com/coding/v1",                     false },
     { "google-ai-ultra","GEMINI_API_KEY",    "GOOGLE_API_KEY",     PI_WIRE_GOOGLE,    "https://generativelanguage.googleapis.com",          false },
     { "opencode-go",    "OPENCODE_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.opencode.ai/v1",                         false },
+    { "azure-openai",   "AZURE_OPENAI_API_KEY", NULL,              PI_WIRE_OPENAI,    "https://your-resource.openai.azure.com",             false },
+    { "google-vertex",  "GOOGLE_VERTEX_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN", PI_WIRE_GOOGLE, "https://us-central1-aiplatform.googleapis.com", false },
+    { "cloudflare-ai-gateway", "CLOUDFLARE_AI_GATEWAY_API_KEY", "CF_AIG_TOKEN", PI_WIRE_OPENAI, "https://gateway.ai.cloudflare.com/v1", false },
+    { "amazon-bedrock", "AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", PI_WIRE_BEDROCK, "https://bedrock-runtime.us-east-1.amazonaws.com", false },
     { "ollama",         "OLLAMA_API_KEY",    NULL,                 PI_WIRE_OPENAI,    "http://127.0.0.1:11434/v1",                          true  },
     { "lmstudio",       "LMSTUDIO_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "http://127.0.0.1:1234/v1",                           true  },
     { "openai-compat",  "PI_API_KEY",        "OPENAI_API_KEY",     PI_WIRE_OPENAI,    "http://127.0.0.1:8080/v1",                           false }
@@ -48,8 +53,9 @@ static const ProviderMeta kProviderMeta[] = {
 
 static const char *const kProviderNames[] = {
     "anthropic", "openai", "openai-codex", "github-copilot", "kimi-coding",
-    "google", "google-ai-ultra", "xai", "deepseek", "groq", "mistral",
-    "cerebras", "moonshotai", "zhipuai", "alibaba", "togetherai",
+    "google", "google-ai-ultra", "google-vertex", "azure-openai",
+    "cloudflare-ai-gateway", "amazon-bedrock", "xai", "deepseek", "groq",
+    "mistral", "cerebras", "moonshotai", "zhipuai", "alibaba", "togetherai",
     "fireworks-ai", "openrouter", "opencode-go", "ollama", "lmstudio",
     "openai-compat", NULL
 };
@@ -375,7 +381,82 @@ char *pi_get_base_url(const PiModelInfo *model) {
             return sb_take(&sb);
         }
     }
+    if (strcmp(model->provider, "azure-openai") == 0) {
+        const char *ep = getenv("AZURE_OPENAI_ENDPOINT");
+        if (ep && ep[0]) {
+            char *s = pi_strdup(ep);
+            size_t n = strlen(s);
+            while (n > 1 && s[n - 1] == '/') s[--n] = '\0';
+            return s;
+        }
+    }
+    if (strcmp(model->provider, "google-vertex") == 0) {
+        const char *loc = getenv("GOOGLE_CLOUD_LOCATION");
+        if (!loc || !loc[0]) loc = "us-central1";
+        StrBuf sb; sb_init(&sb);
+        if (strcmp(loc, "global") == 0) sb_puts(&sb, "https://aiplatform.googleapis.com");
+        else sb_printf(&sb, "https://%s-aiplatform.googleapis.com", loc);
+        return sb_take(&sb);
+    }
+    if (strcmp(model->provider, "cloudflare-ai-gateway") == 0) {
+        const char *acct = getenv("CLOUDFLARE_ACCOUNT_ID");
+        const char *gw = getenv("CLOUDFLARE_GATEWAY_ID");
+        if (acct && acct[0] && gw && gw[0]) {
+            StrBuf sb; sb_init(&sb);
+            sb_printf(&sb, "https://gateway.ai.cloudflare.com/v1/%s/%s/compat", acct, gw);
+            return sb_take(&sb);
+        }
+    }
+    if (strcmp(model->provider, "amazon-bedrock") == 0) {
+        const char *reg = getenv("AWS_REGION");
+        if (!reg || !reg[0]) reg = getenv("AWS_DEFAULT_REGION");
+        if (!reg || !reg[0]) reg = "us-east-1";
+        StrBuf sb; sb_init(&sb);
+        sb_printf(&sb, "https://bedrock-runtime.%s.amazonaws.com", reg);
+        return sb_take(&sb);
+    }
     return pi_strdup(model->default_base_url);
+}
+
+static void url_encode_path_seg(StrBuf *sb, const char *s) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+            (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
+            sb_putc(sb, (char)*p);
+        } else {
+            sb_putc(sb, '%');
+            sb_putc(sb, hex[(*p >> 4) & 0x0f]);
+            sb_putc(sb, hex[*p & 0x0f]);
+        }
+    }
+}
+
+void pi_provider_build_endpoint(const PiModelInfo *model, const char *base_url, StrBuf *url_out) {
+    if (!model || !url_out) return;
+    const char *base = (base_url && base_url[0]) ? base_url : model->default_base_url;
+    if (strcmp(model->provider, "azure-openai") == 0) {
+        const char *ver = getenv("AZURE_OPENAI_API_VERSION");
+        if (!ver || !ver[0]) ver = "2024-10-21";
+        sb_printf(url_out, "%s/openai/deployments/%s/chat/completions?api-version=%s", base, model->id, ver);
+    } else if (strcmp(model->provider, "google-vertex") == 0) {
+        const char *proj = getenv("GOOGLE_CLOUD_PROJECT");
+        if (!proj || !proj[0]) proj = "PROJECT_ID";
+        const char *loc = getenv("GOOGLE_CLOUD_LOCATION");
+        if (!loc || !loc[0]) loc = "us-central1";
+        sb_printf(url_out, "%s/v1/projects/%s/locations/%s/publishers/google/models/%s:streamGenerateContent?alt=sse",
+            base, proj, loc, model->id);
+    } else if (model->wire == PI_WIRE_BEDROCK) {
+        sb_printf(url_out, "%s/model/", base);
+        url_encode_path_seg(url_out, model->id);
+        sb_puts(url_out, "/converse");
+    } else if (model->wire == PI_WIRE_ANTHROPIC) {
+        sb_printf(url_out, "%s/v1/messages", base);
+    } else if (model->wire == PI_WIRE_GOOGLE) {
+        sb_printf(url_out, "%s/v1beta/models/%s:streamGenerateContent?alt=sse", base, model->id);
+    } else {
+        sb_printf(url_out, "%s/chat/completions", base);
+    }
 }
 
 static bool has_cred(const char *provider, const char *override_key) {
@@ -878,6 +959,138 @@ static void build_google_request(
     sb_putc(out, '}');
 }
 
+static void build_bedrock_request(
+    const PiModelInfo *model,
+    const char *system_prompt,
+    const PiMessage *messages,
+    size_t msg_count,
+    const PiToolDef *tools,
+    size_t tool_count,
+    StrBuf *out
+) {
+    int max_tok = (model && model->max_output > 0) ? model->max_output : 4096;
+    sb_printf(out, "{\"inferenceConfig\":{\"maxTokens\":%d}", max_tok);
+    if (system_prompt && system_prompt[0]) {
+        sb_puts(out, ",\"system\":[{\"text\":");
+        json_write_escaped(out, system_prompt);
+        sb_puts(out, "}]");
+    }
+    sb_puts(out, ",\"messages\":[");
+    bool first_m = true;
+    for (size_t i = 0; i < msg_count; i++) {
+        const PiMessage *m = &messages[i];
+        if (!first_m) sb_putc(out, ',');
+        first_m = false;
+        sb_printf(out, "{\"role\":\"%s\",\"content\":[",
+            m->role == PI_ROLE_ASSISTANT ? "assistant" : "user");
+        bool first_c = true;
+        for (size_t j = 0; j < m->block_count; j++) {
+            const PiContentBlock *b = &m->blocks[j];
+            if (b->type == PI_BLOCK_THINKING) continue;
+            if (!first_c) sb_putc(out, ',');
+            first_c = false;
+            if (b->type == PI_BLOCK_TEXT) {
+                sb_puts(out, "{\"text\":");
+                json_write_escaped(out, b->text ? b->text : "");
+                sb_putc(out, '}');
+            } else if (b->type == PI_BLOCK_TOOL_CALL) {
+                sb_puts(out, "{\"toolUse\":{\"toolUseId\":");
+                json_write_escaped(out, b->id ? b->id : "call_1");
+                sb_puts(out, ",\"name\":");
+                json_write_escaped(out, b->name ? b->name : "");
+                sb_puts(out, ",\"input\":");
+                sb_puts(out, (b->args_json && b->args_json[0]) ? b->args_json : "{}");
+                sb_puts(out, "}}");
+            } else if (b->type == PI_BLOCK_TOOL_RESULT) {
+                sb_puts(out, "{\"toolResult\":{\"toolUseId\":");
+                json_write_escaped(out, b->id ? b->id : "call_1");
+                sb_puts(out, ",\"content\":[{\"text\":");
+                json_write_escaped(out, b->text ? b->text : "");
+                sb_printf(out, "}],\"status\":\"%s\"}}", b->is_error ? "error" : "success");
+            } else if (b->type == PI_BLOCK_IMAGE) {
+                const char *fmt = (b->mime_type && strstr(b->mime_type, "jpeg")) ? "jpeg"
+                                : (b->mime_type && strstr(b->mime_type, "webp")) ? "webp"
+                                : (b->mime_type && strstr(b->mime_type, "gif")) ? "gif" : "png";
+                sb_printf(out, "{\"image\":{\"format\":\"%s\",\"source\":{\"bytes\":", fmt);
+                json_write_escaped(out, b->text ? b->text : "");
+                sb_puts(out, "}}}");
+            }
+        }
+        sb_puts(out, "]}");
+    }
+    sb_putc(out, ']');
+    if (tool_count > 0) {
+        sb_puts(out, ",\"toolConfig\":{\"tools\":[");
+        for (size_t i = 0; i < tool_count; i++) {
+            if (i > 0) sb_putc(out, ',');
+            sb_puts(out, "{\"toolSpec\":{\"name\":");
+            json_write_escaped(out, tools[i].name);
+            sb_puts(out, ",\"description\":");
+            json_write_escaped(out, tools[i].description ? tools[i].description : "");
+            sb_puts(out, ",\"inputSchema\":{\"json\":");
+            sb_puts(out, tools[i].parameters_json_schema && tools[i].parameters_json_schema[0]
+                    ? tools[i].parameters_json_schema : "{\"type\":\"object\",\"properties\":{}}");
+            sb_puts(out, "}}}");
+        }
+        sb_puts(out, "]}");
+    }
+    sb_putc(out, '}');
+}
+
+bool pi_bedrock_parse_response(
+    const char *json_str,
+    const PiModelInfo *model,
+    PiMessage *assistant_out,
+    PiUsage *usage_out,
+    char **stop_reason_out,
+    StrBuf *err_buf
+) {
+    char jerr[128];
+    JsonVal *root = json_parse(json_str ? json_str : "", jerr, sizeof(jerr));
+    if (!root) {
+        if (err_buf) sb_printf(err_buf, "invalid Bedrock response JSON: %s", jerr);
+        return false;
+    }
+    if (assistant_out) pi_msg_init(assistant_out, PI_ROLE_ASSISTANT);
+    JsonVal *output = json_obj_get(root, "output");
+    JsonVal *msg = json_obj_get(output, "message");
+    JsonVal *content = json_obj_get(msg, "content");
+    size_t cl = json_arr_len(content);
+    for (size_t i = 0; i < cl; i++) {
+        JsonVal *blk = json_arr_get(content, i);
+        const char *txt = json_get_str(blk, "text", NULL);
+        if (txt && assistant_out) pi_msg_add_text(assistant_out, txt);
+        JsonVal *tu = json_obj_get(blk, "toolUse");
+        if (tu && assistant_out) {
+            JsonVal *inp = json_obj_get(tu, "input");
+            StrBuf asb; sb_init(&asb);
+            if (inp) json_stringify(inp, &asb);
+            else sb_puts(&asb, "{}");
+            pi_msg_add_tool_call(assistant_out,
+                json_get_str(tu, "toolUseId", "call_1"),
+                json_get_str(tu, "name", ""),
+                asb.data);
+            sb_free(&asb);
+        }
+    }
+    JsonVal *usage = json_obj_get(root, "usage");
+    if (usage && usage_out) {
+        memset(usage_out, 0, sizeof(*usage_out));
+        usage_out->input_tokens = (int)json_get_num(usage, "inputTokens", 0);
+        usage_out->output_tokens = (int)json_get_num(usage, "outputTokens", 0);
+        if (model) {
+            usage_out->cost_usd =
+                ((double)usage_out->input_tokens * model->input_cost_per_m +
+                 (double)usage_out->output_tokens * model->output_cost_per_m) / 1000000.0;
+        }
+    }
+    if (stop_reason_out) {
+        *stop_reason_out = pi_strdup(json_get_str(root, "stopReason", "stop"));
+    }
+    json_free(root);
+    return true;
+}
+
 void pi_build_request_json(
     const PiModelInfo *model,
     const char *system_prompt,
@@ -889,7 +1102,9 @@ void pi_build_request_json(
     StrBuf *out
 ) {
     sb_reserve(out, msg_count * 128 + 4096);
-    if (model->wire == PI_WIRE_ANTHROPIC) {
+    if (model->wire == PI_WIRE_BEDROCK) {
+        build_bedrock_request(model, system_prompt, messages, msg_count, tools, tool_count, out);
+    } else if (model->wire == PI_WIRE_ANTHROPIC) {
         build_anthropic_request(model, system_prompt, messages, msg_count, tools, tool_count, thinking, out);
     } else if (model->wire == PI_WIRE_GOOGLE) {
         build_google_request(model, system_prompt, messages, msg_count, tools, tool_count, thinking, out);
@@ -1300,12 +1515,113 @@ bool pi_provider_stream(
     sb_init(&auth_hdr);
     StrBuf extra_hdr;
     sb_init(&extra_hdr);
-    const char *headers[12];
+    const char *headers[14];
     int hi = 0;
     headers[hi++] = "Content-Type: application/json";
 
+    pi_provider_build_endpoint(model, eff_base, &url);
+
+    if (model->wire == PI_WIRE_BEDROCK) {
+        StrBuf body;
+        sb_init(&body);
+        pi_build_request_json(model, system_prompt, messages, msg_count, tools, tool_count, thinking, &body);
+
+        const char *bearer = getenv("AWS_BEARER_TOKEN_BEDROCK");
+        const char *ak = getenv("AWS_ACCESS_KEY_ID");
+        const char *sk = getenv("AWS_SECRET_ACCESS_KEY");
+        const char *st_tok = getenv("AWS_SESSION_TOKEN");
+        const char *region = getenv("AWS_REGION");
+        if (!region || !region[0]) region = getenv("AWS_DEFAULT_REGION");
+        if (!region || !region[0]) region = "us-east-1";
+
+        StrBuf h_date, h_sha, h_stok;
+        sb_init(&h_date); sb_init(&h_sha); sb_init(&h_stok);
+        if (bearer && bearer[0]) {
+            sb_printf(&auth_hdr, "Authorization: Bearer %s", bearer);
+            headers[hi++] = auth_hdr.data;
+        } else if (ak && ak[0] && sk && sk[0]) {
+            /* Extract host & URI path from url */
+            const char *hp = strstr(url.data, "://");
+            hp = hp ? hp + 3 : url.data;
+            const char *slash = strchr(hp, '/');
+            char *host = slash ? pi_strndup(hp, (size_t)(slash - hp)) : pi_strdup(hp);
+            const char *uri = slash ? slash : "/";
+            PiSigV4Input si = {
+                .method = "POST",
+                .host = host,
+                .canonical_uri = uri,
+                .canonical_query = "",
+                .service = "bedrock",
+                .region = region,
+                .access_key = ak,
+                .secret_key = sk,
+                .session_token = st_tok,
+                .amz_date = NULL,
+                .content_type = "application/json",
+                .payload = body.data,
+                .payload_len = body.len
+            };
+            PiSigV4Output so;
+            if (!pi_sigv4_sign(&si, &so)) {
+                free(host);
+                sb_free(&h_date); sb_free(&h_sha); sb_free(&h_stok);
+                sb_free(&body); sb_free(&url); sb_free(&auth_hdr); sb_free(&extra_hdr);
+                free(copilot_url); pi_cred_free(&cred);
+                if (err_buf) sb_puts(err_buf, "AWS SigV4 signing failed");
+                return false;
+            }
+            free(host);
+            sb_printf(&h_date, "X-Amz-Date: %s", so.amz_date);
+            sb_printf(&h_sha, "X-Amz-Content-Sha256: %s", so.payload_sha256);
+            sb_printf(&auth_hdr, "Authorization: %s", so.authorization);
+            headers[hi++] = h_date.data;
+            headers[hi++] = h_sha.data;
+            headers[hi++] = auth_hdr.data;
+            if (st_tok && st_tok[0]) {
+                sb_printf(&h_stok, "X-Amz-Security-Token: %s", st_tok);
+                headers[hi++] = h_stok.data;
+            }
+        } else if (eff_key && eff_key[0]) {
+            sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
+            headers[hi++] = auth_hdr.data;
+        }
+        headers[hi] = NULL;
+
+        StrBuf resp_buf; sb_init(&resp_buf);
+        int status = 0;
+        bool bok = http_post_json(url.data, headers, body.data, &resp_buf, abort_flag, &status, err_buf);
+        if (bok) {
+            PiMessage bmsg; memset(&bmsg, 0, sizeof(bmsg));
+            PiUsage busage; memset(&busage, 0, sizeof(busage));
+            char *bstop = NULL;
+            bok = pi_bedrock_parse_response(resp_buf.data, model, &bmsg, &busage, &bstop, err_buf);
+            if (bok) {
+                if (cbs && cbs->on_text_delta) {
+                    for (size_t i = 0; i < bmsg.block_count; i++) {
+                        if (bmsg.blocks[i].type == PI_BLOCK_TEXT && bmsg.blocks[i].text) {
+                            cbs->on_text_delta(bmsg.blocks[i].text, cbs->userdata);
+                        }
+                    }
+                }
+                if (cbs && cbs->on_done) cbs->on_done(&busage, bstop ? bstop : "stop", cbs->userdata);
+                if (assistant_out) *assistant_out = bmsg;
+                else pi_msg_free(&bmsg);
+                if (usage_out) *usage_out = busage;
+                if (stop_reason_out) *stop_reason_out = bstop;
+                else free(bstop);
+            } else {
+                pi_msg_free(&bmsg);
+                free(bstop);
+            }
+        }
+        sb_free(&resp_buf);
+        sb_free(&h_date); sb_free(&h_sha); sb_free(&h_stok);
+        sb_free(&body); sb_free(&url); sb_free(&auth_hdr); sb_free(&extra_hdr);
+        free(copilot_url); pi_cred_free(&cred);
+        return bok;
+    }
+
     if (model->wire == PI_WIRE_ANTHROPIC) {
-        sb_printf(&url, "%s/v1/messages", eff_base);
         bool is_oauth = (cred.type == PI_CRED_OAUTH) || (eff_key && pi_starts_with(eff_key, "sk-ant-oat"));
         if (is_oauth) {
             sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
@@ -1318,16 +1634,17 @@ bool pi_provider_stream(
             headers[hi++] = "anthropic-version: 2023-06-01";
         }
     } else if (model->wire == PI_WIRE_GOOGLE) {
-        sb_printf(&url, "%s/v1beta/models/%s:streamGenerateContent?alt=sse", eff_base, model->id);
-        if (cred.type == PI_CRED_OAUTH) {
+        if (cred.type == PI_CRED_OAUTH || strcmp(model->provider, "google-vertex") == 0) {
             sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
         } else {
             sb_printf(&auth_hdr, "x-goog-api-key: %s", eff_key);
         }
         headers[hi++] = auth_hdr.data;
     } else {
-        sb_printf(&url, "%s/chat/completions", eff_base);
-        if (eff_key && eff_key[0]) {
+        if (strcmp(model->provider, "azure-openai") == 0 && eff_key && eff_key[0]) {
+            sb_printf(&auth_hdr, "api-key: %s", eff_key);
+            headers[hi++] = auth_hdr.data;
+        } else if (eff_key && eff_key[0]) {
             sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
             headers[hi++] = auth_hdr.data;
         }

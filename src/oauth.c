@@ -20,6 +20,7 @@ static const PiOAuthProviderInfo kOAuthProviders[] = {
     { "github-copilot", "GitHub Copilot",              "Device code login",             false },
     { "kimi-coding",    "Kimi Code Subscription",      "Device code login",             false },
     { "anthropic",      "Claude Pro / Max (Anthropic)","Browser PKCE (paste code)",     true  },
+    { "google",         "Google AI (PKCE OAuth)",      "Browser PKCE (requires client env)", true },
 };
 
 const PiOAuthProviderInfo *pi_oauth_providers(size_t *out_count) {
@@ -741,12 +742,96 @@ static bool login_anthropic_oauth(const PiOAuthCallbacks *cbs, StrBuf *err_buf) 
     return saved;
 }
 
+/* ---------- Provider Flow: Google AI (PKCE OAuth) ---------- */
+static bool login_google_oauth(const char *provider, const PiOAuthCallbacks *cbs, StrBuf *err_buf) {
+    const char *cid = getenv("PI_GOOGLE_OAUTH_CLIENT_ID");
+    const char *csec = getenv("PI_GOOGLE_OAUTH_CLIENT_SECRET");
+    if (!cid || !cid[0]) {
+        if (err_buf) {
+            sb_puts(err_buf, "Set PI_GOOGLE_OAUTH_CLIENT_ID (and optionally PI_GOOGLE_OAUTH_CLIENT_SECRET) for Google OAuth login, or use GEMINI_API_KEY / API key login.");
+        }
+        return false;
+    }
+    char *verifier = NULL, *challenge = NULL;
+    generate_pkce(&verifier, &challenge);
+    char *state = generate_state_hex();
+    const char *redirect = "http://127.0.0.1:1456/callback";
+
+    StrBuf url; sb_init(&url);
+    sb_puts(&url, "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=");
+    url_encode_append(&url, cid);
+    sb_puts(&url, "&redirect_uri="); url_encode_append(&url, redirect);
+    sb_puts(&url, "&scope="); url_encode_append(&url, "https://www.googleapis.com/auth/cloud-platform openid email");
+    sb_puts(&url, "&access_type=offline&prompt=consent&code_challenge="); url_encode_append(&url, challenge);
+    sb_puts(&url, "&code_challenge_method=S256&state="); url_encode_append(&url, state);
+
+    emit_status(cbs, "Sign in with Google in your browser, then paste redirect URL or code:");
+    if (cbs && cbs->on_url) cbs->on_url(url.data, NULL, cbs->userdata);
+    open_browser(url.data);
+    sb_free(&url);
+    free(challenge);
+    free(state);
+
+    char input[1024] = {0};
+    if (!cbs || !cbs->on_manual_input ||
+        !cbs->on_manual_input("Paste redirect URL or code from browser:", input, sizeof(input), cbs->userdata)) {
+        free(verifier);
+        if (err_buf) sb_puts(err_buf, "Google OAuth login cancelled");
+        return false;
+    }
+    char *code = NULL, *st_out = NULL;
+    pi_oauth_parse_callback_input(input, &code, &st_out);
+    free(st_out);
+    if (!code || !code[0]) {
+        free(code); free(verifier);
+        if (err_buf) sb_puts(err_buf, "invalid authorization code");
+        return false;
+    }
+
+    StrBuf form; sb_init(&form);
+    sb_puts(&form, "grant_type=authorization_code&client_id=");
+    url_encode_append(&form, cid);
+    if (csec && csec[0]) {
+        sb_puts(&form, "&client_secret=");
+        url_encode_append(&form, csec);
+    }
+    sb_puts(&form, "&code="); url_encode_append(&form, code);
+    sb_puts(&form, "&redirect_uri="); url_encode_append(&form, redirect);
+    sb_puts(&form, "&code_verifier="); url_encode_append(&form, verifier);
+    free(code); free(verifier);
+
+    const char *hdrs[] = { "Content-Type: application/x-www-form-urlencoded", NULL };
+    StrBuf resp; sb_init(&resp);
+    int st = 0;
+    bool ok = http_post_form("https://oauth2.googleapis.com/token", hdrs, form.data, &resp, NULL, &st, err_buf);
+    sb_free(&form);
+    if (!ok) { sb_free(&resp); return false; }
+
+    char jerr[128];
+    JsonVal *root = json_parse(resp.data, jerr, sizeof(jerr));
+    sb_free(&resp);
+    const char *acc = json_get_str(root, "access_token", NULL);
+    const char *ref = json_get_str(root, "refresh_token", NULL);
+    int exp_s = (int)json_get_num(root, "expires_in", 3600);
+    if (!acc || !acc[0]) {
+        json_free(root);
+        if (err_buf) sb_puts(err_buf, "Google OAuth response missing access_token");
+        return false;
+    }
+    bool saved = pi_auth_set_oauth(provider, acc, ref, pi_epoch_ms() + (int64_t)exp_s * 1000, NULL, NULL);
+    json_free(root);
+    return saved;
+}
+
 bool pi_oauth_login(const char *provider, const PiOAuthCallbacks *cbs, StrBuf *err_buf) {
     if (!provider) return false;
     if (strcmp(provider, "openai-codex") == 0) return login_openai_codex(cbs, err_buf);
     if (strcmp(provider, "github-copilot") == 0) return login_github_copilot(cbs, err_buf);
     if (strcmp(provider, "kimi-coding") == 0) return login_kimi_coding(cbs, err_buf);
     if (strcmp(provider, "anthropic") == 0) return login_anthropic_oauth(cbs, err_buf);
+    if (strcmp(provider, "google") == 0 || strcmp(provider, "google-ai-ultra") == 0) {
+        return login_google_oauth(provider, cbs, err_buf);
+    }
     if (err_buf) sb_printf(err_buf, "OAuth login is not configured for '%s' — use API key login instead", provider);
     return false;
 }
@@ -826,6 +911,38 @@ bool pi_oauth_ensure_fresh(const char *provider, PiCredential *cred, StrBuf *err
         free(cred->refresh_token); cred->refresh_token = new_ref;
         cred->expires_ms = pi_epoch_ms() + (int64_t)exp_s * 1000;
         pi_auth_set_oauth("anthropic", cred->token, cred->refresh_token, cred->expires_ms, NULL, NULL);
+        json_free(root);
+        return true;
+    }
+
+    if (strcmp(provider, "google") == 0 || strcmp(provider, "google-ai-ultra") == 0) {
+        const char *cid = getenv("PI_GOOGLE_OAUTH_CLIENT_ID");
+        if (!cid || !cid[0]) return true;
+        const char *csec = getenv("PI_GOOGLE_OAUTH_CLIENT_SECRET");
+        StrBuf form; sb_init(&form);
+        sb_puts(&form, "grant_type=refresh_token&client_id=");
+        url_encode_append(&form, cid);
+        if (csec && csec[0]) {
+            sb_puts(&form, "&client_secret=");
+            url_encode_append(&form, csec);
+        }
+        sb_puts(&form, "&refresh_token=");
+        url_encode_append(&form, cred->refresh_token);
+        const char *hdrs[] = { "Content-Type: application/x-www-form-urlencoded", NULL };
+        StrBuf resp; sb_init(&resp);
+        int st = 0;
+        bool ok = http_post_form("https://oauth2.googleapis.com/token", hdrs, form.data, &resp, NULL, &st, err_buf);
+        sb_free(&form);
+        if (!ok) { sb_free(&resp); return false; }
+        char jerr[128];
+        JsonVal *root = json_parse(resp.data, jerr, sizeof(jerr));
+        sb_free(&resp);
+        const char *acc = json_get_str(root, "access_token", NULL);
+        int exp_s = (int)json_get_num(root, "expires_in", 3600);
+        if (!acc || !acc[0]) { json_free(root); return false; }
+        free(cred->token); cred->token = pi_strdup(acc);
+        cred->expires_ms = pi_epoch_ms() + (int64_t)exp_s * 1000;
+        pi_auth_set_oauth(provider, cred->token, cred->refresh_token, cred->expires_ms, NULL, NULL);
         json_free(root);
         return true;
     }

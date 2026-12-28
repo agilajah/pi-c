@@ -307,4 +307,14 @@ PI_CODING_AGENT_DIR="$TMP/pkg_agent" "$PI" install "$TMP/local_pkg" | grep -q "I
 PI_CODING_AGENT_DIR="$TMP/pkg_agent" "$PI" list | grep -q "local_pkg"
 PI_CODING_AGENT_DIR="$TMP/pkg_agent" "$PI" remove local_pkg | grep -q "Removed package local_pkg"
 
+echo "9) E2E Wave 2 parity: MCP auth/cloud providers..."
+(cd "$TMP" && "$PI" mcp add remote_demo -l --url "http://127.0.0.1:9/mcp" | grep -q "Added MCP server")
+(cd "$TMP" && "$PI" mcp auth remote_demo '${TEST_MCP_TOK}' -l | grep -q "Updated bearer auth token")
+grep -q "authToken" "$TMP/.pi/mcp.json"
+(cd "$TMP" && "$PI" mcp remove remote_demo -l | grep -q "Removed MCP server")
+AZURE_OUT="$(HOME="$TMP/fake_home" PI_CODING_AGENT_DIR="$TMP/empty_agent" AZURE_OPENAI_API_KEY="az-dummy" "$PI" auth check azure-openai)"
+echo "$AZURE_OUT" | grep -q "configured (env)"
+BR_OUT="$(HOME="$TMP/fake_home" PI_CODING_AGENT_DIR="$TMP/empty_agent" AWS_BEARER_TOKEN_BEDROCK="br-dummy" "$PI" auth check amazon-bedrock)"
+echo "$BR_OUT" | grep -q "configured (env)"
+
 echo "ALL E2E TESTS PASSED!"

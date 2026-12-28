@@ -1,12 +1,14 @@
 #include "agent.h"
 #include "context.h"
 #include "json.h"
+#include "keybindings.h"
 #include "oauth.h"
 #include "packages.h"
 #include "provider.h"
 #include "screen.h"
 #include "session.h"
 #include "settings.h"
+#include "sigv4.h"
 #include "str.h"
 #include "templates.h"
 #include "theme.h"
@@ -1089,6 +1091,224 @@ static void test_wave1_parity(void) {
     (void)system(cmd);
 }
 
+static void test_wave2_parity(void) {
+    char tmp[] = "/tmp/pi_w2_XXXXXX";
+    char *dir = mkdtemp(tmp);
+
+    /* 1) Custom keybindings.json */
+    {
+        PiKeybindings kb;
+        pi_keybindings_defaults(&kb);
+        ASSERT_TRUE(pi_keybindings_match(&kb, PI_KEY_CTRL_L, 0) == PI_ACT_MODEL_SELECTOR, "default ctrl+l opens model selector");
+        ASSERT_TRUE(pi_keybindings_match(&kb, PI_KEY_SHIFT_TAB, 0) == PI_ACT_CYCLE_THINKING, "default shift+tab cycles thinking");
+
+        char *kb_dir = pi_path_join(dir, ".pi");
+        pi_mkdir_p(kb_dir);
+        char *kb_file = pi_path_join(kb_dir, "keybindings.json");
+        const char *kb_json = "{\"model_selector\":\"alt+m\",\"open_tree\":\"ctrl+k\",\"fork\":\"alt+f\",\"toggle_tools\":\"bogus+++\"}";
+        pi_write_file(kb_file, kb_json, strlen(kb_json));
+        ASSERT_TRUE(pi_keybindings_load(&kb, dir), "load custom keybindings.json");
+        ASSERT_TRUE(pi_keybindings_match(&kb, PI_KEY_ALT_CHAR, 'm') == PI_ACT_MODEL_SELECTOR, "custom alt+m -> model_selector");
+        ASSERT_TRUE(pi_keybindings_match(&kb, PI_KEY_CTRL_K, 0) == PI_ACT_OPEN_TREE, "custom ctrl+k -> open_tree");
+        ASSERT_TRUE(pi_keybindings_match(&kb, PI_KEY_ALT_CHAR, 'f') == PI_ACT_FORK, "custom alt+f -> fork");
+        ASSERT_TRUE(pi_keybindings_match(&kb, PI_KEY_CTRL_O, 0) == PI_ACT_TOGGLE_TOOLS, "invalid binding keeps default ctrl+o");
+        free(kb_file);
+        free(kb_dir);
+    }
+
+    /* 2) HMAC-SHA256 RFC 4231 Test Case 2 + AWS SigV4 signing */
+    {
+        uint8_t mac[32];
+        char hex[65];
+        pi_hmac_sha256((const uint8_t *)"Jefe", 4, (const uint8_t *)"what do ya want for nothing?", 28, mac);
+        pi_hex_lower(mac, 32, hex);
+        ASSERT_STREQ(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "HMAC-SHA256 RFC 4231 vector 2");
+
+        PiSigV4Input si = {
+            .method = "POST",
+            .host = "bedrock-runtime.us-east-1.amazonaws.com",
+            .canonical_uri = "/model/anthropic.claude-3-5-sonnet/converse",
+            .canonical_query = "",
+            .service = "bedrock",
+            .region = "us-east-1",
+            .access_key = "AKIAIOSFODNN7EXAMPLE",
+            .secret_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            .session_token = NULL,
+            .amz_date = "20261228T010000Z",
+            .content_type = "application/json",
+            .payload = "{\"messages\":[]}",
+            .payload_len = 15
+        };
+        PiSigV4Output so;
+        ASSERT_TRUE(pi_sigv4_sign(&si, &so), "pi_sigv4_sign succeeds");
+        ASSERT_TRUE(pi_starts_with(so.authorization, "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261228/us-east-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature="),
+            "SigV4 Authorization header format");
+        ASSERT_TRUE(strlen(so.payload_sha256) == 64, "SigV4 payload sha256 hex length");
+    }
+
+    /* 3) Bedrock Converse request JSON & response parser */
+    {
+        PiModelInfo bm = { "amazon-bedrock", "anthropic.claude-3-5-sonnet-20241022-v2:0", NULL, PI_WIRE_BEDROCK, 200000, 4096, false, 3.0, 15.0, "https://bedrock-runtime.us-east-1.amazonaws.com" };
+        PiMessage um; pi_msg_init(&um, PI_ROLE_USER); pi_msg_add_text(&um, "hello bedrock");
+        PiToolDef td = { "read", "Read a file", "{\"type\":\"object\",\"properties\":{}}" };
+        StrBuf j; sb_init(&j);
+        pi_build_request_json(&bm, "sys note", &um, 1, &td, 1, PI_THINK_OFF, &j);
+        ASSERT_TRUE(strstr(j.data, "\"inferenceConfig\"") && strstr(j.data, "\"toolConfig\"") && strstr(j.data, "hello bedrock"),
+            "Bedrock Converse request serialization");
+        sb_free(&j);
+        pi_msg_free(&um);
+
+        const char *fake_resp =
+            "{\"output\":{\"message\":{\"role\":\"assistant\",\"content\":["
+            "{\"text\":\"Done!\"},"
+            "{\"toolUse\":{\"toolUseId\":\"tu_1\",\"name\":\"read\",\"input\":{\"path\":\"a.txt\"}}}"
+            "]}},\"stopReason\":\"tool_use\",\"usage\":{\"inputTokens\":100,\"outputTokens\":20}}";
+        PiMessage am; PiUsage u; char *stop = NULL; StrBuf err; sb_init(&err);
+        ASSERT_TRUE(pi_bedrock_parse_response(fake_resp, &bm, &am, &u, &stop, &err), "Bedrock response parses");
+        ASSERT_TRUE(am.block_count == 2 && am.blocks[0].type == PI_BLOCK_TEXT && am.blocks[1].type == PI_BLOCK_TOOL_CALL,
+            "Bedrock response decodes text + toolUse");
+        ASSERT_TRUE(u.input_tokens == 100 && u.output_tokens == 20 && u.cost_usd > 0.0, "Bedrock usage + cost parsed");
+        ASSERT_STREQ(stop, "tool_use", "Bedrock stopReason parsed");
+        free(stop); sb_free(&err); pi_msg_free(&am);
+    }
+
+    /* 4) Cloud provider base URLs & endpoints */
+    {
+        setenv("AZURE_OPENAI_ENDPOINT", "https://myres.openai.azure.com/", 1);
+        setenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview", 1);
+        PiModelInfo az = { "azure-openai", "gpt4o-deploy", NULL, PI_WIRE_OPENAI, 128000, 8192, false, 0, 0, "https://x" };
+        char *ab = pi_get_base_url(&az);
+        ASSERT_STREQ(ab, "https://myres.openai.azure.com", "azure base URL strips trailing slash");
+        StrBuf u; sb_init(&u);
+        pi_provider_build_endpoint(&az, ab, &u);
+        ASSERT_STREQ(u.data, "https://myres.openai.azure.com/openai/deployments/gpt4o-deploy/chat/completions?api-version=2024-12-01-preview",
+            "azure deployment endpoint URL");
+        free(ab); sb_free(&u);
+        unsetenv("AZURE_OPENAI_ENDPOINT");
+        unsetenv("AZURE_OPENAI_API_VERSION");
+
+        setenv("GOOGLE_CLOUD_PROJECT", "demo-proj", 1);
+        setenv("GOOGLE_CLOUD_LOCATION", "europe-west4", 1);
+        PiModelInfo vx = { "google-vertex", "gemini-2.5-pro", NULL, PI_WIRE_GOOGLE, 1000000, 8192, true, 0, 0, "https://x" };
+        char *vb = pi_get_base_url(&vx);
+        ASSERT_STREQ(vb, "https://europe-west4-aiplatform.googleapis.com", "vertex regional base URL");
+        sb_init(&u);
+        pi_provider_build_endpoint(&vx, vb, &u);
+        ASSERT_STREQ(u.data, "https://europe-west4-aiplatform.googleapis.com/v1/projects/demo-proj/locations/europe-west4/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "vertex streamGenerateContent URL");
+        free(vb); sb_free(&u);
+        unsetenv("GOOGLE_CLOUD_PROJECT");
+        unsetenv("GOOGLE_CLOUD_LOCATION");
+
+        setenv("CLOUDFLARE_ACCOUNT_ID", "acct123", 1);
+        setenv("CLOUDFLARE_GATEWAY_ID", "gw456", 1);
+        PiModelInfo cf = { "cloudflare-ai-gateway", "openai/gpt-4o", NULL, PI_WIRE_OPENAI, 128000, 8192, false, 0, 0, "https://x" };
+        char *cb = pi_get_base_url(&cf);
+        ASSERT_STREQ(cb, "https://gateway.ai.cloudflare.com/v1/acct123/gw456/compat", "cloudflare AI gateway compat URL");
+        free(cb);
+        unsetenv("CLOUDFLARE_ACCOUNT_ID");
+        unsetenv("CLOUDFLARE_GATEWAY_ID");
+
+        setenv("AWS_REGION", "ap-southeast-1", 1);
+        PiModelInfo br = { "amazon-bedrock", "anthropic.claude-3:0", NULL, PI_WIRE_BEDROCK, 200000, 4096, false, 0, 0, "https://x" };
+        char *bb = pi_get_base_url(&br);
+        ASSERT_STREQ(bb, "https://bedrock-runtime.ap-southeast-1.amazonaws.com", "bedrock regional base URL");
+        sb_init(&u);
+        pi_provider_build_endpoint(&br, bb, &u);
+        ASSERT_STREQ(u.data, "https://bedrock-runtime.ap-southeast-1.amazonaws.com/model/anthropic.claude-3%3A0/converse",
+            "bedrock URL-encodes colon in model ID");
+        free(bb); sb_free(&u);
+        unsetenv("AWS_REGION");
+    }
+
+    /* 5) Full MCP stdio server: tools + resources + prompts */
+    {
+        char *srv_py = pi_path_join(dir, "mock_mcp.py");
+        const char *py =
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    rid = req.get('id')\n"
+            "    m = req.get('method')\n"
+            "    if rid is None: continue\n"
+            "    if m == 'initialize': res = {'protocolVersion':'2024-11-05','capabilities':{}}\n"
+            "    elif m == 'tools/list': res = {'tools':[{'name':'ping','description':'Ping','inputSchema':{'type':'object','properties':{}}}]}\n"
+            "    elif m == 'tools/call': res = {'content':[{'type':'text','text':'PONG_MCP'}]}\n"
+            "    elif m == 'resources/list': res = {'resources':[{'uri':'memo://hello','name':'hello','mimeType':'text/plain','description':'Test memo'}]}\n"
+            "    elif m == 'resources/read': res = {'contents':[{'uri':'memo://hello','text':'MEMO_BODY_42'}]}\n"
+            "    elif m == 'prompts/list': res = {'prompts':[{'name':'greet','description':'Greeting prompt'}]}\n"
+            "    elif m == 'prompts/get': res = {'messages':[{'role':'user','content':{'type':'text','text':'SAY_HI_FROM_MCP'}}]}\n"
+            "    else: res = {}\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':res}) + '\\n')\n"
+            "    sys.stdout.flush()\n";
+        pi_write_file(srv_py, py, strlen(py));
+
+        char *mcp_dir = pi_path_join(dir, ".pi");
+        pi_mkdir_p(mcp_dir);
+        char *mcp_cfg = pi_path_join(mcp_dir, "mcp.json");
+        StrBuf cfg; sb_init(&cfg);
+        sb_printf(&cfg, "{\"mcpServers\":{\"mock\":{\"command\":\"python3\",\"args\":[\"%s\"]}}}", srv_py);
+        pi_write_file(mcp_cfg, cfg.data, cfg.len);
+        sb_free(&cfg);
+
+        PiMcpManager mm;
+        pi_mcp_init(&mm);
+        pi_mcp_load_and_connect(&mm, dir, false);
+        ASSERT_TRUE(mm.tool_count == 1 && mm.resource_count == 1 && mm.prompt_count == 1,
+            "MCP discovers tool, resource, and prompt");
+        bool is_err = false;
+        char *tres = pi_mcp_call_tool(&mm, "mcp__mock__ping", "{}", &is_err);
+        ASSERT_TRUE(!is_err && strcmp(tres, "PONG_MCP") == 0, "MCP tools/call returns PONG_MCP");
+        free(tres);
+
+        char *rres = pi_mcp_read_resource(&mm, "memo://hello", &is_err);
+        ASSERT_TRUE(!is_err && strcmp(rres, "MEMO_BODY_42") == 0, "MCP resources/read returns MEMO_BODY_42");
+        free(rres);
+
+        char *pres = pi_mcp_get_prompt(&mm, "mcp:mock:greet", NULL, &is_err);
+        ASSERT_TRUE(!is_err && strcmp(pres, "SAY_HI_FROM_MCP") == 0, "MCP prompts/get returns SAY_HI_FROM_MCP");
+        free(pres);
+
+        char *st = pi_mcp_format_status(&mm);
+        ASSERT_TRUE(st && strstr(st, "1 tools, 1 resources, 1 prompts"), "MCP status summarizes tools/resources/prompts");
+        free(st);
+
+        pi_mcp_free(&mm);
+        free(mcp_cfg);
+        free(mcp_dir);
+        free(srv_py);
+    }
+
+    /* 6) Upstream parity edge cases: invalid JSON, edit ambiguity, fragmented SSE */
+    {
+        char jerr[128];
+        ASSERT_TRUE(json_parse("{bad json", jerr, sizeof(jerr)) == NULL, "invalid JSON rejected cleanly");
+        ASSERT_TRUE(json_parse("[1,2,3", jerr, sizeof(jerr)) == NULL, "unclosed JSON array rejected");
+
+        char *ef = pi_path_join(dir, "dup.txt");
+        pi_write_file(ef, "foo\nbar\nfoo\n", 12);
+        bool eerr = false;
+        char *eres = pi_tool_edit(dir, "{\"path\":\"dup.txt\",\"old_text\":\"foo\",\"new_text\":\"baz\"}", &eerr);
+        ASSERT_TRUE(eerr, "edit rejects ambiguous non-unique old_text");
+        free(eres);
+        free(ef);
+
+        PiStreamAccumulator acc;
+        pi_stream_acc_init(&acc, PI_WIRE_OPENAI, NULL);
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"choices\":[{\"delta\":{\"content\":\"lo!\"},\"finish_reason\":\"stop\"}]}");
+        pi_stream_acc_feed_sse(&acc, NULL, "[DONE]");
+        pi_stream_acc_finalize(&acc, NULL);
+        ASSERT_TRUE(acc.assistant_msg.block_count == 1 && strcmp(acc.assistant_msg.blocks[0].text, "Hello!") == 0,
+            "fragmented SSE chunks reassemble cleanly");
+        pi_stream_acc_free(&acc);
+    }
+
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    (void)system(cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -1102,6 +1322,7 @@ int main(void) {
     test_parity_features();
     test_daily_driver_upgrades();
     test_wave1_parity();
+    test_wave2_parity();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

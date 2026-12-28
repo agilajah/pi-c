@@ -52,7 +52,77 @@ void pi_mcp_free(PiMcpManager *m) {
         free(m->tools[i].input_schema);
     }
     free(m->tools);
+    for (size_t i = 0; i < m->resource_count; i++) {
+        free(m->resources[i].uri);
+        free(m->resources[i].name);
+        free(m->resources[i].description);
+        free(m->resources[i].mime_type);
+    }
+    free(m->resources);
+    for (size_t i = 0; i < m->prompt_count; i++) {
+        free(m->prompts[i].full_name);
+        free(m->prompts[i].raw_name);
+        free(m->prompts[i].description);
+    }
+    free(m->prompts);
     memset(m, 0, sizeof(*m));
+}
+
+static char *expand_env_vars(const char *s) {
+    if (!s) return pi_strdup("");
+    StrBuf out;
+    sb_init(&out);
+    for (const char *p = s; *p; ) {
+        if (p[0] == '$' && p[1] == '{') {
+            const char *end = strchr(p + 2, '}');
+            if (end && end > p + 2) {
+                char *var = pi_strndup(p + 2, (size_t)(end - (p + 2)));
+                const char *val = getenv(var);
+                if (val) sb_puts(&out, val);
+                free(var);
+                p = end + 1;
+                continue;
+            }
+        }
+        sb_putc(&out, *p++);
+    }
+    return sb_take(&out);
+}
+
+static void add_mcp_resource(PiMcpManager *m, size_t srv_idx, const char *uri, const char *name, const char *desc, const char *mime) {
+    if (!uri || !uri[0]) return;
+    if (m->resource_count == m->resource_cap) {
+        size_t ncap = m->resource_cap ? m->resource_cap * 2 : 16;
+        PiMcpResource *nr = (PiMcpResource *)realloc(m->resources, ncap * sizeof(PiMcpResource));
+        if (!nr) return;
+        m->resources = nr;
+        m->resource_cap = ncap;
+    }
+    PiMcpResource *r = &m->resources[m->resource_count++];
+    r->uri = pi_strdup(uri);
+    r->name = pi_strdup(name && name[0] ? name : uri);
+    r->description = pi_strdup(desc ? desc : "");
+    r->mime_type = pi_strdup(mime ? mime : "");
+    r->server_idx = srv_idx;
+}
+
+static void add_mcp_prompt(PiMcpManager *m, size_t srv_idx, const char *raw_name, const char *desc) {
+    if (!raw_name || !raw_name[0]) return;
+    if (m->prompt_count == m->prompt_cap) {
+        size_t ncap = m->prompt_cap ? m->prompt_cap * 2 : 16;
+        PiMcpPrompt *np = (PiMcpPrompt *)realloc(m->prompts, ncap * sizeof(PiMcpPrompt));
+        if (!np) return;
+        m->prompts = np;
+        m->prompt_cap = ncap;
+    }
+    StrBuf full;
+    sb_init(&full);
+    sb_printf(&full, "mcp:%s:%s", m->servers[srv_idx].name, raw_name);
+    PiMcpPrompt *pr = &m->prompts[m->prompt_count++];
+    pr->full_name = sb_take(&full);
+    pr->raw_name = pi_strdup(raw_name);
+    pr->description = pi_strdup(desc ? desc : "MCP prompt");
+    pr->server_idx = srv_idx;
 }
 
 static void add_mcp_tool(PiMcpManager *m, size_t srv_idx, const char *raw_name, const char *desc, const char *schema) {
@@ -353,6 +423,55 @@ static void connect_server(PiMcpManager *m, size_t idx) {
         }
         json_free(root);
     }
+
+    /* Optional: discover MCP resources (ignore -32601 Method not found) */
+    char *rerr = NULL;
+    char *rresp = mcp_rpc_call(s, "resources/list", "{}", false, &rerr);
+    free(rerr);
+    if (rresp) {
+        JsonVal *rr = json_parse(rresp, jerr, sizeof(jerr));
+        free(rresp);
+        if (rr) {
+            if (!json_obj_get(rr, "error")) {
+                JsonVal *res = json_obj_get(rr, "result");
+                JsonVal *rlist = json_obj_get(res, "resources");
+                size_t rn = json_arr_len(rlist);
+                for (size_t i = 0; i < rn; i++) {
+                    JsonVal *it = json_arr_get(rlist, i);
+                    add_mcp_resource(m, idx,
+                        json_get_str(it, "uri", NULL),
+                        json_get_str(it, "name", NULL),
+                        json_get_str(it, "description", ""),
+                        json_get_str(it, "mimeType", ""));
+                }
+            }
+            json_free(rr);
+        }
+    }
+
+    /* Optional: discover MCP prompts (ignore -32601 Method not found) */
+    char *perr = NULL;
+    char *presp = mcp_rpc_call(s, "prompts/list", "{}", false, &perr);
+    free(perr);
+    if (presp) {
+        JsonVal *pr = json_parse(presp, jerr, sizeof(jerr));
+        free(presp);
+        if (pr) {
+            if (!json_obj_get(pr, "error")) {
+                JsonVal *res = json_obj_get(pr, "result");
+                JsonVal *plist = json_obj_get(res, "prompts");
+                size_t pn = json_arr_len(plist);
+                for (size_t i = 0; i < pn; i++) {
+                    JsonVal *it = json_arr_get(plist, i);
+                    add_mcp_prompt(m, idx,
+                        json_get_str(it, "name", NULL),
+                        json_get_str(it, "description", "MCP prompt"));
+                }
+            }
+            json_free(pr);
+        }
+    }
+
     s->connected = true;
 }
 
@@ -391,15 +510,31 @@ static void load_config_file(PiMcpManager *m, const char *path) {
                 s->is_http = true;
                 s->url = pi_strdup(url);
                 JsonVal *hdrs = json_obj_get(cfg, "headers");
-                if (hdrs && hdrs->type == JSON_OBJ && hdrs->obj_len > 0) {
-                    s->headers = (PiMcpHeader *)calloc(hdrs->obj_len, sizeof(PiMcpHeader));
-                    for (size_t h = 0; h < hdrs->obj_len; h++) {
-                        if (hdrs->obj_pairs[h].val && hdrs->obj_pairs[h].val->type == JSON_STR) {
-                            StrBuf hl;
-                            sb_init(&hl);
-                            sb_printf(&hl, "%s: %s", hdrs->obj_pairs[h].key, hdrs->obj_pairs[h].val->str_val);
-                            s->headers[s->header_count++].line = sb_take(&hl);
+                const char *auth_tok = json_get_str(cfg, "authToken", NULL);
+                if (!auth_tok) auth_tok = json_get_str(cfg, "bearerToken", NULL);
+                size_t extra_auth = (auth_tok && auth_tok[0]) ? 1 : 0;
+                size_t h_total = ((hdrs && hdrs->type == JSON_OBJ) ? hdrs->obj_len : 0) + extra_auth;
+                if (h_total > 0) {
+                    s->headers = (PiMcpHeader *)calloc(h_total, sizeof(PiMcpHeader));
+                    if (hdrs && hdrs->type == JSON_OBJ) {
+                        for (size_t h = 0; h < hdrs->obj_len; h++) {
+                            if (hdrs->obj_pairs[h].val && hdrs->obj_pairs[h].val->type == JSON_STR) {
+                                char *exp_v = expand_env_vars(hdrs->obj_pairs[h].val->str_val);
+                                StrBuf hl;
+                                sb_init(&hl);
+                                sb_printf(&hl, "%s: %s", hdrs->obj_pairs[h].key, exp_v);
+                                free(exp_v);
+                                s->headers[s->header_count++].line = sb_take(&hl);
+                            }
                         }
+                    }
+                    if (extra_auth) {
+                        char *exp_tok = expand_env_vars(auth_tok);
+                        StrBuf hl;
+                        sb_init(&hl);
+                        sb_printf(&hl, "Authorization: Bearer %s", exp_tok);
+                        free(exp_tok);
+                        s->headers[s->header_count++].line = sb_take(&hl);
                     }
                 }
             } else {
@@ -538,6 +673,158 @@ char *pi_mcp_call_tool(PiMcpManager *m, const char *full_name, const char *args_
     return sb_take(&out);
 }
 
+char *pi_mcp_list_resources_text(const PiMcpManager *m) {
+    StrBuf sb;
+    sb_init(&sb);
+    if (!m || m->resource_count == 0) {
+        sb_puts(&sb, "No MCP resources available.");
+        return sb_take(&sb);
+    }
+    for (size_t i = 0; i < m->resource_count; i++) {
+        const PiMcpResource *r = &m->resources[i];
+        sb_printf(&sb, "- %s (%s)", r->uri, r->name ? r->name : "");
+        if (r->mime_type && r->mime_type[0]) sb_printf(&sb, " [%s]", r->mime_type);
+        if (r->description && r->description[0]) sb_printf(&sb, " — %s", r->description);
+        sb_putc(&sb, '\n');
+    }
+    return sb_take(&sb);
+}
+
+char *pi_mcp_read_resource(PiMcpManager *m, const char *uri, bool *is_error) {
+    if (is_error) *is_error = false;
+    if (!m || !uri || !uri[0]) {
+        if (is_error) *is_error = true;
+        return pi_strdup("missing resource uri");
+    }
+    const PiMcpResource *res_ent = NULL;
+    for (size_t i = 0; i < m->resource_count; i++) {
+        if (strcmp(m->resources[i].uri, uri) == 0) {
+            res_ent = &m->resources[i];
+            break;
+        }
+    }
+    if (!res_ent) {
+        if (is_error) *is_error = true;
+        return pi_strdup("MCP resource URI not found");
+    }
+    PiMcpServer *s = &m->servers[res_ent->server_idx];
+    if (!s->connected) {
+        if (is_error) *is_error = true;
+        return pi_strdup("MCP server not connected");
+    }
+    StrBuf params;
+    sb_init(&params);
+    sb_puts(&params, "{\"uri\":");
+    json_write_escaped(&params, uri);
+    sb_putc(&params, '}');
+    char *err = NULL;
+    char *resp = mcp_rpc_call(s, "resources/read", params.data, false, &err);
+    sb_free(&params);
+    if (!resp) {
+        if (is_error) *is_error = true;
+        return err ? err : pi_strdup("MCP resources/read failed");
+    }
+    char jerr[128];
+    JsonVal *root = json_parse(resp, jerr, sizeof(jerr));
+    free(resp);
+    if (!root) {
+        if (is_error) *is_error = true;
+        return pi_strdup("invalid JSON response from MCP server");
+    }
+    JsonVal *rpc_err = json_obj_get(root, "error");
+    if (rpc_err) {
+        if (is_error) *is_error = true;
+        char *msg = pi_strdup(json_get_str(rpc_err, "message", "MCP error"));
+        json_free(root);
+        return msg;
+    }
+    StrBuf out;
+    sb_init(&out);
+    JsonVal *res = json_obj_get(root, "result");
+    JsonVal *contents = json_obj_get(res, "contents");
+    size_t cl = json_arr_len(contents);
+    for (size_t i = 0; i < cl; i++) {
+        JsonVal *c = json_arr_get(contents, i);
+        const char *txt = json_get_str(c, "text", NULL);
+        if (txt) {
+            if (out.len > 0) sb_putc(&out, '\n');
+            sb_puts(&out, txt);
+        }
+    }
+    if (out.len == 0 && res) json_stringify(res, &out);
+    json_free(root);
+    return sb_take(&out);
+}
+
+const PiMcpPrompt *pi_mcp_find_prompt(const PiMcpManager *m, const char *full_name) {
+    if (!m || !full_name) return NULL;
+    for (size_t i = 0; i < m->prompt_count; i++) {
+        if (strcmp(m->prompts[i].full_name, full_name) == 0) return &m->prompts[i];
+    }
+    return NULL;
+}
+
+char *pi_mcp_get_prompt(PiMcpManager *m, const char *full_name, const char *args_json, bool *is_error) {
+    if (is_error) *is_error = false;
+    const PiMcpPrompt *pr = pi_mcp_find_prompt(m, full_name);
+    if (!pr) {
+        if (is_error) *is_error = true;
+        return pi_strdup("MCP prompt not found");
+    }
+    PiMcpServer *s = &m->servers[pr->server_idx];
+    if (!s->connected) {
+        if (is_error) *is_error = true;
+        return pi_strdup("MCP server not connected");
+    }
+    StrBuf params;
+    sb_init(&params);
+    sb_puts(&params, "{\"name\":");
+    json_write_escaped(&params, pr->raw_name);
+    if (args_json && args_json[0]) {
+        sb_puts(&params, ",\"arguments\":");
+        sb_puts(&params, args_json);
+    }
+    sb_putc(&params, '}');
+    char *err = NULL;
+    char *resp = mcp_rpc_call(s, "prompts/get", params.data, false, &err);
+    sb_free(&params);
+    if (!resp) {
+        if (is_error) *is_error = true;
+        return err ? err : pi_strdup("MCP prompts/get failed");
+    }
+    char jerr[128];
+    JsonVal *root = json_parse(resp, jerr, sizeof(jerr));
+    free(resp);
+    if (!root) {
+        if (is_error) *is_error = true;
+        return pi_strdup("invalid JSON response from MCP server");
+    }
+    JsonVal *rpc_err = json_obj_get(root, "error");
+    if (rpc_err) {
+        if (is_error) *is_error = true;
+        char *msg = pi_strdup(json_get_str(rpc_err, "message", "MCP error"));
+        json_free(root);
+        return msg;
+    }
+    StrBuf out;
+    sb_init(&out);
+    JsonVal *res = json_obj_get(root, "result");
+    JsonVal *msgs = json_obj_get(res, "messages");
+    size_t ml = json_arr_len(msgs);
+    for (size_t i = 0; i < ml; i++) {
+        JsonVal *msg = json_arr_get(msgs, i);
+        JsonVal *content = json_obj_get(msg, "content");
+        const char *txt = json_get_str(content, "text", NULL);
+        if (txt) {
+            if (out.len > 0) sb_puts(&out, "\n\n");
+            sb_puts(&out, txt);
+        }
+    }
+    if (out.len == 0 && res) json_stringify(res, &out);
+    json_free(root);
+    return sb_take(&out);
+}
+
 char *pi_mcp_format_status(const PiMcpManager *m) {
     StrBuf sb;
     sb_init(&sb);
@@ -548,11 +835,13 @@ char *pi_mcp_format_status(const PiMcpManager *m) {
     sb_printf(&sb, "MCP servers (%zu):\n", m->server_count);
     for (size_t i = 0; i < m->server_count; i++) {
         const PiMcpServer *s = &m->servers[i];
-        size_t tcnt = 0;
+        size_t tcnt = 0, rcnt = 0, pcnt = 0;
         for (size_t k = 0; k < m->tool_count; k++) if (m->tools[k].server_idx == i) tcnt++;
-        sb_printf(&sb, "  - %-16s [%s] %s (%zu tools)",
+        for (size_t k = 0; k < m->resource_count; k++) if (m->resources[k].server_idx == i) rcnt++;
+        for (size_t k = 0; k < m->prompt_count; k++) if (m->prompts[k].server_idx == i) pcnt++;
+        sb_printf(&sb, "  - %-16s [%s] %s (%zu tools, %zu resources, %zu prompts)",
             s->name, s->is_http ? "http" : "stdio",
-            s->connected ? "connected" : "error", tcnt);
+            s->connected ? "connected" : "error", tcnt, rcnt, pcnt);
         if (!s->connected && s->last_error) sb_printf(&sb, ": %s", s->last_error);
         sb_putc(&sb, '\n');
     }
@@ -597,6 +886,7 @@ static void print_mcp_usage(void) {
         "Usage:\n"
         "  pi mcp list\n"
         "  pi mcp add <name> [-l] [--env K=V] [--header 'K: V'] (--url <url> | -- <command> [args...])\n"
+        "  pi mcp auth <name> <bearer-token-or-${ENV}> [-l]\n"
         "  pi mcp remove <name> [-l]"
     );
 }
@@ -633,6 +923,61 @@ int pi_mcp_cli(int argc, char **argv, const char *cwd) {
         free(gpath);
         free(lpath);
         return 0;
+    }
+
+    if (strcmp(sub, "auth") == 0) {
+        if (argc < 5) { print_mcp_usage(); return 1; }
+        const char *name = argv[3];
+        const char *token = argv[4];
+        bool local = false;
+        for (int i = 5; i < argc; i++) if (strcmp(argv[i], "-l") == 0) local = true;
+        char *path = extract_config_path(cwd, local);
+        JsonVal *root = read_json_obj_or_empty(path);
+        JsonVal *srvs = json_obj_get(root, "mcpServers");
+        bool updated = false;
+        StrBuf out; sb_init(&out);
+        sb_puts(&out, "{\"mcpServers\":{");
+        int wrote = 0;
+        if (srvs && srvs->type == JSON_OBJ) {
+            for (size_t i = 0; i < srvs->obj_len; i++) {
+                const char *k = srvs->obj_pairs[i].key;
+                JsonVal *v = srvs->obj_pairs[i].val;
+                if (wrote++) sb_putc(&out, ',');
+                json_write_escaped(&out, k);
+                sb_putc(&out, ':');
+                if (strcmp(k, name) == 0 && v && v->type == JSON_OBJ) {
+                    sb_putc(&out, '{');
+                    int fw = 0;
+                    for (size_t j = 0; j < v->obj_len; j++) {
+                        if (strcmp(v->obj_pairs[j].key, "authToken") == 0) continue;
+                        if (fw++) sb_putc(&out, ',');
+                        json_write_escaped(&out, v->obj_pairs[j].key);
+                        sb_putc(&out, ':');
+                        json_stringify(v->obj_pairs[j].val, &out);
+                    }
+                    if (fw++) sb_putc(&out, ',');
+                    sb_puts(&out, "\"authToken\":");
+                    json_write_escaped(&out, token);
+                    sb_putc(&out, '}');
+                    updated = true;
+                } else {
+                    json_stringify(v, &out);
+                }
+            }
+        }
+        sb_puts(&out, "}}\n");
+        json_free(root);
+        if (!updated) {
+            sb_free(&out);
+            free(path);
+            fprintf(stderr, "MCP server '%s' not found\n", name);
+            return 1;
+        }
+        bool ok = pi_write_file(path, out.data, out.len);
+        sb_free(&out);
+        if (ok) printf("Updated bearer auth token for MCP server '%s' in %s\n", name, path);
+        free(path);
+        return ok ? 0 : 1;
     }
 
     if (strcmp(sub, "remove") == 0) {

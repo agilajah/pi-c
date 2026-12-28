@@ -1,5 +1,6 @@
 #include "agent.h"
 #include "context.h"
+#include "json.h"
 #include "packages.h"
 
 #include <stdio.h>
@@ -241,6 +242,19 @@ static const PiToolDef kGoalTools[] = {
     }
 };
 
+static const PiToolDef kMcpResourceTools[] = {
+    {
+        "mcp_list_resources",
+        "List available MCP resources exposed by connected MCP servers.",
+        "{\"type\":\"object\",\"properties\":{}}"
+    },
+    {
+        "mcp_read_resource",
+        "Read an MCP resource by URI from a connected MCP server.",
+        "{\"type\":\"object\",\"properties\":{\"uri\":{\"type\":\"string\"}},\"required\":[\"uri\"]}"
+    }
+};
+
 PiToolDef *pi_agent_build_tools(const PiAgent *ag, size_t *out_count) {
     if (ag && ag->no_tools) {
         if (out_count) *out_count = 0;
@@ -250,8 +264,9 @@ PiToolDef *pi_agent_build_tools(const PiAgent *ag, size_t *out_count) {
     PiToolDef *base = pi_tools_build_defs(ag ? &ag->ext : NULL, &base_n);
     size_t js_n = ag ? ag->js_ext.tool_count : 0;
     size_t mcp_n = ag ? ag->mcp.tool_count : 0;
+    size_t mcp_res_n = (ag && ag->mcp.resource_count > 0) ? 2 : 0;
     size_t goal_n = (ag && ag->goal.active) ? 2 : 0;
-    size_t total = base_n + js_n + mcp_n + goal_n;
+    size_t total = base_n + js_n + mcp_n + mcp_res_n + goal_n;
 
     PiToolDef *defs = (PiToolDef *)calloc(total ? total : 1, sizeof(PiToolDef));
     if (!defs) {
@@ -278,6 +293,10 @@ PiToolDef *pi_agent_build_tools(const PiAgent *ag, size_t *out_count) {
             defs[idx].description = ag->mcp.tools[i].description;
             defs[idx].parameters_json_schema = ag->mcp.tools[i].input_schema;
             idx++;
+        }
+        if (mcp_res_n > 0) {
+            if (pi_agent_tool_allowed(ag, kMcpResourceTools[0].name)) defs[idx++] = kMcpResourceTools[0];
+            if (pi_agent_tool_allowed(ag, kMcpResourceTools[1].name)) defs[idx++] = kMcpResourceTools[1];
         }
         if (goal_n > 0) {
             if (pi_agent_tool_allowed(ag, kGoalTools[0].name)) defs[idx++] = kGoalTools[0];
@@ -368,6 +387,17 @@ char *pi_agent_exec_tool(PiAgent *ag, const char *name, const char *args_json, b
     if (pi_goal_is_tool(&ag->goal, name)) {
         char *res = pi_goal_exec_tool(&ag->goal, name, args_json, is_error);
         pi_agent_refresh_system(ag);
+        return res;
+    }
+    if (strcmp(name, "mcp_list_resources") == 0) {
+        return pi_mcp_list_resources_text(&ag->mcp);
+    }
+    if (strcmp(name, "mcp_read_resource") == 0) {
+        char jerr[128];
+        JsonVal *v = json_parse(args_json ? args_json : "{}", jerr, sizeof(jerr));
+        const char *uri = json_get_str(v, "uri", NULL);
+        char *res = pi_mcp_read_resource(&ag->mcp, uri, is_error);
+        json_free(v);
         return res;
     }
     if (pi_mcp_has_tool(&ag->mcp, name)) {

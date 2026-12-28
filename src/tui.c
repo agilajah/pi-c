@@ -1,6 +1,7 @@
 #include "tui.h"
 #include "context.h"
 #include "json.h"
+#include "keybindings.h"
 #include "oauth.h"
 #include "rebuild.h"
 #include "screen.h"
@@ -50,45 +51,46 @@
 
 #define PI_TUI_VERSION "0.1.0"
 
-/* ---------- Key Decoding ---------- */
-typedef enum KeyKind {
-    KEY_NONE = 0,
-    KEY_CHAR,
-    KEY_ENTER,
-    KEY_NEWLINE,
-    KEY_BACKSPACE,
-    KEY_DELETE,
-    KEY_TAB,
-    KEY_SHIFT_TAB,
-    KEY_ESC,
-    KEY_UP,
-    KEY_DOWN,
-    KEY_LEFT,
-    KEY_RIGHT,
-    KEY_HOME,
-    KEY_END,
-    KEY_PGUP,
-    KEY_PGDN,
-    KEY_ALT_LEFT,
-    KEY_ALT_RIGHT,
-    KEY_CTRL_A,
-    KEY_CTRL_C,
-    KEY_CTRL_D,
-    KEY_CTRL_E,
-    KEY_CTRL_J,
-    KEY_CTRL_K,
-    KEY_CTRL_L,
-    KEY_CTRL_O,
-    KEY_CTRL_P,
-    KEY_CTRL_S,
-    KEY_CTRL_T,
-    KEY_CTRL_U,
-    KEY_CTRL_W,
-    KEY_PASTE_START,
-    KEY_PASTE_END,
-    KEY_MOUSE_UP,
-    KEY_MOUSE_DOWN
-} KeyKind;
+/* ---------- Key Decoding (shared enum in keybindings.h) ---------- */
+typedef PiKeyKind KeyKind;
+#define KEY_NONE        PI_KEY_NONE
+#define KEY_CHAR        PI_KEY_CHAR
+#define KEY_ENTER       PI_KEY_ENTER
+#define KEY_NEWLINE     PI_KEY_NEWLINE
+#define KEY_BACKSPACE   PI_KEY_BACKSPACE
+#define KEY_DELETE      PI_KEY_DELETE
+#define KEY_TAB         PI_KEY_TAB
+#define KEY_SHIFT_TAB   PI_KEY_SHIFT_TAB
+#define KEY_ESC         PI_KEY_ESC
+#define KEY_UP          PI_KEY_UP
+#define KEY_DOWN        PI_KEY_DOWN
+#define KEY_LEFT        PI_KEY_LEFT
+#define KEY_RIGHT       PI_KEY_RIGHT
+#define KEY_HOME        PI_KEY_HOME
+#define KEY_END         PI_KEY_END
+#define KEY_PGUP        PI_KEY_PGUP
+#define KEY_PGDN        PI_KEY_PGDN
+#define KEY_ALT_LEFT    PI_KEY_ALT_LEFT
+#define KEY_ALT_RIGHT   PI_KEY_ALT_RIGHT
+#define KEY_ALT_CHAR    PI_KEY_ALT_CHAR
+#define KEY_CTRL_CHAR   PI_KEY_CTRL_CHAR
+#define KEY_CTRL_A      PI_KEY_CTRL_A
+#define KEY_CTRL_C      PI_KEY_CTRL_C
+#define KEY_CTRL_D      PI_KEY_CTRL_D
+#define KEY_CTRL_E      PI_KEY_CTRL_E
+#define KEY_CTRL_J      PI_KEY_CTRL_J
+#define KEY_CTRL_K      PI_KEY_CTRL_K
+#define KEY_CTRL_L      PI_KEY_CTRL_L
+#define KEY_CTRL_O      PI_KEY_CTRL_O
+#define KEY_CTRL_P      PI_KEY_CTRL_P
+#define KEY_CTRL_S      PI_KEY_CTRL_S
+#define KEY_CTRL_T      PI_KEY_CTRL_T
+#define KEY_CTRL_U      PI_KEY_CTRL_U
+#define KEY_CTRL_W      PI_KEY_CTRL_W
+#define KEY_PASTE_START PI_KEY_PASTE_START
+#define KEY_PASTE_END   PI_KEY_PASTE_END
+#define KEY_MOUSE_UP    PI_KEY_MOUSE_UP
+#define KEY_MOUSE_DOWN  PI_KEY_MOUSE_DOWN
 
 typedef struct KeyEvent {
     KeyKind kind;
@@ -123,6 +125,11 @@ static KeyEvent poll_key(int timeout_ms) {
     if (c == 20) { ev.kind = KEY_CTRL_T; return ev; }
     if (c == 21) { ev.kind = KEY_CTRL_U; return ev; }
     if (c == 23) { ev.kind = KEY_CTRL_W; return ev; }
+    if (c >= 1 && c <= 26) {
+        ev.kind = KEY_CTRL_CHAR;
+        ev.ch = (unsigned char)('a' + (c - 1));
+        return ev;
+    }
 
     if (c == 27) {
         unsigned char s1 = 0;
@@ -133,6 +140,11 @@ static KeyEvent poll_key(int timeout_ms) {
         if (s1 == '\r' || s1 == '\n') { ev.kind = KEY_NEWLINE; return ev; }
         if (s1 == 'b') { ev.kind = KEY_ALT_LEFT; return ev; }
         if (s1 == 'f') { ev.kind = KEY_ALT_RIGHT; return ev; }
+        if (s1 != '[' && s1 >= 33 && s1 <= 126) {
+            ev.kind = KEY_ALT_CHAR;
+            ev.ch = s1;
+            return ev;
+        }
         if (s1 == '[') {
             unsigned char s2 = 0;
             if (!read_byte_timeout(&s2, 25)) { ev.kind = KEY_ESC; return ev; }
@@ -276,6 +288,7 @@ typedef struct TuiState {
     PiAgent *ag;
     PiScreen sc;
     PiSettings settings;
+    PiKeybindings kb;
     const char *argv0;
 
     TuiItem *items;
@@ -983,6 +996,15 @@ static void update_autocomplete(TuiState *ts) {
                 ts->ac_match_count++;
             }
         }
+        for (size_t i = 0; i < ts->ag->mcp.prompt_count && ts->ac_match_count < 64; i++) {
+            const char *pn = ts->ag->mcp.prompts[i].full_name;
+            if (!q[0] || pi_icontains(pn, q)) {
+                snprintf(ts->ac_match_buf[ts->ac_match_count], 256, "/%s", pn);
+                snprintf(ts->ac_match_desc[ts->ac_match_count], 128, "%s",
+                    ts->ag->mcp.prompts[i].description ? ts->ag->mcp.prompts[i].description : "MCP prompt");
+                ts->ac_match_count++;
+            }
+        }
         if (ts->ac_match_count > 0) {
             ts->ac_active = true;
             if (ts->ac_sel >= (int)ts->ac_match_count) ts->ac_sel = 0;
@@ -1348,28 +1370,26 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
         }
         *show_cur_out = false;
     } else if (ts->modal == MODAL_HOTKEYS) {
-        const char *hk[] = {
-            "Ctrl+L        Open model selector (/model)",
-            "Ctrl+P        Cycle next model",
-            "Shift+Tab     Cycle thinking level (off/low/med/high)",
-            "Ctrl+O        Expand / collapse tool output",
-            "Ctrl+T        Show / hide thinking blocks",
-            "PgUp / PgDn   Scroll transcript",
-            "Shift+Enter   New line in editor (or Ctrl+J / \\+Enter)",
-            "Esc           Close menu / interrupt active response",
-            "Ctrl+C        Interrupt / clear input / double to exit",
-            "Ctrl+D        Exit when editor is empty",
-            "!cmd / !!cmd  Run bash command (attach / local only)",
-            NULL
-        };
+        char hk_buf[11][96];
+        snprintf(hk_buf[0], 96, "%-13s Open model selector (/model)", pi_keybindings_label(&ts->kb, PI_ACT_MODEL_SELECTOR));
+        snprintf(hk_buf[1], 96, "%-13s Cycle next model", pi_keybindings_label(&ts->kb, PI_ACT_CYCLE_MODEL));
+        snprintf(hk_buf[2], 96, "%-13s Cycle thinking level (off..xhigh)", pi_keybindings_label(&ts->kb, PI_ACT_CYCLE_THINKING));
+        snprintf(hk_buf[3], 96, "%-13s Expand / collapse tool output", pi_keybindings_label(&ts->kb, PI_ACT_TOGGLE_TOOLS));
+        snprintf(hk_buf[4], 96, "%-13s Show / hide thinking blocks", pi_keybindings_label(&ts->kb, PI_ACT_TOGGLE_THINKING));
+        snprintf(hk_buf[5], 96, "%s / %s    Scroll transcript (or mouse wheel)", pi_keybindings_label(&ts->kb, PI_ACT_SCROLL_UP), pi_keybindings_label(&ts->kb, PI_ACT_SCROLL_DOWN));
+        snprintf(hk_buf[6], 96, "%-13s Session tree / rewind (%s)", pi_keybindings_label(&ts->kb, PI_ACT_OPEN_TREE), "/tree");
+        snprintf(hk_buf[7], 96, "%-13s Fork session (%s)", pi_keybindings_label(&ts->kb, PI_ACT_FORK), "/fork");
+        snprintf(hk_buf[8], 96, "Esc           Close menu / interrupt active response");
+        snprintf(hk_buf[9], 96, "Ctrl+C/D      Clear input / exit when empty");
+        snprintf(hk_buf[10], 96, "!cmd / !!cmd  Run bash (attach / local only)");
         StrBuf hdr; sb_init(&hdr);
-        sb_printf(&hdr, "%s\x1b[1mKeyboard Shortcuts%s%s  %s[Esc close]%s",
+        sb_printf(&hdr, "%s\x1b[1mKeyboard Shortcuts%s%s  %s[Esc close · custom: keybindings.json]%s",
             PI_FG_CYAN, PI_RST, PI_BG_MODAL, PI_FG_DIM, PI_BG_MODAL);
         sb_reset(&ln); pi_append_padded_line(&ln, hdr.data, PI_BG_MODAL, w, 1);
         pi_screen_push_line(sc, ln.data);
         sb_free(&hdr);
-        for (int i = 0; hk[i]; i++) {
-            sb_reset(&ln); pi_append_padded_line(&ln, hk[i], PI_BG_MODAL, w, 2);
+        for (int i = 0; i < 11; i++) {
+            sb_reset(&ln); pi_append_padded_line(&ln, hk_buf[i], PI_BG_MODAL, w, 2);
             pi_screen_push_line(sc, ln.data);
         }
         *show_cur_out = false;
@@ -2489,6 +2509,10 @@ static void run_slash_command(TuiState *ts, const char *line) {
             sb_printf(&msg, "  /%-12s %s\n", ts->ag->templates.items[i].name,
                 ts->ag->templates.items[i].description ? ts->ag->templates.items[i].description : "");
         }
+        for (size_t i = 0; i < ts->ag->mcp.prompt_count; i++) {
+            sb_printf(&msg, "  /%-12s %s\n", ts->ag->mcp.prompts[i].full_name,
+                ts->ag->mcp.prompts[i].description ? ts->ag->mcp.prompts[i].description : "");
+        }
         add_item(ts, ITEM_NOTICE, msg.data);
         sb_free(&msg);
     } else if (strcmp(copy, "export") == 0) {
@@ -2562,6 +2586,12 @@ static void run_slash_command(TuiState *ts, const char *line) {
                     char *exp = pi_templates_expand(tpl, args);
                     run_prompt_turn(ts, exp);
                     free(exp);
+                } else if (pi_mcp_find_prompt(&ts->ag->mcp, copy)) {
+                    bool perr = false;
+                    char *pres = pi_mcp_get_prompt(&ts->ag->mcp, copy, NULL, &perr);
+                    if (perr) add_item(ts, ITEM_ERROR, pres);
+                    else run_prompt_turn(ts, pres);
+                    free(pres);
                 } else {
                     char msg[128];
                     snprintf(msg, sizeof(msg), "Unknown command '/%s'. Type /help for commands.", copy);
@@ -2687,6 +2717,7 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
     sb_init(&ts.ctx_summary);
     sb_init(&ts.skill_summary);
     pi_settings_load(&ts.settings);
+    pi_keybindings_load(&ts.kb, ag->cwd);
 
     if (!pi_screen_enter(&ts.sc)) {
         fprintf(stderr, "error: terminal does not support interactive fullscreen TUI\n");
@@ -2744,26 +2775,44 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
             continue;
         }
 
-        /* Global shortcuts */
-        if (ev.kind == KEY_CTRL_L) { open_model_modal(&ts); continue; }
-        if (ev.kind == KEY_CTRL_P) { cycle_model(&ts); continue; }
-        if (ev.kind == KEY_SHIFT_TAB) { cycle_thinking(&ts); continue; }
-        if (ev.kind == KEY_CTRL_O) {
+        /* Global shortcuts (customizable via keybindings.json) */
+        PiAction gact = pi_keybindings_match(&ts.kb, ev.kind, ev.ch);
+        if (gact == PI_ACT_MODEL_SELECTOR) { open_model_modal(&ts); continue; }
+        if (gact == PI_ACT_CYCLE_MODEL) { cycle_model(&ts); continue; }
+        if (gact == PI_ACT_CYCLE_THINKING) { cycle_thinking(&ts); continue; }
+        if (gact == PI_ACT_TOGGLE_TOOLS) {
             ts.settings.expand_tools = !ts.settings.expand_tools;
             pi_settings_save(&ts.settings);
             set_toast(&ts, ts.settings.expand_tools ? "Expanded tool outputs" : "Collapsed tool outputs");
             continue;
         }
-        if (ev.kind == KEY_CTRL_T) {
+        if (gact == PI_ACT_TOGGLE_THINKING) {
             ts.settings.show_thinking = !ts.settings.show_thinking;
             pi_settings_save(&ts.settings);
             set_toast(&ts, ts.settings.show_thinking ? "Showing thinking blocks" : "Hidden thinking blocks");
             continue;
         }
-        if (ev.kind == KEY_PGUP) { ts.scroll_from_bottom += 8; continue; }
-        if (ev.kind == KEY_PGDN) {
+        if (gact == PI_ACT_SCROLL_UP) { ts.scroll_from_bottom += 8; continue; }
+        if (gact == PI_ACT_SCROLL_DOWN) {
             ts.scroll_from_bottom -= 8;
             if (ts.scroll_from_bottom < 0) ts.scroll_from_bottom = 0;
+            continue;
+        }
+        if (gact == PI_ACT_OPEN_TREE) {
+            ts.modal = MODAL_TREE;
+            ts.modal_sel = ts.ag->session.msg_count > 0 ? (int)ts.ag->session.msg_count - 1 : 0;
+            ts.modal_scroll = ts.modal_sel > 9 ? ts.modal_sel - 9 : 0;
+            continue;
+        }
+        if (gact == PI_ACT_FORK) {
+            char ferr[128];
+            if (pi_session_fork(&ts.ag->session, ts.ag->model ? ts.ag->model->id : "", ferr, sizeof(ferr))) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Forked session -> %s", ts.ag->session.session_id ? ts.ag->session.session_id : "new");
+                set_toast(&ts, msg);
+            } else {
+                add_item(&ts, ITEM_ERROR, ferr);
+            }
             continue;
         }
         if (ev.kind == KEY_MOUSE_UP) { ts.scroll_from_bottom += 3; continue; }
