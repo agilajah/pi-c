@@ -50,6 +50,8 @@ void pi_acp_close(PiAcpClient *c) {
     }
     free(c->provider); c->provider = NULL;
     free(c->cwd); c->cwd = NULL;
+    free(c->mode_name); c->mode_name = NULL;
+    c->auto_approve = false;
     free(c->session_id); c->session_id = NULL;
     free(c->active_model); c->active_model = NULL;
     free(c->agent_name); c->agent_name = NULL;
@@ -584,11 +586,14 @@ bool pi_acp_connect(
 ) {
     if (!c || !provider) return false;
     const char *eff_cwd = (cwd && cwd[0]) ? cwd : ".";
+    const char *eff_mode = (mode_name && mode_name[0]) ? mode_name : "default";
 
-    /* Reuse active live session for matching provider + cwd */
+    /* Reuse active live session only when provider + cwd + mode + approval match */
     if (c->connected && c->session_ready && c->pid > 0 &&
         c->provider && strcmp(c->provider, provider) == 0 &&
-        c->cwd && strcmp(c->cwd, eff_cwd) == 0) {
+        c->cwd && strcmp(c->cwd, eff_cwd) == 0 &&
+        c->mode_name && strcmp(c->mode_name, eff_mode) == 0 &&
+        c->auto_approve == auto_approve) {
         int st = 0;
         if (waitpid(c->pid, &st, WNOHANG) == 0) {
             return true;
@@ -674,6 +679,8 @@ bool pi_acp_connect(
     fcntl(c->stderr_fd, F_SETFL, O_NONBLOCK);
     c->provider = pi_strdup(provider);
     c->cwd = pi_strdup(eff_cwd);
+    c->mode_name = pi_strdup(eff_mode);
+    c->auto_approve = auto_approve;
 
     /* 1. JSON-RPC initialize */
     int init_id = c->next_id++;

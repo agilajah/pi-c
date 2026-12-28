@@ -46,7 +46,7 @@ Measured head-to-head using [`arhen/pi-blood`'s own `bench/compare.py`](https://
 > - **Local HTTP mock vs real models:** Most rows run against a local HTTP/1.1 mock server; with real cloud LLMs, model inference latency dominates wall time.
 > - **HTTP vs HTTPS transport:** `pi-c` uses a zero-dependency native POSIX socket HTTP/1.1 keep-alive client for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library, which is why the binary stays 1.9 MB and single HTTPS startup is 117 ms, though multi-turn `https://` sessions do not reuse one persistent TLS socket yet).
 > - **Where other ports win:** `pi-blood` is faster on 20 sequential 1-per-turn `bash` calls (`139 ms` vs `193 ms`, though `pi-c` batches parallel `bash` calls in the same turn and reuses 1 TCP connection vs 21). `pi-blood` (`845 ms`) and `pi-rust` (`849 ms`) are faster on the 20M QuickJS CPU loop because FTLC compiles QuickJS in ~1.8 s with lighter codegen than LLVM/clang `-O2` (compiling `quickjs-amalgam.c` with `cc -O2` brings `pi-c` down to parity).
-> - **Parity scope:** `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` now has 290+ unit tests + 9 E2E/PTY tests covering the core agent, TUI, custom `keybindings.json`, themes, prompt templates, modes (`default`/`plan`/`review`/`fast`), session branching/forking, package manager, **T3 Code / ACP official CLI integration** (`agy-acp` / `gemini-acp`), OAuth (`openai-codex`, `github-copilot`, `kimi-coding`, `anthropic`), cloud providers (Azure OpenAI, Vertex AI, Cloudflare AI Gateway, AWS Bedrock with pure-C SigV4), MCP tools/resources/prompts/auth headers, Goals, Subagents, Codemode, JS extension hooks, and compile-in C extensions.
+> - **Parity scope:** `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` now has 340+ unit tests + 9 E2E/PTY tests covering the core agent, TUI, **1,500+ models across 47 providers** synced with `earendil-works/pi` (`opencode`, `opencode-go`, `google-vertex` Express Mode + `gcloud` ADC, `ollama` Local + Cloud, `nvidia`, `huggingface`, `minimax`, `vercel-ai-gateway`, `cloudflare-workers-ai`, `cloudflare-ai-gateway`, `amazon-bedrock` with pure-C SigV4, `baseten`, `zai`, `xiaomi`, `qwen-token-plan`, etc.), custom `keybindings.json`, themes, prompt templates, modes (`default`/`plan`/`review`/`fast`), session branching/forking, package manager, **T3 Code / ACP official CLI integration** (`agy-acp` / `gemini-acp`), OAuth (`openai-codex`, `github-copilot`, `kimi-coding`, `anthropic`), MCP tools/resources/prompts/auth headers, Goals, Subagents, Codemode, JS extension hooks, and compile-in C extensions.
 
 Run the local benchmark suite yourself with `make bench`.
 
@@ -111,7 +111,7 @@ QuickJS is initialized lazily only when `codemode` or a `.js` extension is used 
 
 | Key / Command | Action |
 |---|---|
-| `Ctrl+L` / `/model` | Multi-word fuzzy model picker (**696 models, 22 providers**); `Enter` switches & saves default |
+| `Ctrl+L` / `/model` | Multi-word fuzzy model picker (**1,500+ models, 47 providers**); `Enter` switches & saves default |
 | `Ctrl+P` | Cycle next authenticated model (filtered by `--models` globs if set) |
 | `Shift+Tab` / `/thinking` | Cycle/pick reasoning level (`off` / `minimal` / `low` / `medium` / `high` / `xhigh`), saved automatically |
 | `/mode` | Switch agent mode (`default`, `plan` read-only, `review` read-only, `fast`) |
@@ -145,7 +145,7 @@ QuickJS is initialized lazily only when `codemode` or a `.js` extension is used 
 - **Ban-safe Google integration (T3 Code / ACP route)**: `pi-c` does **not** run unofficial Google consumer OAuth flows or extract personal tokens. Instead, it connects over standard JSON-RPC 2.0 **Agent Client Protocol (ACP)** stdio directly to Google's official, unmodified CLIs:
   - `agy-acp` (aliases `agy`, `antigravity`): spawns `agy acp --stdio` (sign in officially with `pi-c auth login agy-acp` / `agy acp --login`)
   - `gemini-acp` (alias `gemini-cli`): spawns `gemini --acp` (uses official Gemini CLI auth)
-  - For direct HTTP API calls, use official API keys (`GEMINI_API_KEY` / `GOOGLE_API_KEY` for `google`), or **`google-vertex`** (auto-fetches fresh `gcloud` ADC tokens & detects your active GCP project from env, ADC JSON, or `gcloud` config; sign in via `/login google-vertex` or `pi-c auth login google-vertex`).
+  - For direct HTTP API calls, use official API keys (`GEMINI_API_KEY` / `GOOGLE_API_KEY` for `google`), **`google-vertex`** (supports **both** Express Mode API key via `GOOGLE_CLOUD_API_KEY` / `/login` → API key **and** `gcloud` ADC with auto-token & auto-project detection), **`opencode` / `opencode-go`** (`OPENCODE_API_KEY`, multi-wire Anthropic/Google/OpenAI + `x-opencode-session`), **`ollama`** (local `127.0.0.1:11434/v1` by default, auto-switches to Ollama Cloud `https://ollama.com/v1` when `OLLAMA_API_KEY` is set), plus all upstream `pi` API-key providers.
 - **API keys**: stored as `{ "type": "api_key", "key": "..." }` (including `!command` shell lookup), or read from standard env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, etc.).
 
 ## Features

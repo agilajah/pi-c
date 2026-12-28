@@ -333,6 +333,12 @@ static const char *env_key_for_provider(const char *provider, bool *optional_out
         v = getenv("ANTHROPIC_AUTH_TOKEN");
         if (!v || !v[0]) v = getenv("ANTHROPIC_OAUTH_TOKEN");
     }
+    if ((!v || !v[0]) && strcmp(provider, "google-vertex") == 0) {
+        v = getenv("GOOGLE_OAUTH_ACCESS_TOKEN");
+    }
+    if ((!v || !v[0]) && strcmp(provider, "cloudflare-ai-gateway") == 0) {
+        v = getenv("CF_AIG_TOKEN");
+    }
     return v;
 }
 

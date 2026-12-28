@@ -1719,6 +1719,166 @@ static void test_google_vertex_adc(void) {
     (void)system(rmcmd);
 }
 
+static void test_multiprovider_upstream_parity(void) {
+    /* 1) Zero duplicate (provider, id) entries in full catalog */
+    {
+        size_t total = 0;
+        const PiModelInfo *all = pi_provider_list_all(&total);
+        ASSERT_TRUE(total >= 1500, "full catalog includes upstream pi models");
+        size_t dups = 0;
+        for (size_t i = 0; i < total; i++) {
+            for (size_t j = i + 1; j < total; j++) {
+                if (strcmp(all[i].provider, all[j].provider) == 0 &&
+                    strcmp(all[i].id, all[j].id) == 0) {
+                    dups++;
+                    break;
+                }
+            }
+        }
+        ASSERT_TRUE(dups == 0, "pi_provider_list_all has zero duplicate (provider,id)");
+    }
+
+    /* 2) OpenCode & OpenCode Go multi-wire resolution + no duplicate /v1beta */
+    {
+        PiModelInfo custom;
+        PiThinkingLevel tl = PI_THINK_OFF;
+        char err[128] = {0};
+        const PiModelInfo *oc_ant = pi_resolve_model("opencode-go", "minimax-m3", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(oc_ant != NULL && oc_ant->wire == PI_WIRE_ANTHROPIC &&
+                    strstr(oc_ant->default_base_url, "https://opencode.ai/inference/go/anthropic") != NULL,
+            "opencode-go minimax-m3 uses Anthropic wire");
+        const PiModelInfo *oc_goo = pi_resolve_model("opencode-go", "gemini-4-argon", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(oc_goo != NULL && oc_goo->wire == PI_WIRE_GOOGLE &&
+                    strstr(oc_goo->default_base_url, "https://opencode.ai/inference/go/google/v1beta") != NULL,
+            "opencode-go gemini-4-argon uses Google wire");
+        StrBuf url; sb_init(&url);
+        pi_provider_build_endpoint(oc_goo, oc_goo->default_base_url, &url);
+        ASSERT_STREQ(url.data, "https://opencode.ai/inference/go/google/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse",
+            "opencode-go Google endpoint does not duplicate /v1beta");
+        sb_free(&url);
+        const PiModelInfo *oc_oai = pi_resolve_model("opencode-go", "deepseek-v4-pro", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(oc_oai != NULL && oc_oai->wire == PI_WIRE_OPENAI &&
+                    strstr(oc_oai->default_base_url, "https://opencode.ai/inference/go/openai/v1") != NULL,
+            "opencode-go deepseek-v4-pro uses OpenAI wire");
+        const PiModelInfo *oc_main = pi_resolve_model("opencode", "big-pickle", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(oc_main != NULL && strcmp(oc_main->provider, "opencode") == 0, "opencode provider resolves");
+    }
+
+    /* 3) Ollama local vs Cloud key switching */
+    {
+        char *old_host = getenv("OLLAMA_HOST") ? pi_strdup(getenv("OLLAMA_HOST")) : NULL;
+        char *old_key = getenv("OLLAMA_API_KEY") ? pi_strdup(getenv("OLLAMA_API_KEY")) : NULL;
+        char tmp[] = "/tmp/pi_ollama_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        pi_settings_set_agent_dir(dir);
+        unsetenv("OLLAMA_HOST");
+        unsetenv("OLLAMA_API_KEY");
+
+        PiModelInfo om = { "ollama", "llama3.3:70b", NULL, PI_WIRE_OPENAI, 131072, 8192, false, 0, 0, "http://127.0.0.1:11434/v1" };
+        char *u1 = pi_get_base_url(&om);
+        ASSERT_STREQ(u1, "http://127.0.0.1:11434/v1", "ollama defaults to local without key");
+        free(u1);
+
+        setenv("OLLAMA_API_KEY", "ollama_cloud_key_123", 1);
+        char *u2 = pi_get_base_url(&om);
+        ASSERT_STREQ(u2, "https://ollama.com/v1", "ollama switches to cloud with OLLAMA_API_KEY");
+        free(u2);
+
+        setenv("OLLAMA_HOST", "http://10.0.0.5:11434", 1);
+        char *u3 = pi_get_base_url(&om);
+        ASSERT_STREQ(u3, "http://10.0.0.5:11434/v1", "OLLAMA_HOST overrides cloud URL");
+        free(u3);
+
+        if (old_host) setenv("OLLAMA_HOST", old_host, 1); else unsetenv("OLLAMA_HOST");
+        if (old_key) setenv("OLLAMA_API_KEY", old_key, 1); else unsetenv("OLLAMA_API_KEY");
+        free(old_host); free(old_key);
+        pi_settings_set_agent_dir(NULL);
+        char rmcmd[256]; snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir); (void)system(rmcmd);
+    }
+
+    /* 4) Upstream providers + aliases + Cloudflare Workers AI expansion */
+    {
+        PiModelInfo custom;
+        PiThinkingLevel tl = PI_THINK_OFF;
+        char err[128] = {0};
+        const char *checks[][2] = {
+            { "nvidia", "nvidia" },
+            { "huggingface", "huggingface" },
+            { "minimax", "minimax" },
+            { "minimax-cn", "minimax-cn" },
+            { "vercel-ai-gateway", "vercel-ai-gateway" },
+            { "zai", "zai" },
+            { "baseten", "baseten" },
+            { "xiaomi", "xiaomi" },
+            { "qwen-token-plan", "qwen-token-plan" },
+            { "together", "togetherai" },
+            { "fireworks", "fireworks-ai" },
+        };
+        for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+            const PiModelInfo *m = pi_resolve_model(checks[i][0], NULL, NULL, &tl, &custom, err, sizeof(err));
+            ASSERT_TRUE(m != NULL && strcmp(m->provider, checks[i][1]) == 0, "upstream provider/alias resolves");
+        }
+        const PiModelInfo *maz = pi_resolve_model("azure", "gpt-4o", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(maz != NULL && strcmp(maz->provider, "azure-openai") == 0, "azure alias resolves to azure-openai");
+
+        setenv("CLOUDFLARE_ACCOUNT_ID", "acct99", 1);
+        const PiModelInfo *cw = pi_resolve_model("cloudflare-workers-ai", NULL, NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(cw != NULL, "cloudflare-workers-ai resolves");
+        char *cwu = pi_get_base_url(cw);
+        ASSERT_STREQ(cwu, "https://api.cloudflare.com/client/v4/accounts/acct99/ai/v1", "cloudflare-workers-ai expands account ID");
+        free(cwu);
+        unsetenv("CLOUDFLARE_ACCOUNT_ID");
+    }
+
+    /* 5) ACP mode change forces session reconnect */
+    {
+        char tmp[] = "/tmp/pi_acpm_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        char mock_path[512];
+        snprintf(mock_path, sizeof(mock_path), "%s/mock_mode.sh", dir);
+        const char *script =
+            "#!/bin/sh\n"
+            "while IFS= read -r line; do\n"
+            "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n"
+            "  case \"$line\" in\n"
+            "    *'\"method\":\"initialize\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"m\",\"version\":\"1\"}}}\\n' \"$id\"\n"
+            "      ;;\n"
+            "    *'\"method\":\"session/new\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"sm1\"}}\\n' \"$id\"\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n";
+        ASSERT_TRUE(pi_write_file(mock_path, script, strlen(script)), "write mock_mode.sh");
+        ASSERT_TRUE(chmod(mock_path, 0755) == 0, "chmod mock_mode.sh");
+        setenv("PI_AGY_ACP_BIN", mock_path, 1);
+
+        PiAcpClient c;
+        pi_acp_init(&c);
+        StrBuf e; sb_init(&e);
+        ASSERT_TRUE(pi_acp_connect(&c, "agy-acp", dir, "default", true, &e), "connect default mode");
+        pid_t p1 = c.pid;
+        ASSERT_TRUE(pi_acp_connect(&c, "agy-acp", dir, "default", true, &e), "reuse same mode");
+        ASSERT_TRUE(c.pid == p1, "same pid on matching mode");
+        ASSERT_TRUE(pi_acp_connect(&c, "agy-acp", dir, "plan", true, &e), "reconnect on plan mode");
+        ASSERT_TRUE(c.pid != p1, "new pid when switching default -> plan");
+        sb_free(&e);
+        pi_acp_close(&c);
+        unsetenv("PI_AGY_ACP_BIN");
+        char rmcmd[256]; snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir); (void)system(rmcmd);
+    }
+
+    /* 6) Vertex Express Mode API key uses GOOGLE_CLOUD_API_KEY env */
+    {
+        setenv("GOOGLE_CLOUD_API_KEY", "AQ.test_express_key", 1);
+        PiCredential vc;
+        ASSERT_TRUE(pi_auth_get_credential("google-vertex", NULL, &vc), "GOOGLE_CLOUD_API_KEY resolves for google-vertex");
+        ASSERT_STREQ(vc.token, "AQ.test_express_key", "vertex express key value matches");
+        pi_cred_free(&vc);
+        unsetenv("GOOGLE_CLOUD_API_KEY");
+    }
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -1735,6 +1895,7 @@ int main(void) {
     test_wave2_parity();
     test_acp_t3code_route();
     test_google_vertex_adc();
+    test_multiprovider_upstream_parity();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -2205,7 +2205,7 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
                 snprintf(msg, sizeof(msg), "Removed stored key for %s", p);
                 set_toast(ts, msg);
                 ts->modal = MODAL_NONE;
-            } else if (pi_acp_is_provider(p) || strcmp(p, "google-vertex") == 0) {
+            } else if (pi_acp_is_provider(p)) {
                 run_acp_login_from_tui(ts, p);
             } else {
                 open_login_key_modal(ts, p);

@@ -562,7 +562,6 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     pi_context_attach_images(ag->cwd, full_prompt.data, NULL, 0, &umsg);
     pi_session_append_msg(&ag->session, &umsg, NULL);
     pi_msg_free(&umsg);
-    sb_free(&full_prompt);
 
     if (ag->model->wire == PI_WIRE_ACP) {
         StrBuf call_err;
@@ -571,6 +570,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             if (err_buf) sb_puts(err_buf, call_err.data);
             if (events && events->on_error) events->on_error(call_err.data, events->userdata);
             sb_free(&call_err);
+            sb_free(&full_prompt);
             return false;
         }
         (void)pi_acp_set_model(&ag->acp, ag->model->id, NULL);
@@ -591,7 +591,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         };
         bool aok = pi_acp_prompt(
             &ag->acp,
-            user_prompt ? user_prompt : "",
+            full_prompt.data ? full_prompt.data : "",
             ag->mode_name,
             ag->require_approve,
             &acbs,
@@ -601,6 +601,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             &stop_reason,
             &call_err
         );
+        sb_free(&full_prompt);
         if (!aok) {
             if (err_buf) sb_puts(err_buf, call_err.data);
             sb_free(&call_err);
@@ -624,6 +625,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         return true;
     }
 
+    sb_free(&full_prompt);
     bool ok = true;
     for (int turn = 1; turn <= ag->max_turns; turn++) {
         size_t tool_count = 0;

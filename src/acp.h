@@ -26,6 +26,8 @@ typedef struct PiAcpClient {
     int stderr_fd;
     char *provider;       /* "agy-acp" or "gemini-acp" */
     char *cwd;
+    char *mode_name;
+    bool auto_approve;
     char *session_id;
     char *active_model;
     char *agent_name;

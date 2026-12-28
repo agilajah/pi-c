@@ -28,42 +28,67 @@ typedef struct ProviderMeta {
 } ProviderMeta;
 
 static const ProviderMeta kProviderMeta[] = {
-    { "anthropic",     "ANTHROPIC_API_KEY", NULL,                 PI_WIRE_ANTHROPIC, "https://api.anthropic.com",                          false },
-    { "openai",        "OPENAI_API_KEY",    NULL,                 PI_WIRE_OPENAI,    "https://api.openai.com/v1",                          false },
-    { "google",        "GEMINI_API_KEY",    "GOOGLE_API_KEY",     PI_WIRE_GOOGLE,    "https://generativelanguage.googleapis.com",          false },
-    { "xai",           "XAI_API_KEY",       NULL,                 PI_WIRE_OPENAI,    "https://api.x.ai/v1",                                false },
-    { "deepseek",      "DEEPSEEK_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.deepseek.com/v1",                        false },
-    { "groq",          "GROQ_API_KEY",      NULL,                 PI_WIRE_OPENAI,    "https://api.groq.com/openai/v1",                     false },
-    { "mistral",       "MISTRAL_API_KEY",   NULL,                 PI_WIRE_OPENAI,    "https://api.mistral.ai/v1",                          false },
-    { "cerebras",      "CEREBRAS_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.cerebras.ai/v1",                         false },
-    { "moonshotai",    "MOONSHOT_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.moonshot.ai/v1",                         false },
-    { "zhipuai",       "ZHIPU_API_KEY",     NULL,                 PI_WIRE_OPENAI,    "https://open.bigmodel.cn/api/paas/v4",               false },
-    { "alibaba",       "DASHSCOPE_API_KEY", NULL,                 PI_WIRE_OPENAI,    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", false },
-    { "togetherai",    "TOGETHER_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.together.xyz/v1",                        false },
-    { "fireworks-ai",  "FIREWORKS_API_KEY", NULL,                 PI_WIRE_OPENAI,    "https://api.fireworks.ai/inference/v1",              false },
-    { "openrouter",    "OPENROUTER_API_KEY",NULL,                 PI_WIRE_OPENAI,    "https://openrouter.ai/api/v1",                       false },
-    { "openai-codex",   "OPENAI_API_KEY",    NULL,                 PI_WIRE_OPENAI,    "https://api.openai.com/v1",                          false },
-    { "github-copilot", "COPILOT_GITHUB_TOKEN", NULL,              PI_WIRE_OPENAI,    "https://api.individual.githubcopilot.com",           false },
-    { "kimi-coding",    "KIMI_API_KEY",      NULL,                 PI_WIRE_OPENAI,    "https://api.kimi.com/coding/v1",                     false },
-    { "agy-acp",        NULL,                NULL,                 PI_WIRE_ACP,                 "acp://agy",                                        false },
-    { "gemini-acp",     NULL,                NULL,                 PI_WIRE_ACP,                 "acp://gemini",                                     false },
-    { "opencode-go",    "OPENCODE_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.opencode.ai/v1",                         false },
-    { "azure-openai",   "AZURE_OPENAI_API_KEY", NULL,              PI_WIRE_OPENAI,    "https://your-resource.openai.azure.com",             false },
-    { "google-vertex",  "GOOGLE_VERTEX_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN", PI_WIRE_GOOGLE, "https://us-central1-aiplatform.googleapis.com", false },
-    { "cloudflare-ai-gateway", "CLOUDFLARE_AI_GATEWAY_API_KEY", "CF_AIG_TOKEN", PI_WIRE_OPENAI, "https://gateway.ai.cloudflare.com/v1", false },
-    { "amazon-bedrock", "AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", PI_WIRE_BEDROCK, "https://bedrock-runtime.us-east-1.amazonaws.com", false },
-    { "ollama",         "OLLAMA_API_KEY",    NULL,                 PI_WIRE_OPENAI,    "http://127.0.0.1:11434/v1",                          true  },
-    { "lmstudio",       "LMSTUDIO_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "http://127.0.0.1:1234/v1",                           true  },
-    { "openai-compat",  "PI_API_KEY",        "OPENAI_API_KEY",     PI_WIRE_OPENAI,    "http://127.0.0.1:8080/v1",                           false }
+    { "anthropic",                   "ANTHROPIC_API_KEY",            NULL,                       PI_WIRE_ANTHROPIC, "https://api.anthropic.com",                                                       false },
+    { "openai",                      "OPENAI_API_KEY",               NULL,                       PI_WIRE_OPENAI,    "https://api.openai.com/v1",                                                       false },
+    { "openai-codex",                "OPENAI_API_KEY",               NULL,                       PI_WIRE_OPENAI,    "https://api.openai.com/v1",                                                       false },
+    { "github-copilot",              "COPILOT_GITHUB_TOKEN",         NULL,                       PI_WIRE_OPENAI,    "https://api.individual.githubcopilot.com",                                        false },
+    { "kimi-coding",                 "KIMI_API_KEY",                 NULL,                       PI_WIRE_OPENAI,    "https://api.kimi.com/coding/v1",                                                  false },
+    { "google",                      "GEMINI_API_KEY",               "GOOGLE_API_KEY",           PI_WIRE_GOOGLE,    "https://generativelanguage.googleapis.com",                                       false },
+    { "agy-acp",                     NULL,                           NULL,                       PI_WIRE_ACP,       "acp://agy",                                                                       false },
+    { "gemini-acp",                  NULL,                           NULL,                       PI_WIRE_ACP,       "acp://gemini",                                                                    false },
+    { "google-vertex",               "GOOGLE_CLOUD_API_KEY",         "GOOGLE_VERTEX_ACCESS_TOKEN", PI_WIRE_GOOGLE,  "https://us-central1-aiplatform.googleapis.com",                                   false },
+    { "azure-openai",                "AZURE_OPENAI_API_KEY",         NULL,                       PI_WIRE_OPENAI,    "https://your-resource.openai.azure.com",                                          false },
+    { "cloudflare-ai-gateway",       "CLOUDFLARE_AI_GATEWAY_API_KEY","CLOUDFLARE_API_KEY",       PI_WIRE_OPENAI,    "https://gateway.ai.cloudflare.com/v1",                                            false },
+    { "cloudflare-workers-ai",       "CLOUDFLARE_API_KEY",           NULL,                       PI_WIRE_OPENAI,    "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",     false },
+    { "amazon-bedrock",              "AWS_BEARER_TOKEN_BEDROCK",     "AWS_ACCESS_KEY_ID",        PI_WIRE_BEDROCK,   "https://bedrock-runtime.us-east-1.amazonaws.com",                                 false },
+    { "xai",                         "XAI_API_KEY",                  NULL,                       PI_WIRE_OPENAI,    "https://api.x.ai/v1",                                                             false },
+    { "deepseek",                    "DEEPSEEK_API_KEY",             NULL,                       PI_WIRE_OPENAI,    "https://api.deepseek.com/v1",                                                     false },
+    { "groq",                        "GROQ_API_KEY",                 NULL,                       PI_WIRE_OPENAI,    "https://api.groq.com/openai/v1",                                                  false },
+    { "mistral",                     "MISTRAL_API_KEY",              NULL,                       PI_WIRE_OPENAI,    "https://api.mistral.ai/v1",                                                       false },
+    { "cerebras",                    "CEREBRAS_API_KEY",             NULL,                       PI_WIRE_OPENAI,    "https://api.cerebras.ai/v1",                                                      false },
+    { "moonshotai",                  "MOONSHOT_API_KEY",             NULL,                       PI_WIRE_OPENAI,    "https://api.moonshot.ai/v1",                                                      false },
+    { "moonshotai-cn",               "MOONSHOT_API_KEY",             NULL,                       PI_WIRE_OPENAI,    "https://api.moonshot.cn/v1",                                                      false },
+    { "zhipuai",                     "ZHIPU_API_KEY",                NULL,                       PI_WIRE_OPENAI,    "https://open.bigmodel.cn/api/paas/v4",                                            false },
+    { "zai",                         "ZAI_API_KEY",                  NULL,                       PI_WIRE_OPENAI,    "https://api.z.ai/api/coding/paas/v4",                                             false },
+    { "zai-coding-cn",               "ZAI_CODING_CN_API_KEY",        NULL,                       PI_WIRE_OPENAI,    "https://open.bigmodel.cn/api/coding/paas/v4",                                     false },
+    { "alibaba",                     "DASHSCOPE_API_KEY",            NULL,                       PI_WIRE_OPENAI,    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",                          false },
+    { "qwen-token-plan",             "QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY",  PI_WIRE_OPENAI,    "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",                     false },
+    { "qwen-token-plan-cn",          "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY","QWEN_TOKEN_PLAN_CN_API_KEY",PI_WIRE_OPENAI, "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",                     false },
+    { "qwen-token-plan-individual",  "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY","QWEN_TOKEN_PLAN_API_KEY",PI_WIRE_OPENAI, "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",                     false },
+    { "qwen-token-plan-individual-cn","QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY","QWEN_TOKEN_PLAN_CN_API_KEY",PI_WIRE_OPENAI,"https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",               false },
+    { "togetherai",                  "TOGETHER_API_KEY",             NULL,                       PI_WIRE_OPENAI,    "https://api.together.xyz/v1",                                                     false },
+    { "fireworks-ai",                "FIREWORKS_API_KEY",            NULL,                       PI_WIRE_OPENAI,    "https://api.fireworks.ai/inference/v1",                                           false },
+    { "openrouter",                  "OPENROUTER_API_KEY",           NULL,                       PI_WIRE_OPENAI,    "https://openrouter.ai/api/v1",                                                    false },
+    { "opencode",                    "OPENCODE_API_KEY",             NULL,                       PI_WIRE_OPENAI,    "https://opencode.ai/inference/openai/v1",                                         false },
+    { "opencode-go",                 "OPENCODE_API_KEY",             NULL,                       PI_WIRE_OPENAI,    "https://opencode.ai/inference/go/openai/v1",                                      false },
+    { "nvidia",                      "NVIDIA_API_KEY",               NULL,                       PI_WIRE_OPENAI,    "https://integrate.api.nvidia.com/v1",                                             false },
+    { "huggingface",                 "HF_TOKEN",                     NULL,                       PI_WIRE_OPENAI,    "https://router.huggingface.co/v1",                                                false },
+    { "minimax",                     "MINIMAX_API_KEY",              NULL,                       PI_WIRE_ANTHROPIC, "https://api.minimax.io/anthropic",                                                false },
+    { "minimax-cn",                  "MINIMAX_CN_API_KEY",           NULL,                       PI_WIRE_ANTHROPIC, "https://api.minimaxi.com/anthropic",                                              false },
+    { "baseten",                     "BASETEN_API_KEY",              NULL,                       PI_WIRE_OPENAI,    "https://inference.baseten.co/v1",                                                 false },
+    { "vercel-ai-gateway",           "AI_GATEWAY_API_KEY",           NULL,                       PI_WIRE_ANTHROPIC, "https://ai-gateway.vercel.sh",                                                    false },
+    { "xiaomi",                      "XIAOMI_API_KEY",               NULL,                       PI_WIRE_OPENAI,    "https://api.xiaomimimo.com/v1",                                                   false },
+    { "xiaomi-token-plan-cn",        "XIAOMI_TOKEN_PLAN_CN_API_KEY", NULL,                       PI_WIRE_OPENAI,    "https://token-plan-cn.xiaomimimo.com/v1",                                         false },
+    { "xiaomi-token-plan-ams",       "XIAOMI_TOKEN_PLAN_AMS_API_KEY",NULL,                       PI_WIRE_OPENAI,    "https://token-plan-ams.xiaomimimo.com/v1",                                        false },
+    { "xiaomi-token-plan-sgp",       "XIAOMI_TOKEN_PLAN_SGP_API_KEY",NULL,                       PI_WIRE_OPENAI,    "https://token-plan-sgp.xiaomimimo.com/v1",                                        false },
+    { "ant-ling",                    "ANT_LING_API_KEY",             NULL,                       PI_WIRE_OPENAI,    "https://api.ant-ling.com/v1",                                                     false },
+    { "ollama",                      "OLLAMA_API_KEY",               NULL,                       PI_WIRE_OPENAI,    "http://127.0.0.1:11434/v1",                                                       true  },
+    { "lmstudio",                    "LMSTUDIO_API_KEY",             NULL,                       PI_WIRE_OPENAI,    "http://127.0.0.1:1234/v1",                                                        true  },
+    { "openai-compat",               "PI_API_KEY",                   "OPENAI_API_KEY",           PI_WIRE_OPENAI,    "http://127.0.0.1:8080/v1",                                                        false }
 };
 
 static const char *const kProviderNames[] = {
     "anthropic", "openai", "openai-codex", "github-copilot", "kimi-coding",
     "google", "agy-acp", "gemini-acp", "google-vertex", "azure-openai",
-    "cloudflare-ai-gateway", "amazon-bedrock", "xai", "deepseek", "groq",
-    "mistral", "cerebras", "moonshotai", "zhipuai", "alibaba", "togetherai",
-    "fireworks-ai", "openrouter", "opencode-go", "ollama", "lmstudio",
-    "openai-compat", NULL
+    "cloudflare-ai-gateway", "cloudflare-workers-ai", "amazon-bedrock",
+    "xai", "deepseek", "groq", "mistral", "cerebras", "moonshotai",
+    "moonshotai-cn", "zhipuai", "zai", "zai-coding-cn", "alibaba",
+    "qwen-token-plan", "qwen-token-plan-cn", "qwen-token-plan-individual",
+    "qwen-token-plan-individual-cn", "togetherai", "fireworks-ai",
+    "openrouter", "opencode", "opencode-go", "nvidia", "huggingface",
+    "minimax", "minimax-cn", "baseten", "vercel-ai-gateway", "xiaomi",
+    "xiaomi-token-plan-cn", "xiaomi-token-plan-ams", "xiaomi-token-plan-sgp",
+    "ant-ling", "ollama", "lmstudio", "openai-compat", NULL
 };
 
 static const ProviderMeta *find_provider_meta(const char *provider) {
@@ -72,6 +97,9 @@ static const ProviderMeta *find_provider_meta(const char *provider) {
     else if (strcmp(provider, "antigravity") == 0 || strcmp(provider, "agy") == 0) provider = "agy-acp";
     else if (strcmp(provider, "gemini-cli") == 0) provider = "gemini-acp";
     else if (strcmp(provider, "vertex") == 0) provider = "google-vertex";
+    else if (strcmp(provider, "azure") == 0) provider = "azure-openai";
+    else if (strcmp(provider, "together") == 0) provider = "togetherai";
+    else if (strcmp(provider, "fireworks") == 0) provider = "fireworks-ai";
     size_t n = sizeof(kProviderMeta) / sizeof(kProviderMeta[0]);
     for (size_t i = 0; i < n; i++) {
         if (strcmp(kProviderMeta[i].name, provider) == 0) return &kProviderMeta[i];
@@ -80,7 +108,7 @@ static const ProviderMeta *find_provider_meta(const char *provider) {
 }
 
 const char *const *pi_provider_names(size_t *out_count) {
-    if (out_count) *out_count = sizeof(kProviderMeta) / sizeof(kProviderMeta[0]);
+    if (out_count) *out_count = (sizeof(kProviderNames) / sizeof(kProviderNames[0])) - 1;
     return kProviderNames;
 }
 
@@ -113,11 +141,8 @@ static const PiModelInfo kAcpModels[] = {
     { "gemini-acp", "gemini-3.5-flash-lite", NULL,           PI_WIRE_ACP, 1048576, 65536, true, 0.0, 0.0, "acp://gemini" },
 };
 
-static const PiModelInfo kVertexModels[] = {
-    { "google-vertex", "gemini-2.5-pro",        "vertex-pro",        PI_WIRE_GOOGLE, 1048576, 65536, true, 1.25, 10.0, "https://us-central1-aiplatform.googleapis.com" },
-    { "google-vertex", "gemini-2.5-flash",      "vertex-flash",      PI_WIRE_GOOGLE, 1048576, 65536, true, 0.30,  2.5, "https://us-central1-aiplatform.googleapis.com" },
-    { "google-vertex", "gemini-2.5-flash-lite", "vertex-flash-lite", PI_WIRE_GOOGLE, 1048576, 65536, true, 0.10,  0.4, "https://us-central1-aiplatform.googleapis.com" },
-    { "google-vertex", "gemini-3.5-flash-lite", "vertex-3.5",        PI_WIRE_GOOGLE, 1048576, 65536, true, 0.25,  1.5, "https://us-central1-aiplatform.googleapis.com" },
+static const PiModelInfo kUpstreamModels[] = {
+#include "upstream_catalog.inc"
 };
 
 static PiWireFormat wire_for_provider(const char *provider);
@@ -132,6 +157,13 @@ static size_t g_custom_str_count = 0;
 static size_t g_custom_str_cap = 0;
 
 static void push_all_model(const PiModelInfo *info) {
+    if (!info || !info->provider || !info->id) return;
+    for (size_t i = 0; i < g_all_model_count; i++) {
+        if (strcmp(g_all_models[i].provider, info->provider) == 0 &&
+            strcmp(g_all_models[i].id, info->id) == 0) {
+            return;
+        }
+    }
     if (g_all_model_count == g_all_model_cap) {
         size_t ncap = g_all_model_cap ? g_all_model_cap * 2 : 1024;
         PiModelInfo *nm = (PiModelInfo *)realloc(g_all_models, ncap * sizeof(PiModelInfo));
@@ -477,9 +509,9 @@ const PiModelInfo *pi_provider_list_all(size_t *out_count) {
     for (size_t i = 0; i < an; i++) {
         push_all_model(&kAcpModels[i]);
     }
-    size_t vn = sizeof(kVertexModels) / sizeof(kVertexModels[0]);
-    for (size_t i = 0; i < vn; i++) {
-        push_all_model(&kVertexModels[i]);
+    size_t un = sizeof(kUpstreamModels) / sizeof(kUpstreamModels[0]);
+    for (size_t i = 0; i < un; i++) {
+        push_all_model(&kUpstreamModels[i]);
     }
 
     char *raw = found ? pi_read_file(found_path, NULL) : NULL;
@@ -684,6 +716,14 @@ char *pi_get_base_url(const PiModelInfo *model) {
             if (!pi_ends_with(host, "/v1")) sb_puts(&sb, "/v1");
             return sb_take(&sb);
         }
+        PiCredential oc;
+        bool has_real_key = pi_auth_get_credential("ollama", NULL, &oc) &&
+                            oc.token && oc.token[0] && strcmp(oc.token, "local") != 0;
+        pi_cred_free(&oc);
+        if (has_real_key) {
+            return pi_strdup("https://ollama.com/v1");
+        }
+        return pi_strdup("http://127.0.0.1:11434/v1");
     }
     if (strcmp(model->provider, "azure-openai") == 0) {
         const char *ep = getenv("AZURE_OPENAI_ENDPOINT");
@@ -702,10 +742,27 @@ char *pi_get_base_url(const PiModelInfo *model) {
         else sb_printf(&sb, "https://%s-aiplatform.googleapis.com", loc);
         return sb_take(&sb);
     }
-    if (strcmp(model->provider, "cloudflare-ai-gateway") == 0) {
+    if (strcmp(model->provider, "cloudflare-ai-gateway") == 0 ||
+        strcmp(model->provider, "cloudflare-workers-ai") == 0) {
         const char *acct = getenv("CLOUDFLARE_ACCOUNT_ID");
         const char *gw = getenv("CLOUDFLARE_GATEWAY_ID");
-        if (acct && acct[0] && gw && gw[0]) {
+        if (model->default_base_url && strstr(model->default_base_url, "{CLOUDFLARE_")) {
+            StrBuf sb; sb_init(&sb);
+            const char *q = model->default_base_url;
+            while (*q) {
+                if (strncmp(q, "{CLOUDFLARE_ACCOUNT_ID}", 23) == 0) {
+                    sb_puts(&sb, (acct && acct[0]) ? acct : "{CLOUDFLARE_ACCOUNT_ID}");
+                    q += 23;
+                } else if (strncmp(q, "{CLOUDFLARE_GATEWAY_ID}", 23) == 0) {
+                    sb_puts(&sb, (gw && gw[0]) ? gw : "{CLOUDFLARE_GATEWAY_ID}");
+                    q += 23;
+                } else {
+                    sb_putc(&sb, *q++);
+                }
+            }
+            return sb_take(&sb);
+        }
+        if (strcmp(model->provider, "cloudflare-ai-gateway") == 0 && acct && acct[0] && gw && gw[0]) {
             StrBuf sb; sb_init(&sb);
             sb_printf(&sb, "https://gateway.ai.cloudflare.com/v1/%s/%s/compat", acct, gw);
             return sb_take(&sb);
@@ -758,7 +815,11 @@ void pi_provider_build_endpoint(const PiModelInfo *model, const char *base_url, 
     } else if (model->wire == PI_WIRE_ANTHROPIC) {
         sb_printf(url_out, "%s/v1/messages", base);
     } else if (model->wire == PI_WIRE_GOOGLE) {
-        sb_printf(url_out, "%s/v1beta/models/%s:streamGenerateContent?alt=sse", base, model->id);
+        if (pi_ends_with(base, "/v1beta") || pi_ends_with(base, "/v1")) {
+            sb_printf(url_out, "%s/models/%s:streamGenerateContent?alt=sse", base, model->id);
+        } else {
+            sb_printf(url_out, "%s/v1beta/models/%s:streamGenerateContent?alt=sse", base, model->id);
+        }
     } else {
         sb_printf(url_out, "%s/chat/completions", base);
     }
@@ -826,6 +887,15 @@ const PiModelInfo *pi_resolve_model(
                     } else if (strcmp(prov, "vertex") == 0) {
                         free(prov);
                         prov = pi_strdup("google-vertex");
+                    } else if (strcmp(prov, "azure") == 0) {
+                        free(prov);
+                        prov = pi_strdup("azure-openai");
+                    } else if (strcmp(prov, "together") == 0) {
+                        free(prov);
+                        prov = pi_strdup("togetherai");
+                    } else if (strcmp(prov, "fireworks") == 0) {
+                        free(prov);
+                        prov = pi_strdup("fireworks-ai");
                     }
                     char *rest = pi_strdup(slash + 1);
                     free(mod);
@@ -849,6 +919,15 @@ const PiModelInfo *pi_resolve_model(
     } else if (prov && strcmp(prov, "vertex") == 0) {
         free(prov);
         prov = pi_strdup("google-vertex");
+    } else if (prov && strcmp(prov, "azure") == 0) {
+        free(prov);
+        prov = pi_strdup("azure-openai");
+    } else if (prov && strcmp(prov, "together") == 0) {
+        free(prov);
+        prov = pi_strdup("togetherai");
+    } else if (prov && strcmp(prov, "fireworks") == 0) {
+        free(prov);
+        prov = pi_strdup("fireworks-ai");
     }
 
     /* No model requested: pick first provider with credentials */
@@ -1836,6 +1915,7 @@ bool pi_provider_stream(
     }
     const char *eff_key = (have_cred && cred.token && cred.token[0]) ? cred.token : api_key;
     char *vertex_adc_tok = NULL;
+    bool vertex_from_adc = false;
     if (strcmp(model->provider, "google-vertex") == 0 && (!eff_key || !eff_key[0])) {
         StrBuf adc_err; sb_init(&adc_err);
         vertex_adc_tok = pi_vertex_fetch_access_token(&adc_err);
@@ -1848,7 +1928,10 @@ bool pi_provider_stream(
         }
         sb_free(&adc_err);
         eff_key = vertex_adc_tok;
+        vertex_from_adc = true;
     }
+    bool vertex_express = (strcmp(model->provider, "google-vertex") == 0) &&
+                          !vertex_from_adc && eff_key && eff_key[0] && !pi_starts_with(eff_key, "ya29.");
 
     if (model->wire != PI_WIRE_OPENAI && (!eff_key || !eff_key[0])) {
         if (err_buf) sb_printf(err_buf, "missing credentials for '%s' (run /login)", model->provider);
@@ -1886,7 +1969,11 @@ bool pi_provider_stream(
     int hi = 0;
     headers[hi++] = "Content-Type: application/json";
 
-    pi_provider_build_endpoint(model, eff_base, &url);
+    if (vertex_express && !getenv("PI_BASE_URL")) {
+        sb_printf(&url, "https://aiplatform.googleapis.com/v1/publishers/google/models/%s:streamGenerateContent?alt=sse", model->id);
+    } else {
+        pi_provider_build_endpoint(model, eff_base, &url);
+    }
 
     if (model->wire == PI_WIRE_BEDROCK) {
         StrBuf body;
@@ -2001,13 +2088,15 @@ bool pi_provider_stream(
             headers[hi++] = "anthropic-version: 2023-06-01";
         }
     } else if (model->wire == PI_WIRE_GOOGLE) {
-        if (cred.type == PI_CRED_OAUTH || strcmp(model->provider, "google-vertex") == 0) {
+        if (vertex_express) {
+            sb_printf(&auth_hdr, "x-goog-api-key: %s", eff_key);
+        } else if (cred.type == PI_CRED_OAUTH || strcmp(model->provider, "google-vertex") == 0) {
             sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
         } else {
             sb_printf(&auth_hdr, "x-goog-api-key: %s", eff_key);
         }
         headers[hi++] = auth_hdr.data;
-        if (strcmp(model->provider, "google-vertex") == 0) {
+        if (strcmp(model->provider, "google-vertex") == 0 && !vertex_express) {
             char *vp = pi_vertex_resolve_project();
             if (vp && vp[0]) {
                 sb_printf(&extra_hdr, "x-goog-user-project: %s", vp);
@@ -2019,7 +2108,8 @@ bool pi_provider_stream(
         if (strcmp(model->provider, "azure-openai") == 0 && eff_key && eff_key[0]) {
             sb_printf(&auth_hdr, "api-key: %s", eff_key);
             headers[hi++] = auth_hdr.data;
-        } else if (eff_key && eff_key[0]) {
+        } else if (eff_key && eff_key[0] &&
+                   !(strcmp(model->provider, "ollama") == 0 && strcmp(eff_key, "local") == 0)) {
             sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
             headers[hi++] = auth_hdr.data;
         }
@@ -2034,6 +2124,9 @@ bool pi_provider_stream(
             headers[hi++] = extra_hdr.data;
         }
     }
+    if (strcmp(model->provider, "opencode") == 0 || strcmp(model->provider, "opencode-go") == 0) {
+        headers[hi++] = "x-opencode-session: pi-c";
+    }
     headers[hi] = NULL;
 
     StrBuf body;
@@ -2047,6 +2140,7 @@ bool pi_provider_stream(
     PiStreamAccumulator acc;
     memset(&acc, 0, sizeof(acc));
     bool ok = false;
+    bool vertex_401_retried = false;
 
     for (int attempt = 0; attempt <= max_retries; attempt++) {
         pi_stream_acc_init(&acc, model->wire, cbs);
@@ -2061,6 +2155,32 @@ bool pi_provider_stream(
 
         bool streamed_any = (acc.text_buf.len > 0 || acc.think_buf.len > 0 || acc.tool_count > 0);
         bool aborted = (abort_flag && *abort_flag);
+        if (!ok && !aborted && !streamed_any && status == 401 &&
+            vertex_from_adc && !vertex_401_retried) {
+            vertex_401_retried = true;
+            pi_vertex_clear_token_cache();
+            StrBuf rerr; sb_init(&rerr);
+            char *fresh = pi_vertex_fetch_access_token(&rerr);
+            sb_free(&rerr);
+            if (fresh && fresh[0]) {
+                free(vertex_adc_tok);
+                vertex_adc_tok = fresh;
+                eff_key = vertex_adc_tok;
+                sb_reset(&auth_hdr);
+                sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
+                for (int hj = 0; hj < hi; hj++) {
+                    if (headers[hj] && strncmp(headers[hj], "Authorization:", 14) == 0) {
+                        headers[hj] = auth_hdr.data;
+                        break;
+                    }
+                }
+                pi_stream_acc_free(&acc);
+                sb_free(&attempt_err);
+                attempt--;
+                continue;
+            }
+            free(fresh);
+        }
         bool retryable = (!ok && !aborted && !streamed_any &&
                           (status == 0 || status == 429 || status == 500 ||
                            status == 502 || status == 503 || status == 504 || status == 529));
