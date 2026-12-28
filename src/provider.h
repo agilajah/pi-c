@@ -60,7 +60,8 @@ typedef enum PiWireFormat {
     PI_WIRE_ANTHROPIC = 0,
     PI_WIRE_OPENAI,
     PI_WIRE_GOOGLE,
-    PI_WIRE_BEDROCK
+    PI_WIRE_BEDROCK,
+    PI_WIRE_GOOGLE_INTERACTIONS
 } PiWireFormat;
 
 typedef struct PiModelInfo {

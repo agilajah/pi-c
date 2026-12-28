@@ -1,4 +1,5 @@
 #include "oauth.h"
+#include "ecdsa_p256.h"
 #include "http.h"
 #include "json.h"
 
@@ -13,14 +14,16 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static const PiOAuthProviderInfo kOAuthProviders[] = {
-    { "openai-codex",   "ChatGPT Plan (OpenAI Codex)", "Browser PKCE (localhost:1455)", false },
-    { "github-copilot", "GitHub Copilot",              "Device code login",             false },
-    { "kimi-coding",    "Kimi Code Subscription",      "Device code login",             false },
-    { "anthropic",      "Claude Pro / Max (Anthropic)","Browser PKCE (paste code)",     true  },
-    { "google",         "Google AI (PKCE OAuth)",      "Browser PKCE (requires client env)", true },
+    { "openai-codex",    "ChatGPT Plan (OpenAI Codex)", "Browser PKCE (localhost:1455)",      false },
+    { "github-copilot",  "GitHub Copilot",              "Device code login",                  false },
+    { "kimi-coding",     "Kimi Code Subscription",      "Device code login",                  false },
+    { "anthropic",       "Claude Pro / Max (Anthropic)","Browser PKCE (paste code)",          true  },
+    { "google-ai-ultra", "Google AI Ultra (DPoP OAuth)","Browser PKCE + DPoP (127.0.0.1)",    false },
+    { "google",          "Google AI (PKCE OAuth)",      "Browser PKCE (requires client env)", true  },
 };
 
 const PiOAuthProviderInfo *pi_oauth_providers(size_t *out_count) {
@@ -823,15 +826,477 @@ static bool login_google_oauth(const char *provider, const PiOAuthCallbacks *cbs
     return saved;
 }
 
+/* ---------- Google AI Ultra (RFC 9449 DPoP + PKCE + Loopback) ---------- */
+static const char *kUltraAuthUrl = "https://accounts.google.com/o/oauth2/v2/auth";
+static const char *kUltraTokenUrl = "https://oauth2.googleapis.com/token";
+static const char *kUltraQuotaScope = "https://www.googleapis.com/auth/generative-language.peruserquota";
+
+static void resolve_ultra_client(char *cid, size_t cid_cap, char *csec, size_t csec_cap) {
+    cid[0] = '\0';
+    csec[0] = '\0';
+    const char *eid = getenv("PI_GOOGLE_AI_ULTRA_CLIENT_ID");
+    if (!eid || !eid[0]) eid = getenv("GOOGLE_AI_ULTRA_CLIENT_ID");
+    const char *esec = getenv("PI_GOOGLE_AI_ULTRA_CLIENT_SECRET");
+    if (!esec || !esec[0]) esec = getenv("GOOGLE_AI_ULTRA_CLIENT_SECRET");
+    if (eid && eid[0]) {
+        snprintf(cid, cid_cap, "%s", eid);
+        if (esec && esec[0]) snprintf(csec, csec_cap, "%s", esec);
+        return;
+    }
+    PiSettings st;
+    pi_settings_load(&st);
+    if (st.google_ai_ultra_client_id[0]) {
+        snprintf(cid, cid_cap, "%s", st.google_ai_ultra_client_id);
+        snprintf(csec, csec_cap, "%s", st.google_ai_ultra_client_secret);
+    }
+}
+
+char *pi_oauth_create_dpop_proof(
+    const char *jwk_x,
+    const char *jwk_y,
+    const char *jwk_d,
+    const char *htm,
+    const char *htu,
+    const char *jti,
+    const char *nonce,
+    int64_t iat_sec
+) {
+    if (!jwk_x || !jwk_y || !jwk_d || !htm || !htu || !jti) return NULL;
+    size_t dlen = 0;
+    uint8_t *dbytes = pi_base64url_decode(jwk_d, &dlen);
+    if (!dbytes || dlen != 32) {
+        free(dbytes);
+        return NULL;
+    }
+    if (iat_sec <= 0) iat_sec = (int64_t)time(NULL);
+
+    StrBuf hdr; sb_init(&hdr);
+    sb_puts(&hdr, "{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\",\"jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":");
+    json_write_escaped(&hdr, jwk_x);
+    sb_puts(&hdr, ",\"y\":");
+    json_write_escaped(&hdr, jwk_y);
+    sb_puts(&hdr, "}}");
+
+    StrBuf pay; sb_init(&pay);
+    sb_puts(&pay, "{\"jti\":");
+    json_write_escaped(&pay, jti);
+    if (nonce && nonce[0]) {
+        sb_puts(&pay, ",\"nonce\":");
+        json_write_escaped(&pay, nonce);
+    }
+    sb_puts(&pay, ",\"htm\":");
+    json_write_escaped(&pay, htm);
+    sb_puts(&pay, ",\"htu\":");
+    json_write_escaped(&pay, htu);
+    sb_printf(&pay, ",\"iat\":%lld}", (long long)iat_sec);
+
+    char *hdr_b64 = pi_base64url_encode((const uint8_t *)hdr.data, hdr.len);
+    char *pay_b64 = pi_base64url_encode((const uint8_t *)pay.data, pay.len);
+    sb_free(&hdr);
+    sb_free(&pay);
+
+    StrBuf signing_input; sb_init(&signing_input);
+    sb_printf(&signing_input, "%s.%s", hdr_b64, pay_b64);
+    free(hdr_b64);
+    free(pay_b64);
+
+    uint8_t digest[32];
+    pi_sha256((const uint8_t *)signing_input.data, signing_input.len, digest);
+    uint8_t sig_rs[64];
+    bool ok = pi_p256_sign_hash(dbytes, digest, sig_rs);
+    free(dbytes);
+    if (!ok) {
+        sb_free(&signing_input);
+        return NULL;
+    }
+    char *sig_b64 = pi_base64url_encode(sig_rs, 64);
+    sb_putc(&signing_input, '.');
+    sb_puts(&signing_input, sig_b64);
+    free(sig_b64);
+    return sb_take(&signing_input);
+}
+
+static char *extract_header_value(const char *raw_headers, const char *name) {
+    if (!raw_headers || !name) return NULL;
+    size_t nlen = strlen(name);
+    const char *p = raw_headers;
+    char *last = NULL;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        if (llen > nlen + 1 && p[nlen] == ':') {
+            bool match = true;
+            for (size_t i = 0; i < nlen; i++) {
+                if (tolower((unsigned char)p[i]) != tolower((unsigned char)name[i])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                const char *v = p + nlen + 1;
+                size_t vl = llen - (nlen + 1);
+                while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
+                while (vl > 0 && (v[vl - 1] == '\r' || v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+                free(last);
+                last = pi_strndup(v, vl);
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return last;
+}
+
+static int64_t parse_http_date_unix(const char *hdr_date) {
+    if (!hdr_date || !hdr_date[0]) return 0;
+    struct tm tm_v;
+    memset(&tm_v, 0, sizeof(tm_v));
+    if (!strptime(hdr_date, "%a, %d %b %Y %H:%M:%S", &tm_v)) return 0;
+#ifdef __APPLE__
+    return (int64_t)timegm(&tm_v);
+#else
+    return (int64_t)timegm(&tm_v);
+#endif
+}
+
+static bool validate_google_id_token(const char *id_token, const char *expected_nonce, const char *client_id) {
+    if (!id_token || !id_token[0]) return false;
+    const char *d1 = strchr(id_token, '.');
+    if (!d1) return false;
+    d1++;
+    const char *d2 = strchr(d1, '.');
+    if (!d2 || d2 <= d1) return false;
+    char *pay_b64 = pi_strndup(d1, (size_t)(d2 - d1));
+    size_t plen = 0;
+    uint8_t *pay = pi_base64url_decode(pay_b64, &plen);
+    free(pay_b64);
+    if (!pay) return false;
+    char jerr[128];
+    JsonVal *claims = json_parse((const char *)pay, jerr, sizeof(jerr));
+    free(pay);
+    if (!claims) return false;
+    const char *iss = json_get_str(claims, "iss", "");
+    const char *aud = json_get_str(claims, "aud", "");
+    const char *nc = json_get_str(claims, "nonce", "");
+    int64_t exp = (int64_t)json_get_num(claims, "exp", 0.0);
+    bool ok = (strcmp(iss, "https://accounts.google.com") == 0 || strcmp(iss, "accounts.google.com") == 0) &&
+              strcmp(aud, client_id) == 0 &&
+              (!expected_nonce || strcmp(nc, expected_nonce) == 0) &&
+              (exp * 1000 > pi_epoch_ms() - 60000);
+    json_free(claims);
+    return ok;
+}
+
+static bool post_ultra_token(
+    const char *form_body,
+    const char *dpop_proof,
+    int *status_out,
+    StrBuf *resp_out,
+    StrBuf *hdrs_out,
+    StrBuf *err_buf
+) {
+    StrBuf dpop_hdr; sb_init(&dpop_hdr);
+    sb_printf(&dpop_hdr, "DPoP: %s", dpop_proof);
+    const char *hdrs[] = {
+        "Content-Type: application/x-www-form-urlencoded",
+        "Accept: application/json",
+        dpop_hdr.data,
+        NULL
+    };
+    bool ok = http_post_form_ex(kUltraTokenUrl, hdrs, form_body, resp_out, hdrs_out, NULL, status_out, err_buf);
+    sb_free(&dpop_hdr);
+    return ok;
+}
+
+static char *random_b64url(size_t nbytes) {
+    uint8_t buf[64];
+    if (nbytes > sizeof(buf)) nbytes = sizeof(buf);
+    if (!rand_bytes(buf, nbytes)) {
+        for (size_t i = 0; i < nbytes; i++) buf[i] = (uint8_t)(pi_now_ms() ^ (i * 41));
+    }
+    return pi_base64url_encode(buf, nbytes);
+}
+
+static bool login_google_ai_ultra(const PiOAuthCallbacks *cbs, StrBuf *err_buf) {
+    char cid[160], csec[160];
+    resolve_ultra_client(cid, sizeof(cid), csec, sizeof(csec));
+    if (!cid[0]) {
+        if (err_buf) {
+            sb_puts(err_buf,
+                "Google AI Ultra requires a Google Desktop OAuth client. "
+                "Set PI_GOOGLE_AI_ULTRA_CLIENT_ID (and PI_GOOGLE_AI_ULTRA_CLIENT_SECRET) "
+                "in your environment or ~/.pi/c-settings.json, or reuse an existing "
+                "google-ai-ultra credential from ~/.pi/agent/auth.json.");
+        }
+        return false;
+    }
+
+    uint8_t priv[32], pub_x[32], pub_y[32];
+    if (!pi_p256_keygen(priv, pub_x, pub_y)) {
+        if (err_buf) sb_puts(err_buf, "failed to generate P-256 DPoP keypair");
+        return false;
+    }
+    char *jwk_x = pi_base64url_encode(pub_x, 32);
+    char *jwk_y = pi_base64url_encode(pub_y, 32);
+    char *jwk_d = pi_base64url_encode(priv, 32);
+    char *verifier = NULL, *challenge = NULL;
+    generate_pkce(&verifier, &challenge);
+    char *state = random_b64url(32);
+    char *nonce = random_b64url(32);
+
+    /* Bind loopback callback on 127.0.0.1:0 */
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    int port = 0;
+    if (srv >= 0) {
+        int yes = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(srv, 1) == 0) {
+            socklen_t alen = sizeof(addr);
+            if (getsockname(srv, (struct sockaddr *)&addr, &alen) == 0) {
+                port = ntohs(addr.sin_port);
+            }
+        }
+        if (port <= 0) { close(srv); srv = -1; }
+    }
+
+    char redirect[128];
+    snprintf(redirect, sizeof(redirect), "http://127.0.0.1:%d/oauth2callback", port > 0 ? port : 8085);
+
+    StrBuf url; sb_init(&url);
+    sb_printf(&url, "%s?client_id=", kUltraAuthUrl);
+    url_encode_append(&url, cid);
+    sb_puts(&url, "&redirect_uri="); url_encode_append(&url, redirect);
+    sb_puts(&url, "&response_type=code&scope=");
+    StrBuf sc; sb_init(&sc);
+    sb_printf(&sc, "openid email profile %s", kUltraQuotaScope);
+    url_encode_append(&url, sc.data);
+    sb_free(&sc);
+    sb_puts(&url, "&code_challenge="); url_encode_append(&url, challenge);
+    sb_puts(&url, "&code_challenge_method=S256&state="); url_encode_append(&url, state);
+    sb_puts(&url, "&nonce="); url_encode_append(&url, nonce);
+
+    emit_status(cbs, "Sign in with Google AI Ultra in your browser (requests follow Google's Unpaid Services terms):");
+    if (cbs && cbs->on_url) cbs->on_url(url.data, NULL, cbs->userdata);
+    open_browser(url.data);
+    sb_free(&url);
+    free(challenge);
+
+    char *code = NULL;
+    char *got_state = NULL;
+    if (srv >= 0) {
+        int64_t deadline = pi_now_ms() + 10 * 60 * 1000;
+        while (pi_now_ms() < deadline) {
+            if (cbs && cbs->on_poll_tick && !cbs->on_poll_tick(cbs->userdata)) break;
+            struct pollfd pfd = { .fd = srv, .events = POLLIN, .revents = 0 };
+            if (poll(&pfd, 1, 150) > 0 && (pfd.revents & POLLIN)) {
+                int cfd = accept(srv, NULL, NULL);
+                if (cfd >= 0) {
+                    char req[4096];
+                    ssize_t r = read(cfd, req, sizeof(req) - 1);
+                    if (r > 0) {
+                        req[r] = '\0';
+                        char *q = strchr(req, '?');
+                        if (q) {
+                            q++;
+                            char *sp = strchr(q, ' ');
+                            if (sp) *sp = '\0';
+                            code = extract_query_param(q, "code");
+                            got_state = extract_query_param(q, "state");
+                        }
+                    }
+                    const char *ok_http =
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                        "<html><body><h2>Google AI Ultra sign-in received.</h2><p>You can close this tab and return to pi-c.</p></body></html>";
+                    (void)write(cfd, ok_http, strlen(ok_http));
+                    close(cfd);
+                    break;
+                }
+            }
+        }
+        close(srv);
+    } else if (cbs && cbs->on_manual_input) {
+        char input[1024] = {0};
+        if (cbs->on_manual_input("Paste final redirect URL from browser:", input, sizeof(input), cbs->userdata)) {
+            pi_oauth_parse_callback_input(input, &code, &got_state);
+        }
+    }
+
+    if (!code || !code[0] || !got_state || strcmp(got_state, state) != 0) {
+        free(code); free(got_state); free(state); free(nonce); free(verifier);
+        free(jwk_x); free(jwk_y); free(jwk_d);
+        if (err_buf && err_buf->len == 0) sb_puts(err_buf, "Google AI Ultra login cancelled or state mismatch");
+        return false;
+    }
+    free(got_state); free(state);
+
+    emit_status(cbs, "Exchanging code with RFC 9449 DPoP proof...");
+    uint8_t code_hash[32];
+    pi_sha256((const uint8_t *)code, strlen(code), code_hash);
+    char *jti = pi_base64url_encode(code_hash, 32);
+    char *dpop = pi_oauth_create_dpop_proof(jwk_x, jwk_y, jwk_d, "POST", kUltraTokenUrl, jti, NULL, 0);
+    free(jti);
+
+    StrBuf form; sb_init(&form);
+    sb_puts(&form, "grant_type=authorization_code&code="); url_encode_append(&form, code);
+    sb_puts(&form, "&code_verifier="); url_encode_append(&form, verifier);
+    sb_puts(&form, "&redirect_uri="); url_encode_append(&form, redirect);
+    sb_puts(&form, "&client_id="); url_encode_append(&form, cid);
+    if (csec[0]) { sb_puts(&form, "&client_secret="); url_encode_append(&form, csec); }
+    free(code); free(verifier);
+
+    int st = 0;
+    StrBuf resp; sb_init(&resp);
+    StrBuf rhdrs; sb_init(&rhdrs);
+    StrBuf terr; sb_init(&terr);
+    (void)post_ultra_token(form.data, dpop ? dpop : "", &st, &resp, &rhdrs, &terr);
+    sb_free(&form);
+    free(dpop);
+    sb_free(&rhdrs);
+
+    char jerr[128];
+    JsonVal *root = json_parse(resp.data ? resp.data : "", jerr, sizeof(jerr));
+    sb_free(&resp);
+    const char *acc = json_get_str(root, "access_token", NULL);
+    const char *ref = json_get_str(root, "refresh_token", NULL);
+    const char *idtok = json_get_str(root, "id_token", NULL);
+    const char *granted_scope = json_get_str(root, "scope", "");
+    int exp_s = (int)json_get_num(root, "expires_in", 3599);
+
+    bool saved = false;
+    if (st == 200 && acc && acc[0] && ref && ref[0]) {
+        if (!strstr(granted_scope, kUltraQuotaScope)) {
+            if (err_buf) sb_puts(err_buf, "Google did not grant access to the Google AI Ultra plan quota scope");
+        } else if (!validate_google_id_token(idtok, nonce, cid)) {
+            if (err_buf) sb_puts(err_buf, "Google sign-in returned an ID token that failed validation");
+        } else {
+            saved = pi_auth_set_oauth_dpop("google-ai-ultra", acc, ref,
+                pi_epoch_ms() + (int64_t)exp_s * 1000, jwk_x, jwk_y, jwk_d, NULL);
+        }
+    } else if (err_buf) {
+        if (terr.len > 0) sb_puts(err_buf, terr.data);
+        else sb_printf(err_buf, "Google AI Ultra token exchange failed (HTTP %d)", st);
+    }
+
+    sb_free(&terr);
+    json_free(root);
+    free(nonce); free(jwk_x); free(jwk_y); free(jwk_d);
+    return saved;
+}
+
+static bool refresh_google_ai_ultra(PiCredential *cred, StrBuf *err_buf) {
+    if (!cred->dpop_x || !cred->dpop_y || !cred->dpop_d) {
+        if (err_buf) sb_puts(err_buf, "Google AI Ultra credential missing dpopKey — run /login to sign in again");
+        return false;
+    }
+    char cid[160], csec[160];
+    resolve_ultra_client(cid, sizeof(cid), csec, sizeof(csec));
+    if (!cid[0]) {
+        if (err_buf) {
+            sb_puts(err_buf,
+                "Google AI Ultra token expired and PI_GOOGLE_AI_ULTRA_CLIENT_ID is not set. "
+                "Refresh it via `pi` or set PI_GOOGLE_AI_ULTRA_CLIENT_ID / PI_GOOGLE_AI_ULTRA_CLIENT_SECRET.");
+        }
+        return false;
+    }
+
+    StrBuf form; sb_init(&form);
+    sb_puts(&form, "grant_type=refresh_token&refresh_token="); url_encode_append(&form, cred->refresh_token);
+    sb_puts(&form, "&client_id="); url_encode_append(&form, cid);
+    if (csec[0]) { sb_puts(&form, "&client_secret="); url_encode_append(&form, csec); }
+
+    char *nonce = cred->dpop_nonce ? pi_strdup(cred->dpop_nonce) : NULL;
+    int64_t iat_override = 0;
+    bool ok_refresh = false;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        char *jti = random_b64url(24);
+        char *dpop = pi_oauth_create_dpop_proof(cred->dpop_x, cred->dpop_y, cred->dpop_d,
+            "POST", kUltraTokenUrl, jti, nonce, iat_override);
+        free(jti);
+
+        int st = 0;
+        StrBuf resp; sb_init(&resp);
+        StrBuf rhdrs; sb_init(&rhdrs);
+        StrBuf terr; sb_init(&terr);
+        (void)post_ultra_token(form.data, dpop ? dpop : "", &st, &resp, &rhdrs, &terr);
+        free(dpop);
+
+        char *new_nonce = extract_header_value(rhdrs.data ? rhdrs.data : "", "dpop-nonce");
+        char *date_hdr = extract_header_value(rhdrs.data ? rhdrs.data : "", "date");
+        int64_t srv_time = parse_http_date_unix(date_hdr);
+        free(date_hdr);
+        sb_free(&rhdrs);
+
+        char jerr[128];
+        JsonVal *root = json_parse(resp.data ? resp.data : "", jerr, sizeof(jerr));
+        sb_free(&resp);
+        const char *acc = json_get_str(root, "access_token", NULL);
+        const char *err_code = json_get_str(root, "error", "");
+        int exp_s = (int)json_get_num(root, "expires_in", 3599);
+
+        if (st == 200 && acc && acc[0]) {
+            free(cred->token);
+            cred->token = pi_strdup(acc);
+            cred->expires_ms = pi_epoch_ms() + (int64_t)exp_s * 1000;
+            const char *keep_nonce = (new_nonce && new_nonce[0]) ? new_nonce : nonce;
+            free(cred->dpop_nonce);
+            cred->dpop_nonce = (keep_nonce && keep_nonce[0]) ? pi_strdup(keep_nonce) : NULL;
+            pi_auth_set_oauth_dpop("google-ai-ultra", cred->token, cred->refresh_token,
+                cred->expires_ms, cred->dpop_x, cred->dpop_y, cred->dpop_d, cred->dpop_nonce);
+            free(new_nonce);
+            json_free(root);
+            sb_free(&terr);
+            ok_refresh = true;
+            break;
+        }
+
+        if (attempt < 2 && strcmp(err_code, "use_dpop_nonce") == 0 && new_nonce && new_nonce[0] &&
+            (!nonce || strcmp(nonce, new_nonce) != 0)) {
+            free(nonce);
+            nonce = new_nonce;
+            json_free(root);
+            sb_free(&terr);
+            continue;
+        }
+        if (attempt < 2 && strcmp(err_code, "invalid_dpop_proof") == 0 && iat_override == 0 && srv_time > 0) {
+            iat_override = srv_time;
+            free(new_nonce);
+            json_free(root);
+            sb_free(&terr);
+            continue;
+        }
+        free(new_nonce);
+        json_free(root);
+        if (err_buf) {
+            if (strcmp(err_code, "invalid_grant") == 0 || strcmp(err_code, "unauthorized_client") == 0) {
+                sb_puts(err_buf, "Your Google AI Ultra sign-in is no longer valid — run /login to sign in again");
+            } else if (terr.len > 0) {
+                sb_puts(err_buf, terr.data);
+            } else {
+                sb_printf(err_buf, "Google AI Ultra token refresh failed (HTTP %d)", st);
+            }
+        }
+        sb_free(&terr);
+        break;
+    }
+    free(nonce);
+    sb_free(&form);
+    return ok_refresh;
+}
+
 bool pi_oauth_login(const char *provider, const PiOAuthCallbacks *cbs, StrBuf *err_buf) {
     if (!provider) return false;
     if (strcmp(provider, "openai-codex") == 0) return login_openai_codex(cbs, err_buf);
     if (strcmp(provider, "github-copilot") == 0) return login_github_copilot(cbs, err_buf);
     if (strcmp(provider, "kimi-coding") == 0) return login_kimi_coding(cbs, err_buf);
     if (strcmp(provider, "anthropic") == 0) return login_anthropic_oauth(cbs, err_buf);
-    if (strcmp(provider, "google") == 0 || strcmp(provider, "google-ai-ultra") == 0) {
-        return login_google_oauth(provider, cbs, err_buf);
-    }
+    if (strcmp(provider, "google-ai-ultra") == 0) return login_google_ai_ultra(cbs, err_buf);
+    if (strcmp(provider, "google") == 0) return login_google_oauth(provider, cbs, err_buf);
     if (err_buf) sb_printf(err_buf, "OAuth login is not configured for '%s' — use API key login instead", provider);
     return false;
 }
@@ -840,7 +1305,11 @@ bool pi_oauth_login(const char *provider, const PiOAuthCallbacks *cbs, StrBuf *e
 bool pi_oauth_ensure_fresh(const char *provider, PiCredential *cred, StrBuf *err_buf) {
     if (!provider || !cred || cred->type != PI_CRED_OAUTH) return true;
     if (!cred->refresh_token || !cred->refresh_token[0]) return true;
-    if (cred->expires_ms > 0 && pi_epoch_ms() < cred->expires_ms - 60000) return true;
+    int64_t margin_ms = (strcmp(provider, "google-ai-ultra") == 0) ? 300000 : 60000;
+    if (cred->expires_ms > 0 && pi_epoch_ms() < cred->expires_ms - margin_ms) return true;
+    if (strcmp(provider, "google-ai-ultra") == 0) {
+        return refresh_google_ai_ultra(cred, err_buf);
+    }
 
     if (strcmp(provider, "github-copilot") == 0) {
         char *tok = NULL;

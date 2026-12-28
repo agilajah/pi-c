@@ -10,6 +10,8 @@ typedef struct PiSettings {
     char default_model[128];
     char default_thinking[16];
     char theme[64];
+    char google_ai_ultra_client_id[160];
+    char google_ai_ultra_client_secret[160];
     bool expand_tools;
     bool show_thinking;
 } PiSettings;
@@ -35,6 +37,10 @@ typedef struct PiCredential {
     int64_t expires_ms;   /* OAuth expiry epoch ms (0 if unknown) */
     char *account_id;     /* Optional accountId (e.g. openai-codex) */
     char *enterprise_url; /* Optional enterpriseUrl (github-copilot) */
+    char *dpop_x;         /* Optional RFC 9449 DPoP P-256 JWK fields (google-ai-ultra) */
+    char *dpop_y;
+    char *dpop_d;
+    char *dpop_nonce;
     PiAuthStatus source;
 } PiCredential;
 
@@ -59,6 +65,16 @@ bool pi_auth_set_oauth(
     int64_t expires_ms,
     const char *account_id,
     const char *enterprise_url
+);
+bool pi_auth_set_oauth_dpop(
+    const char *provider,
+    const char *access_token,
+    const char *refresh_token,
+    int64_t expires_ms,
+    const char *dpop_x,
+    const char *dpop_y,
+    const char *dpop_d,
+    const char *dpop_nonce
 );
 bool pi_auth_remove_key(const char *provider);
 PiAuthStatus pi_auth_status(const char *provider, const char *override_key);

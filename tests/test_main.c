@@ -1,5 +1,6 @@
 #include "agent.h"
 #include "context.h"
+#include "ecdsa_p256.h"
 #include "json.h"
 #include "keybindings.h"
 #include "oauth.h"
@@ -1372,6 +1373,116 @@ static void test_wave2_parity(void) {
     (void)system(cmd);
 }
 
+static void test_google_ai_ultra_dpop(void) {
+    /* 1) Pure-C P-256 ECDSA keygen, RFC 6979 determinism, sign & verify */
+    {
+        uint8_t priv[32], pub_x[32], pub_y[32];
+        ASSERT_TRUE(pi_p256_keygen(priv, pub_x, pub_y), "P-256 keygen succeeds");
+        uint8_t pub_x2[32], pub_y2[32];
+        ASSERT_TRUE(pi_p256_pubkey(priv, pub_x2, pub_y2), "P-256 pubkey derives");
+        ASSERT_TRUE(memcmp(pub_x, pub_x2, 32) == 0 && memcmp(pub_y, pub_y2, 32) == 0, "P-256 pubkey matches");
+
+        uint8_t hash[32];
+        pi_sha256((const uint8_t *)"pi-c dpop test vector", 21, hash);
+        uint8_t sig1[64], sig2[64];
+        ASSERT_TRUE(pi_p256_sign_hash(priv, hash, sig1), "P-256 sign 1 succeeds");
+        ASSERT_TRUE(pi_p256_sign_hash(priv, hash, sig2), "P-256 sign 2 succeeds");
+        ASSERT_TRUE(memcmp(sig1, sig2, 64) == 0, "P-256 RFC 6979 deterministic signature");
+        ASSERT_TRUE(pi_p256_verify_hash(pub_x, pub_y, hash, sig1), "P-256 verify valid sig");
+
+        hash[0] ^= 0x01;
+        ASSERT_TRUE(!pi_p256_verify_hash(pub_x, pub_y, hash, sig1), "P-256 rejects modified hash");
+        hash[0] ^= 0x01;
+        sig1[63] ^= 0x01;
+        ASSERT_TRUE(!pi_p256_verify_hash(pub_x, pub_y, hash, sig1), "P-256 rejects tampered signature");
+    }
+
+    /* 2) RFC 9449 DPoP ES256 proof JWT structure & verifiable signature */
+    {
+        uint8_t priv[32], pub_x[32], pub_y[32];
+        ASSERT_TRUE(pi_p256_keygen(priv, pub_x, pub_y), "DPoP keygen");
+        char *jx = pi_base64url_encode(pub_x, 32);
+        char *jy = pi_base64url_encode(pub_y, 32);
+        char *jd = pi_base64url_encode(priv, 32);
+        char *jwt = pi_oauth_create_dpop_proof(jx, jy, jd, "POST", "https://oauth2.googleapis.com/token", "jti_test", "nonce_42", 1700000000);
+        ASSERT_TRUE(jwt != NULL, "DPoP proof JWT generated");
+        char *d1 = strchr(jwt, '.');
+        char *d2 = d1 ? strchr(d1 + 1, '.') : NULL;
+        ASSERT_TRUE(d1 != NULL && d2 != NULL, "DPoP JWT has 3 dot-separated parts");
+
+        size_t slen = 0;
+        uint8_t *sig = pi_base64url_decode(d2 + 1, &slen);
+        ASSERT_TRUE(sig != NULL && slen == 64, "DPoP ES256 sig is raw 64-byte R||S");
+        uint8_t digest[32];
+        pi_sha256((const uint8_t *)jwt, (size_t)(d2 - jwt), digest);
+        ASSERT_TRUE(pi_p256_verify_hash(pub_x, pub_y, digest, sig), "DPoP JWT signature verifies with embedded P-256 key");
+        free(sig);
+
+        /* Verify auth.json dpopKey + dpopNonce persistence round-trip */
+        char tmp[] = "/tmp/pi_dpop_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        pi_settings_set_agent_dir(dir);
+        ASSERT_TRUE(pi_auth_set_oauth_dpop("google-ai-ultra", "acc_tok", "ref_tok", pi_epoch_ms() + 3600000, jx, jy, jd, "nonce_42"),
+            "pi_auth_set_oauth_dpop saves credential");
+        PiCredential cred;
+        ASSERT_TRUE(pi_auth_get_credential("google-ai-ultra", NULL, &cred), "load saved DPoP credential");
+        ASSERT_STREQ(cred.dpop_x, jx, "dpop_x persisted");
+        ASSERT_STREQ(cred.dpop_y, jy, "dpop_y persisted");
+        ASSERT_STREQ(cred.dpop_d, jd, "dpop_d persisted");
+        ASSERT_STREQ(cred.dpop_nonce, "nonce_42", "dpop_nonce persisted");
+        pi_cred_free(&cred);
+        pi_settings_set_agent_dir(NULL);
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+        (void)system(cmd);
+
+        free(jwt); free(jx); free(jy); free(jd);
+    }
+
+    /* 3) Google Interactions API endpoint, request serialization, and SSE stream */
+    {
+        PiModelInfo um = { "google-ai-ultra", "gemini-helium", "helium", PI_WIRE_GOOGLE_INTERACTIONS, 1048576, 65536, true, 0.0, 0.0, "https://generativelanguage.googleapis.com/v1beta" };
+        StrBuf url; sb_init(&url);
+        pi_provider_build_endpoint(&um, um.default_base_url, &url);
+        ASSERT_STREQ(url.data, "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
+            "google-ai-ultra endpoint URL");
+        sb_free(&url);
+
+        PiMessage msgs[2];
+        pi_msg_init(&msgs[0], PI_ROLE_USER); pi_msg_add_text(&msgs[0], "hi ultra");
+        pi_msg_init(&msgs[1], PI_ROLE_ASSISTANT); pi_msg_add_tool_call(&msgs[1], "fc_1", "read", "{\"path\":\"a.c\"}");
+        StrBuf req; sb_init(&req);
+        pi_build_request_json(&um, "sys", msgs, 2, NULL, 0, PI_THINK_MEDIUM, &req);
+        ASSERT_TRUE(strstr(req.data, "\"store\":false") &&
+                    strstr(req.data, "\"user_input\"") &&
+                    strstr(req.data, "\"skip_thought_signature_validator\"") &&
+                    strstr(req.data, "\"function_call\"") &&
+                    strstr(req.data, "\"thinking_level\":\"medium\""),
+            "Google Interactions request JSON shape");
+        sb_free(&req);
+        pi_msg_free(&msgs[0]); pi_msg_free(&msgs[1]);
+
+        PiStreamAccumulator acc;
+        pi_stream_acc_init(&acc, PI_WIRE_GOOGLE_INTERACTIONS, NULL);
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"Plan...\"}}}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"ULTRA_OK\"}}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"c9\",\"name\":\"ls\"}}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_action\",\"usage\":{\"total_input_tokens\":100,\"total_cached_tokens\":20,\"total_output_tokens\":15,\"total_thought_tokens\":5}}}");
+        pi_stream_acc_finalize(&acc, &um);
+        ASSERT_TRUE(acc.assistant_msg.block_count == 3, "Interactions SSE decodes thought + text + function_call");
+        ASSERT_STREQ(acc.assistant_msg.blocks[0].text, "Plan...", "Interactions thought_summary decoded");
+        ASSERT_STREQ(acc.assistant_msg.blocks[1].text, "ULTRA_OK", "Interactions text delta decoded");
+        ASSERT_STREQ(acc.assistant_msg.blocks[2].name, "ls", "Interactions function_call decoded");
+        ASSERT_STREQ(acc.stop_reason, "tool_use", "Interactions requires_action -> tool_use");
+        ASSERT_TRUE(acc.usage.input_tokens == 80 && acc.usage.cache_read_tokens == 20 && acc.usage.output_tokens == 20,
+            "Interactions usage totals computed");
+        pi_stream_acc_free(&acc);
+    }
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -1386,6 +1497,7 @@ int main(void) {
     test_daily_driver_upgrades();
     test_wave1_parity();
     test_wave2_parity();
+    test_google_ai_ultra_dpop();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -105,10 +105,14 @@ bool pi_settings_load(PiSettings *st) {
     const char *dm = json_get_str(root, "default_model", "");
     const char *dt = json_get_str(root, "default_thinking", "off");
     const char *th = json_get_str(root, "theme", "dark");
+    const char *gid = json_get_str(root, "google_ai_ultra_client_id", "");
+    const char *gsec = json_get_str(root, "google_ai_ultra_client_secret", "");
     if (dp[0]) snprintf(st->default_provider, sizeof(st->default_provider), "%s", dp);
     if (dm[0]) snprintf(st->default_model, sizeof(st->default_model), "%s", dm);
     if (dt[0]) snprintf(st->default_thinking, sizeof(st->default_thinking), "%s", dt);
     if (th[0]) snprintf(st->theme, sizeof(st->theme), "%s", th);
+    if (gid[0]) snprintf(st->google_ai_ultra_client_id, sizeof(st->google_ai_ultra_client_id), "%s", gid);
+    if (gsec[0]) snprintf(st->google_ai_ultra_client_secret, sizeof(st->google_ai_ultra_client_secret), "%s", gsec);
     st->expand_tools = json_get_bool(root, "expand_tools", false);
     st->show_thinking = json_get_bool(root, "show_thinking", true);
 
@@ -129,6 +133,14 @@ bool pi_settings_save(const PiSettings *st) {
     json_write_escaped(&sb, st->default_thinking[0] ? st->default_thinking : "off");
     sb_puts(&sb, ",\n  \"theme\": ");
     json_write_escaped(&sb, st->theme[0] ? st->theme : "dark");
+    if (st->google_ai_ultra_client_id[0]) {
+        sb_puts(&sb, ",\n  \"google_ai_ultra_client_id\": ");
+        json_write_escaped(&sb, st->google_ai_ultra_client_id);
+    }
+    if (st->google_ai_ultra_client_secret[0]) {
+        sb_puts(&sb, ",\n  \"google_ai_ultra_client_secret\": ");
+        json_write_escaped(&sb, st->google_ai_ultra_client_secret);
+    }
     sb_printf(&sb, ",\n  \"expand_tools\": %s", st->expand_tools ? "true" : "false");
     sb_printf(&sb, ",\n  \"show_thinking\": %s\n}\n", st->show_thinking ? "true" : "false");
 
@@ -277,6 +289,10 @@ void pi_cred_free(PiCredential *c) {
     free(c->refresh_token);
     free(c->account_id);
     free(c->enterprise_url);
+    free(c->dpop_x);
+    free(c->dpop_y);
+    free(c->dpop_d);
+    free(c->dpop_nonce);
     memset(c, 0, sizeof(*c));
 }
 
@@ -306,6 +322,19 @@ static bool parse_cred_entry(const JsonVal *entry, PiCredential *out) {
         const char *eu = json_get_str(entry, "enterpriseUrl", NULL);
         if (aid && aid[0]) out->account_id = pi_strdup(aid);
         if (eu && eu[0]) out->enterprise_url = pi_strdup(eu);
+        JsonVal *dk = json_obj_get(entry, "dpopKey");
+        if (dk && dk->type == JSON_OBJ) {
+            const char *dx = json_get_str(dk, "x", NULL);
+            const char *dy = json_get_str(dk, "y", NULL);
+            const char *dd = json_get_str(dk, "d", NULL);
+            if (dx && dx[0] && dy && dy[0] && dd && dd[0]) {
+                out->dpop_x = pi_strdup(dx);
+                out->dpop_y = pi_strdup(dy);
+                out->dpop_d = pi_strdup(dd);
+            }
+        }
+        const char *dn = json_get_str(entry, "dpopNonce", NULL);
+        if (dn && dn[0]) out->dpop_nonce = pi_strdup(dn);
         out->source = PI_AUTH_OAUTH;
         return true;
     }
@@ -436,6 +465,57 @@ bool pi_auth_set_oauth(
     if (enterprise_url && enterprise_url[0]) {
         sb_puts(&entry, ",\"enterpriseUrl\":");
         json_write_escaped(&entry, enterprise_url);
+    }
+    sb_putc(&entry, '}');
+
+    bool ok = write_auth_object(root, NULL, provider, entry.data);
+    auth_cache_invalidate();
+    sb_free(&entry);
+    json_free(root);
+    return ok;
+}
+
+bool pi_auth_set_oauth_dpop(
+    const char *provider,
+    const char *access_token,
+    const char *refresh_token,
+    int64_t expires_ms,
+    const char *dpop_x,
+    const char *dpop_y,
+    const char *dpop_d,
+    const char *dpop_nonce
+) {
+    if (!provider || !provider[0] || (!access_token && !refresh_token)) return false;
+    char *p = primary_auth_path();
+    JsonVal *root = load_auth_file(p);
+    free(p);
+
+    StrBuf entry;
+    sb_init(&entry);
+    sb_puts(&entry, "{\"type\":\"oauth\"");
+    if (access_token && access_token[0]) {
+        sb_puts(&entry, ",\"access\":");
+        json_write_escaped(&entry, access_token);
+    }
+    if (refresh_token && refresh_token[0]) {
+        sb_puts(&entry, ",\"refresh\":");
+        json_write_escaped(&entry, refresh_token);
+    }
+    if (expires_ms > 0) {
+        sb_printf(&entry, ",\"expires\":%lld", (long long)expires_ms);
+    }
+    if (dpop_x && dpop_x[0] && dpop_y && dpop_y[0] && dpop_d && dpop_d[0]) {
+        sb_puts(&entry, ",\"dpopKey\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":");
+        json_write_escaped(&entry, dpop_x);
+        sb_puts(&entry, ",\"y\":");
+        json_write_escaped(&entry, dpop_y);
+        sb_puts(&entry, ",\"d\":");
+        json_write_escaped(&entry, dpop_d);
+        sb_putc(&entry, '}');
+    }
+    if (dpop_nonce && dpop_nonce[0]) {
+        sb_puts(&entry, ",\"dpopNonce\":");
+        json_write_escaped(&entry, dpop_nonce);
     }
     sb_putc(&entry, '}');
 

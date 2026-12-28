@@ -40,7 +40,7 @@ static const ProviderMeta kProviderMeta[] = {
     { "openai-codex",   "OPENAI_API_KEY",    NULL,                 PI_WIRE_OPENAI,    "https://api.openai.com/v1",                          false },
     { "github-copilot", "COPILOT_GITHUB_TOKEN", NULL,              PI_WIRE_OPENAI,    "https://api.individual.githubcopilot.com",           false },
     { "kimi-coding",    "KIMI_API_KEY",      NULL,                 PI_WIRE_OPENAI,    "https://api.kimi.com/coding/v1",                     false },
-    { "google-ai-ultra","GEMINI_API_KEY",    "GOOGLE_API_KEY",     PI_WIRE_GOOGLE,    "https://generativelanguage.googleapis.com",          false },
+    { "google-ai-ultra","GEMINI_API_KEY",    "GOOGLE_API_KEY",     PI_WIRE_GOOGLE_INTERACTIONS, "https://generativelanguage.googleapis.com/v1beta", false },
     { "opencode-go",    "OPENCODE_API_KEY",  NULL,                 PI_WIRE_OPENAI,    "https://api.opencode.ai/v1",                         false },
     { "azure-openai",   "AZURE_OPENAI_API_KEY", NULL,              PI_WIRE_OPENAI,    "https://your-resource.openai.azure.com",             false },
     { "google-vertex",  "GOOGLE_VERTEX_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN", PI_WIRE_GOOGLE, "https://us-central1-aiplatform.googleapis.com", false },
@@ -89,6 +89,14 @@ const char *pi_provider_env_var(const char *provider, const char **alt_out, bool
 
 static const PiModelInfo kModels[] = {
 #include "models_catalog.inc"
+};
+
+static const PiModelInfo kUltraModels[] = {
+    { "google-ai-ultra", "gemini-helium",        "helium",   PI_WIRE_GOOGLE_INTERACTIONS, 1048576, 65536, true, 0.0, 0.0, "https://generativelanguage.googleapis.com/v1beta" },
+    { "google-ai-ultra", "gemini-4-neon",        "neon",     PI_WIRE_GOOGLE_INTERACTIONS, 1048576, 65536, true, 0.0, 0.0, "https://generativelanguage.googleapis.com/v1beta" },
+    { "google-ai-ultra", "gemini-4-hydrogen",    "hydrogen", PI_WIRE_GOOGLE_INTERACTIONS, 1048576, 65536, true, 0.0, 0.0, "https://generativelanguage.googleapis.com/v1beta" },
+    { "google-ai-ultra", "gemini-4-carbon",      "carbon",   PI_WIRE_GOOGLE_INTERACTIONS, 1048576, 65536, true, 0.0, 0.0, "https://generativelanguage.googleapis.com/v1beta" },
+    { "google-ai-ultra", "gemini-3.5-flash-lite", NULL,      PI_WIRE_GOOGLE_INTERACTIONS, 1048576, 65536, true, 0.0, 0.0, "https://generativelanguage.googleapis.com/v1beta" },
 };
 
 static PiWireFormat wire_for_provider(const char *provider);
@@ -179,6 +187,10 @@ const PiModelInfo *pi_provider_list_all(size_t *out_count) {
     size_t built = sizeof(kModels) / sizeof(kModels[0]);
     for (size_t i = 0; i < built; i++) {
         push_all_model(&kModels[i]);
+    }
+    size_t un = sizeof(kUltraModels) / sizeof(kUltraModels[0]);
+    for (size_t i = 0; i < un; i++) {
+        push_all_model(&kUltraModels[i]);
     }
 
     char *raw = found ? pi_read_file(found_path, NULL) : NULL;
@@ -453,6 +465,8 @@ void pi_provider_build_endpoint(const PiModelInfo *model, const char *base_url, 
         sb_puts(url_out, "/converse");
     } else if (model->wire == PI_WIRE_ANTHROPIC) {
         sb_printf(url_out, "%s/v1/messages", base);
+    } else if (model->wire == PI_WIRE_GOOGLE_INTERACTIONS) {
+        sb_printf(url_out, "%s/interactions:createPerUserQuota", base);
     } else if (model->wire == PI_WIRE_GOOGLE) {
         sb_printf(url_out, "%s/v1beta/models/%s:streamGenerateContent?alt=sse", base, model->id);
     } else {
@@ -1102,6 +1116,147 @@ bool pi_bedrock_parse_response(
     return true;
 }
 
+static void build_google_interactions_request(
+    const PiModelInfo *model,
+    const char *system_prompt,
+    const PiMessage *messages,
+    size_t msg_count,
+    const PiToolDef *tools,
+    size_t tool_count,
+    PiThinkingLevel thinking,
+    StrBuf *out
+) {
+    sb_puts(out, "{\"model\":");
+    json_write_escaped(out, model->id);
+    sb_puts(out, ",\"store\":false,\"stream\":true");
+    if (system_prompt && system_prompt[0]) {
+        sb_puts(out, ",\"system_instruction\":");
+        json_write_escaped(out, system_prompt);
+    }
+    if (tool_count > 0) {
+        sb_puts(out, ",\"tools\":[");
+        for (size_t i = 0; i < tool_count; i++) {
+            if (i > 0) sb_putc(out, ',');
+            sb_puts(out, "{\"type\":\"function\",\"name\":");
+            json_write_escaped(out, tools[i].name);
+            sb_puts(out, ",\"description\":");
+            json_write_escaped(out, tools[i].description ? tools[i].description : "");
+            sb_puts(out, ",\"parameters\":");
+            sb_puts(out, tools[i].parameters_json_schema && tools[i].parameters_json_schema[0]
+                    ? tools[i].parameters_json_schema : "{\"type\":\"object\",\"properties\":{}}");
+            sb_putc(out, '}');
+        }
+        sb_putc(out, ']');
+    }
+    sb_puts(out, ",\"generation_config\":{");
+    bool need_c = false;
+    if (model->supports_thinking && thinking != PI_THINK_OFF) {
+        const char *lvl = (thinking == PI_THINK_MINIMAL) ? "minimal"
+                        : (thinking == PI_THINK_LOW) ? "low"
+                        : (thinking == PI_THINK_MEDIUM) ? "medium"
+                        : (thinking == PI_THINK_XHIGH) ? "xhigh" : "high";
+        sb_printf(out, "\"thinking_level\":\"%s\",\"thinking_summaries\":\"auto\"", lvl);
+        need_c = true;
+    }
+    if (model->max_output > 0) {
+        if (need_c) sb_putc(out, ',');
+        sb_printf(out, "\"max_output_tokens\":%d", model->max_output);
+    }
+    sb_putc(out, '}');
+
+    sb_puts(out, ",\"input\":[");
+    bool first_step = true;
+    for (size_t i = 0; i < msg_count; i++) {
+        const PiMessage *m = &messages[i];
+        if (m->role == PI_ROLE_USER) {
+            if (!first_step) sb_putc(out, ',');
+            first_step = false;
+            sb_puts(out, "{\"type\":\"user_input\",\"content\":[");
+            bool fc = true;
+            for (size_t j = 0; j < m->block_count; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type != PI_BLOCK_TEXT && b->type != PI_BLOCK_IMAGE) continue;
+                if (!fc) sb_putc(out, ',');
+                fc = false;
+                if (b->type == PI_BLOCK_TEXT) {
+                    sb_puts(out, "{\"type\":\"text\",\"text\":");
+                    json_write_escaped(out, b->text ? b->text : "");
+                    sb_putc(out, '}');
+                } else {
+                    sb_puts(out, "{\"type\":\"image\",\"mime_type\":");
+                    json_write_escaped(out, b->mime_type ? b->mime_type : "image/png");
+                    sb_puts(out, ",\"data\":");
+                    json_write_escaped(out, b->text ? b->text : "");
+                    sb_putc(out, '}');
+                }
+            }
+            sb_puts(out, "]}");
+        } else if (m->role == PI_ROLE_ASSISTANT) {
+            bool signed_in_turn = false;
+            for (size_t j = 0; j < m->block_count; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type == PI_BLOCK_THINKING) {
+                    if (!first_step) sb_putc(out, ',');
+                    first_step = false;
+                    sb_puts(out, "{\"type\":\"thought\"");
+                    if (b->thought_sig && b->thought_sig[0]) {
+                        sb_puts(out, ",\"signature\":");
+                        json_write_escaped(out, b->thought_sig);
+                        signed_in_turn = true;
+                    }
+                    if (b->text && b->text[0]) {
+                        sb_puts(out, ",\"summary\":[{\"type\":\"text\",\"text\":");
+                        json_write_escaped(out, b->text);
+                        sb_puts(out, "}]");
+                    }
+                    sb_putc(out, '}');
+                } else if (b->type == PI_BLOCK_TEXT && b->text && b->text[0]) {
+                    if (!first_step) sb_putc(out, ',');
+                    first_step = false;
+                    sb_puts(out, "{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":");
+                    json_write_escaped(out, b->text);
+                    sb_puts(out, "}]}");
+                } else if (b->type == PI_BLOCK_TOOL_CALL) {
+                    if (!signed_in_turn) {
+                        if (!first_step) sb_putc(out, ',');
+                        first_step = false;
+                        const char *sig = (b->thought_sig && b->thought_sig[0]) ? b->thought_sig : "skip_thought_signature_validator";
+                        sb_puts(out, "{\"type\":\"thought\",\"signature\":");
+                        json_write_escaped(out, sig);
+                        sb_putc(out, '}');
+                        signed_in_turn = true;
+                    }
+                    if (!first_step) sb_putc(out, ',');
+                    first_step = false;
+                    sb_puts(out, "{\"type\":\"function_call\",\"id\":");
+                    json_write_escaped(out, b->id ? b->id : "call_1");
+                    sb_puts(out, ",\"name\":");
+                    json_write_escaped(out, b->name ? b->name : "");
+                    sb_puts(out, ",\"arguments\":");
+                    sb_puts(out, (b->args_json && b->args_json[0]) ? b->args_json : "{}");
+                    sb_putc(out, '}');
+                }
+            }
+        } else if (m->role == PI_ROLE_TOOL) {
+            for (size_t j = 0; j < m->block_count; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type != PI_BLOCK_TOOL_RESULT) continue;
+                if (!first_step) sb_putc(out, ',');
+                first_step = false;
+                sb_puts(out, "{\"type\":\"function_result\",\"call_id\":");
+                json_write_escaped(out, b->id ? b->id : "call_1");
+                sb_puts(out, ",\"name\":");
+                json_write_escaped(out, b->name ? b->name : "tool");
+                sb_puts(out, ",\"result\":");
+                json_write_escaped(out, b->text ? b->text : "");
+                if (b->is_error) sb_puts(out, ",\"is_error\":true");
+                sb_putc(out, '}');
+            }
+        }
+    }
+    sb_puts(out, "]}");
+}
+
 void pi_build_request_json(
     const PiModelInfo *model,
     const char *system_prompt,
@@ -1115,6 +1270,8 @@ void pi_build_request_json(
     sb_reserve(out, msg_count * 128 + 4096);
     if (model->wire == PI_WIRE_BEDROCK) {
         build_bedrock_request(model, system_prompt, messages, msg_count, tools, tool_count, out);
+    } else if (model->wire == PI_WIRE_GOOGLE_INTERACTIONS) {
+        build_google_interactions_request(model, system_prompt, messages, msg_count, tools, tool_count, thinking, out);
     } else if (model->wire == PI_WIRE_ANTHROPIC) {
         build_anthropic_request(model, system_prompt, messages, msg_count, tools, tool_count, thinking, out);
     } else if (model->wire == PI_WIRE_GOOGLE) {
@@ -1426,8 +1583,93 @@ static void feed_google_sse(PiStreamAccumulator *acc, const char *data) {
     json_free(root);
 }
 
+static void feed_google_interactions_sse(PiStreamAccumulator *acc, const char *data) {
+    if (!data || !data[0] || strcmp(data, "[DONE]") == 0) return;
+    char err[128];
+    JsonVal *root = json_parse(data, err, sizeof(err));
+    if (!root) return;
+
+    const char *etype = json_get_str(root, "event_type", "");
+    if (strcmp(etype, "error") == 0) {
+        JsonVal *e = json_obj_get(root, "error");
+        snprintf(acc->err_msg, sizeof(acc->err_msg), "%s", json_get_str(e, "message", "Google Interactions stream error"));
+    } else if (strcmp(etype, "step.start") == 0) {
+        int idx = (int)json_get_num(root, "index", 0);
+        JsonVal *step = json_obj_get(root, "step");
+        const char *st = json_get_str(step, "type", "");
+        if (idx >= 0 && ensure_anthropic_block(acc, (size_t)idx)) {
+            if (strcmp(st, "thought") == 0) {
+                acc->anthropic_block_type[idx] = 1;
+            } else if (strcmp(st, "function_call") == 0) {
+                acc->anthropic_block_type[idx] = 2;
+                size_t ti = acc->tool_count;
+                if (ensure_acc_tool(acc, ti)) {
+                    acc->tool_count++;
+                    acc->anthropic_tool_idx[idx] = (int)ti;
+                    acc->tools[ti].active = true;
+                    free(acc->tools[ti].id);
+                    free(acc->tools[ti].name);
+                    acc->tools[ti].id = pi_strdup(json_get_str(step, "id", ""));
+                    acc->tools[ti].name = pi_strdup(json_get_str(step, "name", ""));
+                    if (acc->cbs.on_tool_call_delta) {
+                        acc->cbs.on_tool_call_delta((int)ti, acc->tools[ti].id, acc->tools[ti].name, "", acc->cbs.userdata);
+                    }
+                }
+            } else {
+                acc->anthropic_block_type[idx] = 0;
+            }
+        }
+    } else if (strcmp(etype, "step.delta") == 0) {
+        int idx = (int)json_get_num(root, "index", 0);
+        JsonVal *d = json_obj_get(root, "delta");
+        const char *dt = json_get_str(d, "type", "");
+        if (strcmp(dt, "text") == 0) {
+            const char *txt = json_get_str(d, "text", "");
+            if (txt[0]) {
+                sb_puts(&acc->text_buf, txt);
+                if (acc->cbs.on_text_delta) acc->cbs.on_text_delta(txt, acc->cbs.userdata);
+            }
+        } else if (strcmp(dt, "thought_summary") == 0) {
+            JsonVal *c = json_obj_get(d, "content");
+            const char *txt = json_get_str(c, "text", "");
+            if (txt[0]) {
+                sb_puts(&acc->think_buf, txt);
+                if (acc->cbs.on_thinking_delta) acc->cbs.on_thinking_delta(txt, acc->cbs.userdata);
+            }
+        } else if (strcmp(dt, "arguments_delta") == 0 && idx >= 0 && (size_t)idx < acc->anthropic_block_cap) {
+            int ti = acc->anthropic_tool_idx[idx];
+            const char *aj = json_get_str(d, "arguments", "");
+            if (ti >= 0 && (size_t)ti < acc->tool_cap && aj[0]) {
+                sb_puts(&acc->tools[ti].args, aj);
+                if (acc->cbs.on_tool_call_delta) {
+                    acc->cbs.on_tool_call_delta(ti, acc->tools[ti].id, acc->tools[ti].name, aj, acc->cbs.userdata);
+                }
+            }
+        }
+    } else if (strcmp(etype, "interaction.completed") == 0) {
+        JsonVal *inter = json_obj_get(root, "interaction");
+        const char *status = json_get_str(inter, "status", "completed");
+        free(acc->stop_reason);
+        if (strcmp(status, "requires_action") == 0) acc->stop_reason = pi_strdup("tool_use");
+        else if (strcmp(status, "incomplete") == 0) acc->stop_reason = pi_strdup("length");
+        else acc->stop_reason = pi_strdup("stop");
+        JsonVal *u = json_obj_get(inter, "usage");
+        if (u) {
+            int cached = (int)json_get_num(u, "total_cached_tokens", 0);
+            int thought = (int)json_get_num(u, "total_thought_tokens", 0);
+            int inp = (int)json_get_num(u, "total_input_tokens", 0) - cached;
+            if (inp < 0) inp = 0;
+            acc->usage.input_tokens = inp;
+            acc->usage.cache_read_tokens = cached;
+            acc->usage.output_tokens = (int)json_get_num(u, "total_output_tokens", 0) + thought;
+        }
+    }
+    json_free(root);
+}
+
 void pi_stream_acc_feed_sse(PiStreamAccumulator *acc, const char *event, const char *data) {
     if (acc->wire == PI_WIRE_ANTHROPIC) feed_anthropic_sse(acc, event, data);
+    else if (acc->wire == PI_WIRE_GOOGLE_INTERACTIONS) feed_google_interactions_sse(acc, data);
     else if (acc->wire == PI_WIRE_GOOGLE) feed_google_sse(acc, data);
     else feed_openai_sse(acc, data);
 }
@@ -1657,6 +1899,10 @@ bool pi_provider_stream(
             headers[hi++] = auth_hdr.data;
             headers[hi++] = "anthropic-version: 2023-06-01";
         }
+    } else if (model->wire == PI_WIRE_GOOGLE_INTERACTIONS) {
+        sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
+        headers[hi++] = auth_hdr.data;
+        headers[hi++] = "Accept: text/event-stream";
     } else if (model->wire == PI_WIRE_GOOGLE) {
         if (cred.type == PI_CRED_OAUTH || strcmp(model->provider, "google-vertex") == 0) {
             sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
