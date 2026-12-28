@@ -63,7 +63,12 @@ static bool clone_msg_into_session(PiSession *s, const PiMessage *src) {
         switch (b->type) {
             case PI_BLOCK_TEXT: pi_msg_add_text(dst, b->text); break;
             case PI_BLOCK_THINKING: pi_msg_add_thinking(dst, b->text); break;
-            case PI_BLOCK_TOOL_CALL: pi_msg_add_tool_call(dst, b->id, b->name, b->args_json); break;
+            case PI_BLOCK_TOOL_CALL:
+                pi_msg_add_tool_call(dst, b->id, b->name, b->args_json);
+                if (b->thought_sig && dst->block_count > 0) {
+                    dst->blocks[dst->block_count - 1].thought_sig = pi_strdup(b->thought_sig);
+                }
+                break;
             case PI_BLOCK_TOOL_RESULT: pi_msg_add_tool_result(dst, b->id, b->name, b->text, b->is_error); break;
             case PI_BLOCK_IMAGE: pi_msg_add_image(dst, b->mime_type, b->text, b->name); break;
         }
@@ -150,6 +155,10 @@ bool pi_session_append_msg(PiSession *s, const PiMessage *msg, const PiUsage *us
             json_write_escaped(&line, b->name);
             sb_puts(&line, ",\"args\":");
             json_write_escaped(&line, b->args_json ? b->args_json : "{}");
+            if (b->thought_sig && b->thought_sig[0]) {
+                sb_puts(&line, ",\"thought_sig\":");
+                json_write_escaped(&line, b->thought_sig);
+            }
         } else if (b->type == PI_BLOCK_TOOL_RESULT) {
             sb_puts(&line, "\"type\":\"tool_result\",\"id\":");
             json_write_escaped(&line, b->id);
@@ -230,6 +239,10 @@ static bool write_msg_jsonl_line(PiSession *s, const PiMessage *msg, const PiUsa
             json_write_escaped(&line, b->name);
             sb_puts(&line, ",\"args\":");
             json_write_escaped(&line, b->args_json ? b->args_json : "{}");
+            if (b->thought_sig && b->thought_sig[0]) {
+                sb_puts(&line, ",\"thought_sig\":");
+                json_write_escaped(&line, b->thought_sig);
+            }
         } else if (b->type == PI_BLOCK_TOOL_RESULT) {
             sb_puts(&line, "\"type\":\"tool_result\",\"id\":");
             json_write_escaped(&line, b->id);
@@ -485,8 +498,14 @@ bool pi_session_load(PiSession *s, const char *path) {
                             const char *bt = json_get_str(b, "type", "");
                             if (strcmp(bt, "text") == 0) pi_msg_add_text(&m, json_get_str(b, "text", ""));
                             else if (strcmp(bt, "thinking") == 0) pi_msg_add_thinking(&m, json_get_str(b, "text", ""));
-                            else if (strcmp(bt, "tool_call") == 0) pi_msg_add_tool_call(&m,
-                                json_get_str(b, "id", ""), json_get_str(b, "name", ""), json_get_str(b, "args", "{}"));
+                            else if (strcmp(bt, "tool_call") == 0) {
+                                pi_msg_add_tool_call(&m,
+                                    json_get_str(b, "id", ""), json_get_str(b, "name", ""), json_get_str(b, "args", "{}"));
+                                const char *ts = json_get_str(b, "thought_sig", NULL);
+                                if (ts && ts[0] && m.block_count > 0) {
+                                    m.blocks[m.block_count - 1].thought_sig = pi_strdup(ts);
+                                }
+                            }
                             else if (strcmp(bt, "tool_result") == 0) pi_msg_add_tool_result(&m,
                                 json_get_str(b, "id", ""), json_get_str(b, "name", ""), json_get_str(b, "text", ""),
                                 json_get_bool(b, "is_error", false));

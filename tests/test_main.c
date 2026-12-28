@@ -1304,6 +1304,66 @@ static void test_wave2_parity(void) {
         pi_stream_acc_free(&acc);
     }
 
+    /* 7) Dogfood regressions: Gemini 3.x thoughtSignature round-trip & OAuth override separation */
+    {
+        PiStreamAccumulator acc;
+        pi_stream_acc_init(&acc, PI_WIRE_GOOGLE, NULL);
+        pi_stream_acc_feed_sse(&acc, NULL,
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"calc.c\"}},\"thoughtSignature\":\"sig_abc_123\"}]}}]}");
+        pi_stream_acc_finalize(&acc, NULL);
+        ASSERT_TRUE(acc.assistant_msg.block_count == 1 && acc.assistant_msg.blocks[0].type == PI_BLOCK_TOOL_CALL,
+            "google SSE parses functionCall");
+        ASSERT_STREQ(acc.assistant_msg.blocks[0].thought_sig, "sig_abc_123",
+            "google SSE captures thoughtSignature");
+
+        PiModelInfo gm = { "google", "gemini-3.5-flash-lite", NULL, PI_WIRE_GOOGLE, 1048576, 65536, true, 0, 0, "https://generativelanguage.googleapis.com" };
+        StrBuf req; sb_init(&req);
+        pi_build_request_json(&gm, NULL, &acc.assistant_msg, 1, NULL, 0, PI_THINK_OFF, &req);
+        ASSERT_TRUE(strstr(req.data, "\"thoughtSignature\":\"sig_abc_123\"") != NULL,
+            "google request serializes thoughtSignature back");
+        sb_free(&req);
+
+        /* Ensure legacy tool_call without thought_sig gets skip validator fallback on Gemini 3.x */
+        PiMessage legacy; pi_msg_init(&legacy, PI_ROLE_ASSISTANT);
+        pi_msg_add_tool_call(&legacy, "c1", "read", "{\"path\":\"a.c\"}");
+        sb_init(&req);
+        pi_build_request_json(&gm, NULL, &legacy, 1, NULL, 0, PI_THINK_OFF, &req);
+        ASSERT_TRUE(strstr(req.data, "\"thoughtSignature\":\"skip_thought_signature_validator\"") != NULL,
+            "google request adds fallback thoughtSignature for legacy Gemini 3.x calls");
+        sb_free(&req);
+        pi_msg_free(&legacy);
+
+        /* Session persistence preserves thought_sig */
+        PiSession s; pi_session_init(&s, dir, true);
+        pi_session_create(&s, "gemini-3.5-flash-lite");
+        pi_session_append_msg(&s, &acc.assistant_msg, NULL);
+        char *sp = pi_strdup(s.path);
+        pi_session_free(&s);
+        PiSession s2; pi_session_init(&s2, dir, false);
+        pi_session_load(&s2, sp);
+        ASSERT_TRUE(s2.msg_count == 1 && s2.messages[0].block_count == 1 &&
+                    s2.messages[0].blocks[0].thought_sig &&
+                    strcmp(s2.messages[0].blocks[0].thought_sig, "sig_abc_123") == 0,
+            "session save/load preserves thought_sig");
+        pi_session_free(&s2);
+        free(sp);
+        pi_stream_acc_free(&acc);
+
+        /* PiAgent.api_key_override must stay NULL when no explicit --api-key is passed */
+        PiAgent ag;
+        pi_agent_init(&ag, dir, &gm, NULL, PI_THINK_OFF, false, false);
+        ASSERT_TRUE(ag.api_key_override == NULL, "PiAgent keeps api_key_override NULL so OAuth auto-refresh runs");
+
+        /* Early pi_provider_stream failure (offline mode) must zero assistant_out safely (no SIGSEGV) */
+        pi_settings_set_offline(true);
+        StrBuf perr; sb_init(&perr);
+        bool ok_off = pi_agent_prompt(&ag, "hi", NULL, NULL, &perr);
+        ASSERT_TRUE(!ok_off && strstr(perr.data, "offline") != NULL, "offline mode fails cleanly without crashing");
+        sb_free(&perr);
+        pi_settings_set_offline(false);
+        pi_agent_free(&ag);
+    }
+
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
     (void)system(cmd);

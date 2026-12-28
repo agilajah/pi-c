@@ -262,6 +262,7 @@ void pi_msg_free(PiMessage *m) {
         free(m->blocks[i].id);
         free(m->blocks[i].name);
         free(m->blocks[i].args_json);
+        free(m->blocks[i].thought_sig);
         free(m->blocks[i].mime_type);
     }
     free(m->blocks);
@@ -893,7 +894,17 @@ static void build_google_request(
                 json_write_escaped(out, b->name);
                 sb_puts(out, ",\"args\":");
                 sb_puts(out, b->args_json && b->args_json[0] ? b->args_json : "{}");
-                sb_puts(out, "}}");
+                sb_puts(out, "}");
+                if (b->thought_sig && b->thought_sig[0]) {
+                    sb_puts(out, ",\"thoughtSignature\":");
+                    json_write_escaped(out, b->thought_sig);
+                } else if (pi_icontains(model->id, "gemini-3") ||
+                           pi_icontains(model->id, "gemini-4") ||
+                           pi_icontains(model->id, "gemini-5") ||
+                           pi_icontains(model->id, "latest")) {
+                    sb_puts(out, ",\"thoughtSignature\":\"skip_thought_signature_validator\"");
+                }
+                sb_putc(out, '}');
             } else if (b->type == PI_BLOCK_TOOL_RESULT) {
                 sb_puts(out, "{\"functionResponse\":{\"name\":");
                 json_write_escaped(out, b->name && b->name[0] ? b->name : "tool");
@@ -1178,6 +1189,7 @@ void pi_stream_acc_free(PiStreamAccumulator *acc) {
     for (size_t i = 0; i < acc->tool_cap; i++) {
         free(acc->tools[i].id);
         free(acc->tools[i].name);
+        free(acc->tools[i].thought_sig);
         sb_free(&acc->tools[i].args);
     }
     free(acc->tools);
@@ -1396,6 +1408,10 @@ static void feed_google_sse(PiStreamAccumulator *acc, const char *data) {
                     snprintf(idbuf, sizeof(idbuf), "call_g_%zu", ti + 1);
                     acc->tools[ti].id = pi_strdup(idbuf);
                     acc->tools[ti].name = pi_strdup(json_get_str(fc, "name", ""));
+                    const char *tsig = json_get_str(part, "thoughtSignature", NULL);
+                    if (!tsig) tsig = json_get_str(fc, "thoughtSignature", NULL);
+                    free(acc->tools[ti].thought_sig);
+                    acc->tools[ti].thought_sig = (tsig && tsig[0]) ? pi_strdup(tsig) : NULL;
                     JsonVal *args = json_obj_get(fc, "args");
                     if (args) json_stringify(args, &acc->tools[ti].args);
                     else sb_puts(&acc->tools[ti].args, "{}");
@@ -1431,6 +1447,11 @@ void pi_stream_acc_finalize(PiStreamAccumulator *acc, const PiModelInfo *model) 
         const char *name = acc->tools[i].name ? acc->tools[i].name : "";
         const char *args = (acc->tools[i].args.data && acc->tools[i].args.len > 0) ? acc->tools[i].args.data : "{}";
         pi_msg_add_tool_call(&acc->assistant_msg, id, name, args);
+        if (acc->tools[i].thought_sig && acc->assistant_msg.block_count > 0) {
+            PiContentBlock *blk = &acc->assistant_msg.blocks[acc->assistant_msg.block_count - 1];
+            free(blk->thought_sig);
+            blk->thought_sig = pi_strdup(acc->tools[i].thought_sig);
+        }
     }
     if (model) {
         acc->usage.cost_usd =
@@ -1465,6 +1486,9 @@ bool pi_provider_stream(
     volatile sig_atomic_t *abort_flag,
     StrBuf *err_buf
 ) {
+    if (assistant_out) memset(assistant_out, 0, sizeof(*assistant_out));
+    if (usage_out) memset(usage_out, 0, sizeof(*usage_out));
+    if (stop_reason_out) *stop_reason_out = NULL;
     if (!model) {
         if (err_buf) sb_puts(err_buf, "no model selected");
         return false;

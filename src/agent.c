@@ -425,8 +425,9 @@ void pi_agent_init(
     ag->max_turns = 64;
     snprintf(ag->mode_name, sizeof(ag->mode_name), "default");
     pi_templates_init(&ag->templates);
+    ag->api_key_override = (api_key_override && api_key_override[0]) ? pi_strdup(api_key_override) : NULL;
     if (model) {
-        ag->api_key = pi_get_api_key(model->provider, api_key_override);
+        ag->api_key = pi_get_api_key(model->provider, ag->api_key_override);
         ag->base_url = pi_get_base_url(model);
         ag->ext.ctx.model = model->id;
         ag->ext.ctx.provider = model->provider;
@@ -452,6 +453,7 @@ void pi_agent_free(PiAgent *ag) {
     if (!ag) return;
     free(ag->cwd);
     free(ag->api_key);
+    free(ag->api_key_override);
     free(ag->base_url);
     free(ag->system_prompt);
     free(ag->system_prompt_override);
@@ -483,8 +485,12 @@ bool pi_agent_set_model(PiAgent *ag, const char *provider_opt, const char *model
         ag->model = m;
     }
     ag->thinking = tl;
+    if (api_key_override && api_key_override[0]) {
+        free(ag->api_key_override);
+        ag->api_key_override = pi_strdup(api_key_override);
+    }
     free(ag->api_key);
-    ag->api_key = pi_get_api_key(ag->model->provider, api_key_override);
+    ag->api_key = pi_get_api_key(ag->model->provider, ag->api_key_override);
     free(ag->base_url);
     ag->base_url = pi_get_base_url(ag->model);
     ag->ext.ctx.model = ag->model->id;
@@ -577,6 +583,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         };
 
         PiMessage amsg;
+        memset(&amsg, 0, sizeof(amsg));
         PiUsage usage = {0};
         char *stop_reason = NULL;
         StrBuf call_err;
@@ -584,7 +591,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
 
         ok = pi_provider_stream(
             ag->model,
-            ag->api_key,
+            ag->api_key_override,
             ag->base_url,
             ag->system_prompt,
             ag->session.messages,
@@ -818,6 +825,7 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
         sb_free(&transcript);
 
         PiMessage resp_msg;
+        memset(&resp_msg, 0, sizeof(resp_msg));
         PiUsage usage = {0};
         char *stop_reason = NULL;
         StrBuf cerr;
@@ -828,7 +836,7 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
             "Use concise markdown bullets under 300 words.";
         bool ok = pi_provider_stream(
             ag->model,
-            ag->api_key,
+            ag->api_key_override,
             ag->base_url,
             sys_prompt,
             &req_msg,

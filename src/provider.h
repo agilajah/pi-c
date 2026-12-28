@@ -26,6 +26,7 @@ typedef struct PiContentBlock {
     char *id;            /* TOOL_CALL id, or TOOL_RESULT tool_call_id */
     char *name;          /* TOOL_CALL name, TOOL_RESULT tool name, or IMAGE label */
     char *args_json;     /* TOOL_CALL JSON arguments string */
+    char *thought_sig;   /* Optional Google Gemini 3.x thoughtSignature */
     char *mime_type;     /* IMAGE MIME type (e.g. "image/png") */
     bool is_error;       /* TOOL_RESULT error flag */
 } PiContentBlock;
@@ -125,6 +126,7 @@ bool pi_bedrock_parse_response(const char *json_str, const PiModelInfo *model, P
 typedef struct PiAccTool {
     char *id;
     char *name;
+    char *thought_sig;
     StrBuf args;
     bool active;
     bool emitted_start;

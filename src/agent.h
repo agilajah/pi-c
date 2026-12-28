@@ -28,6 +28,7 @@ typedef struct PiAgent {
     const PiModelInfo *model;
     PiModelInfo custom_model;
     char *api_key;
+    char *api_key_override;
     char *base_url;
     PiThinkingLevel thinking;
     PiSession session;
