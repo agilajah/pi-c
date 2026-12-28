@@ -1132,7 +1132,7 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
             "Sign in with an API key"
         };
         const char *hints[2] = {
-            "Antigravity (agy), ChatGPT Codex, Copilot, Kimi, Claude",
+            "Antigravity, Vertex AI, Codex, Copilot, Kimi, Claude",
             "Anthropic, OpenAI, Google, OpenRouter, DeepSeek, ..."
         };
         for (int i = 0; i < 2; i++) {
@@ -1169,19 +1169,22 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
             sb_free(&row);
         }
         {
-            static const char *const kIds[2] = { "agy-acp", "gemini-acp" };
-            static const char *const kLabels[2] = {
+            static const char *const kIds[3] = { "agy-acp", "gemini-acp", "google-vertex" };
+            static const char *const kLabels[3] = {
                 "Google Antigravity (Official CLI)",
-                "Google Gemini CLI (Official CLI)"
+                "Google Gemini CLI (Official CLI)",
+                "Google Vertex AI (gcloud ADC)"
             };
-            static const char *const kHints[2] = {
+            static const char *const kHints[3] = {
                 "agy acp --login (ACP)",
-                "gemini (ACP)"
+                "gemini (ACP)",
+                "gcloud auth login"
             };
-            for (int j = 0; j < 2; j++) {
+            for (int j = 0; j < 3; j++) {
                 int idx = (int)oc + j;
                 const char *bg = (idx == ts->modal_sel) ? PI_BG_SEL : PI_BG_MODAL;
-                bool avail = pi_acp_cli_available(kIds[j], NULL, 0);
+                bool avail = (j == 2) ? pi_vertex_adc_available() : pi_acp_cli_available(kIds[j], NULL, 0);
+                const char *status_lbl = (j == 2) ? (avail ? "ADC ready" : "run login") : (avail ? "CLI ready" : "not installed");
                 StrBuf row; sb_init(&row);
                 sb_printf(&row, "%s%s%s %-33s %s%-22s %s%s",
                     avail ? PI_FG_CYAN : PI_FG_DIM,
@@ -1189,7 +1192,7 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
                     bg, kLabels[j],
                     PI_FG_DIM, kHints[j],
                     avail ? PI_FG_CYAN : PI_FG_DIM,
-                    avail ? "CLI ready" : "not installed");
+                    status_lbl);
                 sb_reset(&ln); pi_append_padded_line(&ln, row.data, bg, w, 2);
                 pi_screen_push_line(sc, ln.data);
                 sb_free(&row);
@@ -1453,7 +1456,7 @@ static int modal_height(const TuiState *ts) {
         case MODAL_LOGIN_OAUTH: {
             size_t oc = 0;
             (void)pi_oauth_providers(&oc);
-            return 1 + (int)oc + 2;
+            return 1 + (int)oc + 3;
         }
         case MODAL_OAUTH_FLOW: return 2 + (ts->oauth_url[0] ? 1 : 0) + (ts->oauth_code[0] ? 1 : 0);
         case MODAL_LOGIN_PROVIDER:
@@ -1978,27 +1981,36 @@ static void run_acp_login_from_tui(TuiState *ts, const char *provider) {
     const char *prov = provider;
     if (strcmp(prov, "antigravity") == 0 || strcmp(prov, "agy") == 0) prov = "agy-acp";
     else if (strcmp(prov, "gemini-cli") == 0) prov = "gemini-acp";
+    else if (strcmp(prov, "vertex") == 0) prov = "google-vertex";
 
     ts->modal = MODAL_NONE;
-    if (!pi_acp_cli_available(prov, NULL, 0)) {
+    bool is_vertex = (strcmp(prov, "google-vertex") == 0);
+    if (is_vertex) {
+        if (!pi_vertex_gcloud_available()) {
+            set_toast(ts, "gcloud CLI not found — install Google Cloud SDK first");
+            return;
+        }
+    } else if (!pi_acp_cli_available(prov, NULL, 0)) {
         set_toast(ts, "Official CLI not installed — install 'agy' or 'gemini' first");
         return;
     }
 
     pi_screen_leave(&ts->sc);
     fflush(stdout);
-    int rc = pi_acp_run_login(prov);
+    int rc = is_vertex ? pi_vertex_run_login() : pi_acp_run_login(prov);
     if ((rc != 0 || strcmp(prov, "gemini-acp") == 0) && isatty(STDIN_FILENO)) {
         printf("\nPress Enter to return to pi-c...");
         fflush(stdout);
         char tmp[64];
         (void)fgets(tmp, sizeof(tmp), stdin);
     }
-    pi_acp_close(&ts->ag->acp);
+    if (!is_vertex) pi_acp_close(&ts->ag->acp);
     (void)pi_screen_enter(&ts->sc);
     pi_screen_refresh_size(&ts->sc);
 
-    if (strcmp(prov, "gemini-acp") == 0) {
+    if (is_vertex && rc == 0) {
+        set_toast(ts, "Signed in to Google Vertex AI (gcloud ADC)");
+    } else if (strcmp(prov, "gemini-acp") == 0) {
         set_toast(ts, "Official Gemini CLI instructions shown");
     } else if (rc == 0) {
         set_toast(ts, "Signed in via official Antigravity CLI (agy)");
@@ -2168,15 +2180,16 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
     } else if (ts->modal == MODAL_LOGIN_OAUTH) {
         size_t oc = 0;
         const PiOAuthProviderInfo *ops = pi_oauth_providers(&oc);
-        int total = (int)oc + 2;
+        int total = (int)oc + 3;
         if (ev.kind == KEY_UP && ts->modal_sel > 0) ts->modal_sel--;
         else if (ev.kind == KEY_DOWN && ts->modal_sel + 1 < total) ts->modal_sel++;
         else if (ev.kind == KEY_ENTER && ts->modal_sel >= 0 && ts->modal_sel < total) {
             if ((size_t)ts->modal_sel < oc) {
                 start_oauth_login_modal(ts, ops[ts->modal_sel].id);
             } else {
-                const char *acp_prov = (ts->modal_sel == (int)oc) ? "agy-acp" : "gemini-acp";
-                run_acp_login_from_tui(ts, acp_prov);
+                int j = ts->modal_sel - (int)oc;
+                const char *cli_prov = (j == 0) ? "agy-acp" : ((j == 1) ? "gemini-acp" : "google-vertex");
+                run_acp_login_from_tui(ts, cli_prov);
             }
         }
     } else if (ts->modal == MODAL_LOGIN_PROVIDER || ts->modal == MODAL_LOGOUT) {
@@ -2192,7 +2205,7 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
                 snprintf(msg, sizeof(msg), "Removed stored key for %s", p);
                 set_toast(ts, msg);
                 ts->modal = MODAL_NONE;
-            } else if (pi_acp_is_provider(p)) {
+            } else if (pi_acp_is_provider(p) || strcmp(p, "google-vertex") == 0) {
                 run_acp_login_from_tui(ts, p);
             } else {
                 open_login_key_modal(ts, p);
@@ -2460,7 +2473,8 @@ static void run_slash_command(TuiState *ts, const char *line) {
     } else if (strcmp(copy, "login") == 0) {
         if (args[0]) {
             if (strcmp(args, "agy-acp") == 0 || strcmp(args, "antigravity") == 0 || strcmp(args, "agy") == 0 ||
-                strcmp(args, "gemini-acp") == 0 || strcmp(args, "gemini-cli") == 0) {
+                strcmp(args, "gemini-acp") == 0 || strcmp(args, "gemini-cli") == 0 ||
+                strcmp(args, "google-vertex") == 0 || strcmp(args, "vertex") == 0) {
                 run_acp_login_from_tui(ts, args);
             } else if (pi_oauth_supports_provider(args)) start_oauth_login_modal(ts, args);
             else open_login_key_modal(ts, args);

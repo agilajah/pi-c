@@ -6,7 +6,11 @@
 #include "settings.h"
 #include "sigv4.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +71,7 @@ static const ProviderMeta *find_provider_meta(const char *provider) {
     if (strcmp(provider, "gemini") == 0) provider = "google";
     else if (strcmp(provider, "antigravity") == 0 || strcmp(provider, "agy") == 0) provider = "agy-acp";
     else if (strcmp(provider, "gemini-cli") == 0) provider = "gemini-acp";
+    else if (strcmp(provider, "vertex") == 0) provider = "google-vertex";
     size_t n = sizeof(kProviderMeta) / sizeof(kProviderMeta[0]);
     for (size_t i = 0; i < n; i++) {
         if (strcmp(kProviderMeta[i].name, provider) == 0) return &kProviderMeta[i];
@@ -108,6 +113,13 @@ static const PiModelInfo kAcpModels[] = {
     { "gemini-acp", "gemini-3.5-flash-lite", NULL,           PI_WIRE_ACP, 1048576, 65536, true, 0.0, 0.0, "acp://gemini" },
 };
 
+static const PiModelInfo kVertexModels[] = {
+    { "google-vertex", "gemini-2.5-pro",        "vertex-pro",        PI_WIRE_GOOGLE, 1048576, 65536, true, 1.25, 10.0, "https://us-central1-aiplatform.googleapis.com" },
+    { "google-vertex", "gemini-2.5-flash",      "vertex-flash",      PI_WIRE_GOOGLE, 1048576, 65536, true, 0.30,  2.5, "https://us-central1-aiplatform.googleapis.com" },
+    { "google-vertex", "gemini-2.5-flash-lite", "vertex-flash-lite", PI_WIRE_GOOGLE, 1048576, 65536, true, 0.10,  0.4, "https://us-central1-aiplatform.googleapis.com" },
+    { "google-vertex", "gemini-3.5-flash-lite", "vertex-3.5",        PI_WIRE_GOOGLE, 1048576, 65536, true, 0.25,  1.5, "https://us-central1-aiplatform.googleapis.com" },
+};
+
 static PiWireFormat wire_for_provider(const char *provider);
 static const char *default_url_for_provider(const char *provider);
 
@@ -141,6 +153,270 @@ static const char *intern_model_str(const char *s) {
     }
     g_custom_strs[g_custom_str_count] = pi_strdup(s);
     return g_custom_strs[g_custom_str_count++];
+}
+
+/* ---------- Google Vertex AI (gcloud ADC) ---------- */
+static char *g_vertex_tok = NULL;
+static int64_t g_vertex_tok_exp_ms = 0;
+
+static bool vertex_is_exec_file(const char *path) {
+    if (!path || !path[0]) return false;
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    if (S_ISDIR(st.st_mode)) return false;
+    return access(path, X_OK) == 0;
+}
+
+static bool vertex_find_gcloud(char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    const char *override = getenv("PI_GCLOUD_BIN");
+    if (override && override[0]) {
+        if (strchr(override, '/')) {
+            if (vertex_is_exec_file(override)) {
+                if (out && cap > 0) snprintf(out, cap, "%s", override);
+                return true;
+            }
+            return false;
+        }
+        /* fall through to PATH search using override name */
+    }
+    const char *name = (override && override[0]) ? override : "gcloud";
+    const char *path_env = getenv("PATH");
+    if (!path_env || !path_env[0]) return false;
+    const char *p = path_env;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t len = colon ? (size_t)(colon - p) : strlen(p);
+        char cand[1024];
+        if (len == 0) snprintf(cand, sizeof(cand), "./%s", name);
+        else snprintf(cand, sizeof(cand), "%.*s/%s", (int)len, p, name);
+        if (vertex_is_exec_file(cand)) {
+            if (out && cap > 0) snprintf(out, cap, "%s", cand);
+            return true;
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return false;
+}
+
+bool pi_vertex_gcloud_available(void) {
+    return vertex_find_gcloud(NULL, 0);
+}
+
+static char *vertex_adc_path(void) {
+    const char *env = getenv("GOOGLE_APPLICATION_CREDENTIALS");
+    if (env && env[0]) return pi_strdup(env);
+    char *home = pi_home_dir();
+    char *p = pi_path_join(home, ".config/gcloud/application_default_credentials.json");
+    free(home);
+    return p;
+}
+
+bool pi_vertex_adc_available(void) {
+    char *p = vertex_adc_path();
+    bool ok = (p && access(p, R_OK) == 0);
+    free(p);
+    return ok;
+}
+
+static char *parse_gcloud_default_project(const char *path) {
+    char *raw = pi_read_file(path, NULL);
+    if (!raw) return NULL;
+    char *result = NULL;
+    bool in_core = false;
+    char *p = raw;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char *line = pi_trim_inplace(p);
+        if (line[0] == '[') {
+            in_core = (strcmp(line, "[core]") == 0);
+        } else if (in_core && strncmp(line, "project", 7) == 0) {
+            char *eq = strchr(line + 7, '=');
+            if (eq) {
+                char *key = pi_strndup(line, (size_t)(eq - line));
+                char *tk = pi_trim_inplace(key);
+                if (strcmp(tk, "project") == 0) {
+                    char *val = pi_trim_inplace(eq + 1);
+                    if (val[0]) {
+                        free(result);
+                        result = pi_strdup(val);
+                    }
+                }
+                free(key);
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(raw);
+    return result;
+}
+
+char *pi_vertex_resolve_project(void) {
+    const char *ep = getenv("GOOGLE_CLOUD_PROJECT");
+    if (!ep || !ep[0]) ep = getenv("GCLOUD_PROJECT");
+    if (!ep || !ep[0]) ep = getenv("GCP_PROJECT");
+    if (ep && ep[0]) return pi_strdup(ep);
+
+    /* 2. Check ADC JSON (quota_project_id / project_id) */
+    char *adc = vertex_adc_path();
+    if (adc) {
+        char *raw = pi_read_file(adc, NULL);
+        free(adc);
+        if (raw) {
+            char err[128];
+            JsonVal *root = json_parse(raw, err, sizeof(err));
+            free(raw);
+            if (root) {
+                const char *qp = json_get_str(root, "quota_project_id", NULL);
+                if (!qp || !qp[0]) qp = json_get_str(root, "project_id", NULL);
+                if (qp && qp[0]) {
+                    char *out = pi_strdup(qp);
+                    json_free(root);
+                    return out;
+                }
+                json_free(root);
+            }
+        }
+    }
+
+    /* 3. Check ~/.config/gcloud/configurations/config_default */
+    char *home = pi_home_dir();
+    char *cfg = pi_path_join(home, ".config/gcloud/configurations/config_default");
+    free(home);
+    char *proj = parse_gcloud_default_project(cfg);
+    free(cfg);
+    return proj;
+}
+
+void pi_vertex_clear_token_cache(void) {
+    free(g_vertex_tok);
+    g_vertex_tok = NULL;
+    g_vertex_tok_exp_ms = 0;
+}
+
+char *pi_vertex_fetch_access_token(StrBuf *err_buf) {
+    int64_t now = pi_now_ms();
+    if (g_vertex_tok && g_vertex_tok[0] && now < g_vertex_tok_exp_ms) {
+        return pi_strdup(g_vertex_tok);
+    }
+
+    char bin[1024];
+    if (!vertex_find_gcloud(bin, sizeof(bin))) {
+        if (err_buf) sb_puts(err_buf, "gcloud CLI not found in PATH — install Google Cloud SDK or set GOOGLE_VERTEX_ACCESS_TOKEN");
+        return NULL;
+    }
+
+    int out_pipe[2] = { -1, -1 };
+    int err_pipe[2] = { -1, -1 };
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        if (err_buf) sb_puts(err_buf, "pipe() failed while running gcloud");
+        return NULL;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        if (err_buf) sb_puts(err_buf, "fork() failed while running gcloud");
+        return NULL;
+    }
+
+    if (pid == 0) {
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) { dup2(dn, STDIN_FILENO); close(dn); }
+        execl(bin, bin, "auth", "application-default", "print-access-token", (char *)NULL);
+        _exit(127);
+    }
+
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
+
+    StrBuf out_sb; sb_init(&out_sb);
+    StrBuf err_sb; sb_init(&err_sb);
+    bool out_open = true, err_open = true;
+    int64_t deadline = pi_now_ms() + 15000;
+    char buf[2048];
+    while ((out_open || err_open) && pi_now_ms() < deadline) {
+        struct pollfd pfds[2];
+        int nfds = 0, oi = -1, ei = -1;
+        if (out_open) { oi = nfds; pfds[nfds].fd = out_pipe[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+        if (err_open) { ei = nfds; pfds[nfds].fd = err_pipe[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+        int pr = poll(pfds, (nfds_t)nfds, 100);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (oi >= 0 && (pfds[oi].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n;
+            while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0) sb_putn(&out_sb, buf, (size_t)n);
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) out_open = false;
+        }
+        if (ei >= 0 && (pfds[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n;
+            while ((n = read(err_pipe[0], buf, sizeof(buf))) > 0) sb_putn(&err_sb, buf, (size_t)n);
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) err_open = false;
+        }
+    }
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+    int st = 0;
+    if (waitpid(pid, &st, WNOHANG) == 0) {
+        kill(pid, SIGTERM);
+        waitpid(pid, &st, 0);
+    }
+
+    int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    char *tok = out_sb.data ? pi_trim_inplace(out_sb.data) : (char *)"";
+    if (rc != 0 || !tok[0]) {
+        if (err_buf) {
+            char *em = err_sb.data ? pi_trim_inplace(err_sb.data) : (char *)"";
+            if (em[0]) sb_printf(err_buf, "%s", em);
+            else sb_printf(err_buf, "gcloud print-access-token failed (exit %d)", rc);
+        }
+        sb_free(&out_sb);
+        sb_free(&err_sb);
+        return NULL;
+    }
+
+    char *res = pi_strdup(tok);
+    free(g_vertex_tok);
+    g_vertex_tok = pi_strdup(res);
+    g_vertex_tok_exp_ms = pi_now_ms() + 2700000; /* 45 min cache */
+    sb_free(&out_sb);
+    sb_free(&err_sb);
+    return res;
+}
+
+int pi_vertex_run_login(void) {
+    char bin[1024];
+    if (!vertex_find_gcloud(bin, sizeof(bin))) {
+        fprintf(stderr, "error: gcloud CLI not found in PATH.\n"
+                        "Install Google Cloud SDK and run: gcloud auth application-default login\n");
+        return 1;
+    }
+    printf("Launching official Google Cloud ADC login (gcloud auth application-default login)...\n");
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "error: fork() failed\n");
+        return 1;
+    }
+    if (pid == 0) {
+        execl(bin, bin, "auth", "application-default", "login", (char *)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    pi_vertex_clear_token_cache();
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
 
 const PiModelInfo *pi_model_catalog(size_t *out_count) {
@@ -201,6 +477,10 @@ const PiModelInfo *pi_provider_list_all(size_t *out_count) {
     for (size_t i = 0; i < an; i++) {
         push_all_model(&kAcpModels[i]);
     }
+    size_t vn = sizeof(kVertexModels) / sizeof(kVertexModels[0]);
+    for (size_t i = 0; i < vn; i++) {
+        push_all_model(&kVertexModels[i]);
+    }
 
     char *raw = found ? pi_read_file(found_path, NULL) : NULL;
     if (found) {
@@ -256,6 +536,7 @@ const PiModelInfo *pi_provider_list_all(size_t *out_count) {
 bool pi_model_has_auth(const PiModelInfo *m, const char *override_key) {
     if (!m) return false;
     if (m->wire == PI_WIRE_ACP) return pi_acp_cli_available(m->provider, NULL, 0);
+    if (strcmp(m->provider, "google-vertex") == 0 && pi_vertex_adc_available()) return true;
     char *k = pi_get_api_key(m->provider, override_key);
     bool ok = (k != NULL && k[0] != '\0');
     free(k);
@@ -463,12 +744,13 @@ void pi_provider_build_endpoint(const PiModelInfo *model, const char *base_url, 
         if (!ver || !ver[0]) ver = "2024-10-21";
         sb_printf(url_out, "%s/openai/deployments/%s/chat/completions?api-version=%s", base, model->id, ver);
     } else if (strcmp(model->provider, "google-vertex") == 0) {
-        const char *proj = getenv("GOOGLE_CLOUD_PROJECT");
-        if (!proj || !proj[0]) proj = "PROJECT_ID";
+        char *proj_owned = pi_vertex_resolve_project();
+        const char *proj = (proj_owned && proj_owned[0]) ? proj_owned : "PROJECT_ID";
         const char *loc = getenv("GOOGLE_CLOUD_LOCATION");
         if (!loc || !loc[0]) loc = "us-central1";
         sb_printf(url_out, "%s/v1/projects/%s/locations/%s/publishers/google/models/%s:streamGenerateContent?alt=sse",
             base, proj, loc, model->id);
+        free(proj_owned);
     } else if (model->wire == PI_WIRE_BEDROCK) {
         sb_printf(url_out, "%s/model/", base);
         url_encode_path_seg(url_out, model->id);
@@ -484,6 +766,7 @@ void pi_provider_build_endpoint(const PiModelInfo *model, const char *base_url, 
 
 static bool has_cred(const char *provider, const char *override_key) {
     if (pi_acp_is_provider(provider)) return pi_acp_cli_available(provider, NULL, 0);
+    if (strcmp(provider, "google-vertex") == 0 && pi_vertex_adc_available()) return true;
     char *k = pi_get_api_key(provider, override_key);
     bool ok = (k != NULL && k[0] != '\0');
     free(k);
@@ -540,6 +823,9 @@ const PiModelInfo *pi_resolve_model(
                     } else if (strcmp(prov, "gemini-cli") == 0) {
                         free(prov);
                         prov = pi_strdup("gemini-acp");
+                    } else if (strcmp(prov, "vertex") == 0) {
+                        free(prov);
+                        prov = pi_strdup("google-vertex");
                     }
                     char *rest = pi_strdup(slash + 1);
                     free(mod);
@@ -560,6 +846,9 @@ const PiModelInfo *pi_resolve_model(
     } else if (prov && strcmp(prov, "gemini-cli") == 0) {
         free(prov);
         prov = pi_strdup("gemini-acp");
+    } else if (prov && strcmp(prov, "vertex") == 0) {
+        free(prov);
+        prov = pi_strdup("google-vertex");
     }
 
     /* No model requested: pick first provider with credentials */
@@ -1546,6 +1835,20 @@ bool pi_provider_stream(
         sb_free(&ref_err);
     }
     const char *eff_key = (have_cred && cred.token && cred.token[0]) ? cred.token : api_key;
+    char *vertex_adc_tok = NULL;
+    if (strcmp(model->provider, "google-vertex") == 0 && (!eff_key || !eff_key[0])) {
+        StrBuf adc_err; sb_init(&adc_err);
+        vertex_adc_tok = pi_vertex_fetch_access_token(&adc_err);
+        if (!vertex_adc_tok || !vertex_adc_tok[0]) {
+            if (err_buf) sb_printf(err_buf, "Vertex AI ADC token failed: %s — run: pi auth login google-vertex", adc_err.data && adc_err.len ? adc_err.data : "not signed in");
+            sb_free(&adc_err);
+            free(vertex_adc_tok);
+            pi_cred_free(&cred);
+            return false;
+        }
+        sb_free(&adc_err);
+        eff_key = vertex_adc_tok;
+    }
 
     if (model->wire != PI_WIRE_OPENAI && (!eff_key || !eff_key[0])) {
         if (err_buf) sb_printf(err_buf, "missing credentials for '%s' (run /login)", model->provider);
@@ -1567,6 +1870,7 @@ bool pi_provider_stream(
         if (!is_local) {
             if (err_buf) sb_printf(err_buf, "offline mode enabled (--offline / PI_OFFLINE); refusing request to '%s'", eff_base ? eff_base : model->provider);
             free(copilot_url);
+            free(vertex_adc_tok);
             pi_cred_free(&cred);
             return false;
         }
@@ -1703,6 +2007,14 @@ bool pi_provider_stream(
             sb_printf(&auth_hdr, "x-goog-api-key: %s", eff_key);
         }
         headers[hi++] = auth_hdr.data;
+        if (strcmp(model->provider, "google-vertex") == 0) {
+            char *vp = pi_vertex_resolve_project();
+            if (vp && vp[0]) {
+                sb_printf(&extra_hdr, "x-goog-user-project: %s", vp);
+                headers[hi++] = extra_hdr.data;
+            }
+            free(vp);
+        }
     } else {
         if (strcmp(model->provider, "azure-openai") == 0 && eff_key && eff_key[0]) {
             sb_printf(&auth_hdr, "api-key: %s", eff_key);
@@ -1796,6 +2108,7 @@ stream_done:
     sb_free(&extra_hdr);
     sb_free(&body);
     free(copilot_url);
+    free(vertex_adc_tok);
     pi_cred_free(&cred);
     return ok;
 }

@@ -1608,6 +1608,117 @@ static void test_acp_t3code_route(void) {
     }
 }
 
+static void test_google_vertex_adc(void) {
+    char *old_home = getenv("HOME") ? pi_strdup(getenv("HOME")) : NULL;
+    char *old_gac = getenv("GOOGLE_APPLICATION_CREDENTIALS") ? pi_strdup(getenv("GOOGLE_APPLICATION_CREDENTIALS")) : NULL;
+    char *old_proj = getenv("GOOGLE_CLOUD_PROJECT") ? pi_strdup(getenv("GOOGLE_CLOUD_PROJECT")) : NULL;
+    char *old_gc = getenv("PI_GCLOUD_BIN") ? pi_strdup(getenv("PI_GCLOUD_BIN")) : NULL;
+
+    char tmp[] = "/tmp/pi_vtx_XXXXXX";
+    char *dir = mkdtemp(tmp);
+    ASSERT_TRUE(dir != NULL, "mkdtemp for Vertex ADC test");
+    char gcloud_cfg_dir[512];
+    snprintf(gcloud_cfg_dir, sizeof(gcloud_cfg_dir), "%s/.config/gcloud/configurations", dir);
+    char mkcmd[640];
+    snprintf(mkcmd, sizeof(mkcmd), "mkdir -p %s", gcloud_cfg_dir);
+    ASSERT_TRUE(system(mkcmd) == 0, "mkdir gcloud config dir");
+
+    setenv("HOME", dir, 1);
+    unsetenv("GOOGLE_APPLICATION_CREDENTIALS");
+    unsetenv("GOOGLE_CLOUD_PROJECT");
+    unsetenv("GCLOUD_PROJECT");
+    unsetenv("GCP_PROJECT");
+    unsetenv("GOOGLE_VERTEX_ACCESS_TOKEN");
+    unsetenv("GOOGLE_OAUTH_ACCESS_TOKEN");
+    pi_vertex_clear_token_cache();
+
+    /* 1) Built-in Vertex models & alias resolve cleanly */
+    PiModelInfo custom;
+    PiThinkingLevel tl = PI_THINK_OFF;
+    char err[128] = {0};
+    const PiModelInfo *mv1 = pi_resolve_model("vertex", "gemini-2.5-flash", NULL, &tl, &custom, err, sizeof(err));
+    ASSERT_TRUE(mv1 != NULL && strcmp(mv1->provider, "google-vertex") == 0 && mv1->wire == PI_WIRE_GOOGLE, "vertex/gemini-2.5-flash resolves");
+    const PiModelInfo *mv2 = pi_resolve_model(NULL, "vertex-pro", NULL, &tl, &custom, err, sizeof(err));
+    ASSERT_TRUE(mv2 != NULL && strcmp(mv2->provider, "google-vertex") == 0 && strcmp(mv2->id, "gemini-2.5-pro") == 0, "vertex-pro alias resolves");
+
+    ASSERT_TRUE(!pi_vertex_adc_available(), "no ADC file yet");
+
+    /* 2) config_default INI fallback for project ID */
+    char cfg_path[640];
+    snprintf(cfg_path, sizeof(cfg_path), "%s/config_default", gcloud_cfg_dir);
+    const char *ini = "[core]\nproject = ini-demo-proj\n";
+    ASSERT_TRUE(pi_write_file(cfg_path, ini, strlen(ini)), "write config_default");
+    char *p_ini = pi_vertex_resolve_project();
+    ASSERT_STREQ(p_ini, "ini-demo-proj", "project resolved from gcloud config_default");
+    free(p_ini);
+
+    /* 3) ADC JSON detection & quota_project_id precedence */
+    char adc_path[640];
+    snprintf(adc_path, sizeof(adc_path), "%s/.config/gcloud/application_default_credentials.json", dir);
+    const char *adc_json = "{\"type\":\"authorized_user\",\"quota_project_id\":\"adc-quota-proj\"}";
+    ASSERT_TRUE(pi_write_file(adc_path, adc_json, strlen(adc_json)), "write ADC json");
+    ASSERT_TRUE(pi_vertex_adc_available(), "ADC file detected");
+    ASSERT_TRUE(pi_model_has_auth(mv1, NULL), "pi_model_has_auth true with ADC file");
+    char *p_adc = pi_vertex_resolve_project();
+    ASSERT_STREQ(p_adc, "adc-quota-proj", "project resolved from ADC quota_project_id");
+    free(p_adc);
+
+    /* 4) Env var takes highest priority */
+    setenv("GOOGLE_CLOUD_PROJECT", "env-proj", 1);
+    char *p_env = pi_vertex_resolve_project();
+    ASSERT_STREQ(p_env, "env-proj", "GOOGLE_CLOUD_PROJECT overrides ADC JSON");
+    free(p_env);
+
+    /* 5) Mock gcloud print-access-token + in-memory cache */
+    char count_file[640];
+    snprintf(count_file, sizeof(count_file), "%s/calls.txt", dir);
+    char mock_gc[640];
+    snprintf(mock_gc, sizeof(mock_gc), "%s/mock_gcloud.sh", dir);
+    StrBuf script; sb_init(&script);
+    sb_printf(&script,
+        "#!/bin/sh\n"
+        "echo call >> '%s'\n"
+        "if [ \"$1 $2 $3\" = \"auth application-default print-access-token\" ]; then\n"
+        "  echo 'tok_vertex_test_123'\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n", count_file);
+    ASSERT_TRUE(pi_write_file(mock_gc, script.data, script.len), "write mock_gcloud.sh");
+    sb_free(&script);
+    ASSERT_TRUE(chmod(mock_gc, 0755) == 0, "chmod mock_gcloud.sh");
+    setenv("PI_GCLOUD_BIN", mock_gc, 1);
+
+    StrBuf terr; sb_init(&terr);
+    char *t1 = pi_vertex_fetch_access_token(&terr);
+    char *t2 = pi_vertex_fetch_access_token(&terr);
+    ASSERT_STREQ(t1, "tok_vertex_test_123", "fetched mock Vertex ADC token");
+    ASSERT_STREQ(t2, "tok_vertex_test_123", "cached Vertex ADC token matches");
+    free(t1); free(t2);
+    char *calls1 = pi_read_file(count_file, NULL);
+    ASSERT_TRUE(calls1 != NULL && strcmp(calls1, "call\n") == 0, "gcloud invoked only once while cached");
+    free(calls1);
+
+    pi_vertex_clear_token_cache();
+    char *t3 = pi_vertex_fetch_access_token(&terr);
+    ASSERT_STREQ(t3, "tok_vertex_test_123", "re-fetched after cache clear");
+    free(t3);
+    char *calls2 = pi_read_file(count_file, NULL);
+    ASSERT_TRUE(calls2 != NULL && strcmp(calls2, "call\ncall\n") == 0, "gcloud invoked again after clear");
+    free(calls2);
+    sb_free(&terr);
+    pi_vertex_clear_token_cache();
+
+    /* Restore env & cleanup */
+    if (old_home) setenv("HOME", old_home, 1); else unsetenv("HOME");
+    if (old_gac) setenv("GOOGLE_APPLICATION_CREDENTIALS", old_gac, 1); else unsetenv("GOOGLE_APPLICATION_CREDENTIALS");
+    if (old_proj) setenv("GOOGLE_CLOUD_PROJECT", old_proj, 1); else unsetenv("GOOGLE_CLOUD_PROJECT");
+    if (old_gc) setenv("PI_GCLOUD_BIN", old_gc, 1); else unsetenv("PI_GCLOUD_BIN");
+    free(old_home); free(old_gac); free(old_proj); free(old_gc);
+    char rmcmd[256];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+    (void)system(rmcmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -1623,6 +1734,7 @@ int main(void) {
     test_wave1_parity();
     test_wave2_parity();
     test_acp_t3code_route();
+    test_google_vertex_adc();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

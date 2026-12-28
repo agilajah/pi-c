@@ -144,6 +144,13 @@ static int run_auth_cmd(int argc, char **argv) {
                 continue;
             }
             PiAuthStatus st = pi_auth_status(provs[i], NULL);
+            if (strcmp(provs[i], "google-vertex") == 0 && st == PI_AUTH_NONE && pi_vertex_adc_available()) {
+                char *proj = pi_vertex_resolve_project();
+                if (proj && proj[0]) printf("  %-16s gcloud ADC (project: %s)\n", provs[i], proj);
+                else printf("  %-16s gcloud ADC\n", provs[i]);
+                free(proj);
+                continue;
+            }
             if (st != PI_AUTH_NONE || pi_oauth_supports_provider(provs[i])) {
                 printf("  %-16s %s%s\n", provs[i], pi_auth_status_label(st),
                     pi_oauth_supports_provider(provs[i]) ? " (supports OAuth)" : "");
@@ -156,6 +163,7 @@ static int run_auth_cmd(int argc, char **argv) {
         const char *cp = argv[3];
         if (strcmp(cp, "antigravity") == 0 || strcmp(cp, "agy") == 0) cp = "agy-acp";
         else if (strcmp(cp, "gemini-cli") == 0) cp = "gemini-acp";
+        else if (strcmp(cp, "vertex") == 0) cp = "google-vertex";
         if (pi_acp_is_provider(cp)) {
             if (pi_acp_cli_available(cp, NULL, 0)) {
                 printf("%s: configured (official CLI via ACP)\n", cp);
@@ -164,12 +172,19 @@ static int run_auth_cmd(int argc, char **argv) {
             printf("%s: not installed\n", cp);
             return 1;
         }
-        PiAuthStatus st = pi_auth_status(argv[3], NULL);
+        PiAuthStatus st = pi_auth_status(cp, NULL);
+        if (st == PI_AUTH_NONE && strcmp(cp, "google-vertex") == 0 && pi_vertex_adc_available()) {
+            char *proj = pi_vertex_resolve_project();
+            if (proj && proj[0]) printf("%s: configured (gcloud ADC, project: %s)\n", cp, proj);
+            else printf("%s: configured (gcloud ADC)\n", cp);
+            free(proj);
+            return 0;
+        }
         if (st == PI_AUTH_NONE) {
-            printf("%s: not configured\n", argv[3]);
+            printf("%s: not configured\n", cp);
             return 1;
         }
-        printf("%s: configured (%s)\n", argv[3], pi_auth_status_label(st));
+        printf("%s: configured (%s)\n", cp, pi_auth_status_label(st));
         return 0;
     }
     if (strcmp(sub, "print-bearer-token") == 0) {
@@ -183,15 +198,30 @@ static int run_auth_cmd(int argc, char **argv) {
             pi_settings_load(&st);
             prov = st.default_provider[0] ? st.default_provider : "anthropic";
         }
+        if (strcmp(prov, "vertex") == 0) prov = "google-vertex";
         PiCredential cred;
-        if (!pi_auth_get_credential(prov, NULL, &cred) || !cred.token || !cred.token[0]) {
+        if (pi_auth_get_credential(prov, NULL, &cred) && cred.token && cred.token[0]) {
+            puts(cred.token);
             pi_cred_free(&cred);
-            fprintf(stderr, "error: no credential configured for '%s'\n", prov);
+            return 0;
+        }
+        pi_cred_free(&cred);
+        if (strcmp(prov, "google-vertex") == 0) {
+            StrBuf err; sb_init(&err);
+            char *tok = pi_vertex_fetch_access_token(&err);
+            if (tok && tok[0]) {
+                puts(tok);
+                free(tok);
+                sb_free(&err);
+                return 0;
+            }
+            fprintf(stderr, "error: %s\n", err.data && err.len ? err.data : "failed to fetch Vertex ADC token");
+            free(tok);
+            sb_free(&err);
             return 1;
         }
-        puts(cred.token);
-        pi_cred_free(&cred);
-        return 0;
+        fprintf(stderr, "error: no credential configured for '%s'\n", prov);
+        return 1;
     }
     if (strcmp(sub, "logout") == 0) {
         if (argc < 4) { fprintf(stderr, "Usage: pi auth logout <provider>\n"); return 1; }
@@ -204,11 +234,15 @@ static int run_auth_cmd(int argc, char **argv) {
         const char *prov = argv[3];
         if (strcmp(prov, "antigravity") == 0 || strcmp(prov, "agy") == 0) prov = "agy-acp";
         else if (strcmp(prov, "gemini-cli") == 0) prov = "gemini-acp";
+        else if (strcmp(prov, "vertex") == 0) prov = "google-vertex";
         if (pi_acp_is_provider(prov)) {
             return pi_acp_run_login(prov);
         }
         bool force_key = false;
         for (int i = 4; i < argc; i++) if (strcmp(argv[i], "--api-key") == 0) force_key = true;
+        if (!force_key && strcmp(prov, "google-vertex") == 0) {
+            return pi_vertex_run_login();
+        }
         if (!force_key && pi_oauth_supports_provider(prov)) {
             PiOAuthCallbacks cbs = {
                 .on_status = cli_oauth_status,

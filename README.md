@@ -145,7 +145,7 @@ QuickJS is initialized lazily only when `codemode` or a `.js` extension is used 
 - **Ban-safe Google integration (T3 Code / ACP route)**: `pi-c` does **not** run unofficial Google consumer OAuth flows or extract personal tokens. Instead, it connects over standard JSON-RPC 2.0 **Agent Client Protocol (ACP)** stdio directly to Google's official, unmodified CLIs:
   - `agy-acp` (aliases `agy`, `antigravity`): spawns `agy acp --stdio` (sign in officially with `pi-c auth login agy-acp` / `agy acp --login`)
   - `gemini-acp` (alias `gemini-cli`): spawns `gemini --acp` (uses official Gemini CLI auth)
-  - For direct HTTP API calls, use official API keys (`GEMINI_API_KEY` / `GOOGLE_API_KEY` for `google`, or `google-vertex`).
+  - For direct HTTP API calls, use official API keys (`GEMINI_API_KEY` / `GOOGLE_API_KEY` for `google`), or **`google-vertex`** (auto-fetches fresh `gcloud` ADC tokens & detects your active GCP project from env, ADC JSON, or `gcloud` config; sign in via `/login google-vertex` or `pi-c auth login google-vertex`).
 - **API keys**: stored as `{ "type": "api_key", "key": "..." }` (including `!command` shell lookup), or read from standard env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, etc.).
 
 ## Features

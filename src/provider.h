@@ -190,4 +190,12 @@ bool pi_provider_stream(
     StrBuf *err_buf
 );
 
+/* Google Vertex AI (gcloud ADC) helpers */
+bool pi_vertex_gcloud_available(void);
+bool pi_vertex_adc_available(void);
+char *pi_vertex_resolve_project(void);
+char *pi_vertex_fetch_access_token(StrBuf *err_buf);
+void pi_vertex_clear_token_cache(void);
+int pi_vertex_run_login(void);
+
 #endif /* PI_PROVIDER_H */
