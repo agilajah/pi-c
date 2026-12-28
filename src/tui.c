@@ -1,4 +1,5 @@
 #include "tui.h"
+#include "acp.h"
 #include "context.h"
 #include "json.h"
 #include "keybindings.h"
@@ -1131,7 +1132,7 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
             "Sign in with an API key"
         };
         const char *hints[2] = {
-            "ChatGPT Codex, GitHub Copilot, Kimi Code, Claude Pro/Max",
+            "Antigravity (agy), ChatGPT Codex, Copilot, Kimi, Claude",
             "Anthropic, OpenAI, Google, OpenRouter, DeepSeek, ..."
         };
         for (int i = 0; i < 2; i++) {
@@ -1166,6 +1167,33 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
             sb_reset(&ln); pi_append_padded_line(&ln, row.data, bg, w, 2);
             pi_screen_push_line(sc, ln.data);
             sb_free(&row);
+        }
+        {
+            static const char *const kIds[2] = { "agy-acp", "gemini-acp" };
+            static const char *const kLabels[2] = {
+                "Google Antigravity (Official CLI)",
+                "Google Gemini CLI (Official CLI)"
+            };
+            static const char *const kHints[2] = {
+                "agy acp --login (ACP)",
+                "gemini (ACP)"
+            };
+            for (int j = 0; j < 2; j++) {
+                int idx = (int)oc + j;
+                const char *bg = (idx == ts->modal_sel) ? PI_BG_SEL : PI_BG_MODAL;
+                bool avail = pi_acp_cli_available(kIds[j], NULL, 0);
+                StrBuf row; sb_init(&row);
+                sb_printf(&row, "%s%s%s %-33s %s%-22s %s%s",
+                    avail ? PI_FG_CYAN : PI_FG_DIM,
+                    avail ? "✓" : "○",
+                    bg, kLabels[j],
+                    PI_FG_DIM, kHints[j],
+                    avail ? PI_FG_CYAN : PI_FG_DIM,
+                    avail ? "CLI ready" : "not installed");
+                sb_reset(&ln); pi_append_padded_line(&ln, row.data, bg, w, 2);
+                pi_screen_push_line(sc, ln.data);
+                sb_free(&row);
+            }
         }
         *show_cur_out = false;
     } else if (ts->modal == MODAL_OAUTH_FLOW) {
@@ -1425,7 +1453,7 @@ static int modal_height(const TuiState *ts) {
         case MODAL_LOGIN_OAUTH: {
             size_t oc = 0;
             (void)pi_oauth_providers(&oc);
-            return 1 + (int)oc;
+            return 1 + (int)oc + 2;
         }
         case MODAL_OAUTH_FLOW: return 2 + (ts->oauth_url[0] ? 1 : 0) + (ts->oauth_code[0] ? 1 : 0);
         case MODAL_LOGIN_PROVIDER:
@@ -1946,6 +1974,41 @@ static bool oauth_cb_manual(const char *prompt, char *out_buf, size_t cap, void 
     }
 }
 
+static void run_acp_login_from_tui(TuiState *ts, const char *provider) {
+    const char *prov = provider;
+    if (strcmp(prov, "antigravity") == 0 || strcmp(prov, "agy") == 0) prov = "agy-acp";
+    else if (strcmp(prov, "gemini-cli") == 0) prov = "gemini-acp";
+
+    ts->modal = MODAL_NONE;
+    if (!pi_acp_cli_available(prov, NULL, 0)) {
+        set_toast(ts, "Official CLI not installed — install 'agy' or 'gemini' first");
+        return;
+    }
+
+    pi_screen_leave(&ts->sc);
+    fflush(stdout);
+    int rc = pi_acp_run_login(prov);
+    if ((rc != 0 || strcmp(prov, "gemini-acp") == 0) && isatty(STDIN_FILENO)) {
+        printf("\nPress Enter to return to pi-c...");
+        fflush(stdout);
+        char tmp[64];
+        (void)fgets(tmp, sizeof(tmp), stdin);
+    }
+    pi_acp_close(&ts->ag->acp);
+    (void)pi_screen_enter(&ts->sc);
+    pi_screen_refresh_size(&ts->sc);
+
+    if (strcmp(prov, "gemini-acp") == 0) {
+        set_toast(ts, "Official Gemini CLI instructions shown");
+    } else if (rc == 0) {
+        set_toast(ts, "Signed in via official Antigravity CLI (agy)");
+    } else {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "CLI login exited with code %d", rc);
+        set_toast(ts, msg);
+    }
+}
+
 static void start_oauth_login_modal(TuiState *ts, const char *provider) {
     snprintf(ts->modal_provider, sizeof(ts->modal_provider), "%s", provider);
     ts->oauth_status[0] = '\0';
@@ -2105,10 +2168,16 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
     } else if (ts->modal == MODAL_LOGIN_OAUTH) {
         size_t oc = 0;
         const PiOAuthProviderInfo *ops = pi_oauth_providers(&oc);
+        int total = (int)oc + 2;
         if (ev.kind == KEY_UP && ts->modal_sel > 0) ts->modal_sel--;
-        else if (ev.kind == KEY_DOWN && ts->modal_sel + 1 < (int)oc) ts->modal_sel++;
-        else if (ev.kind == KEY_ENTER && ts->modal_sel >= 0 && (size_t)ts->modal_sel < oc) {
-            start_oauth_login_modal(ts, ops[ts->modal_sel].id);
+        else if (ev.kind == KEY_DOWN && ts->modal_sel + 1 < total) ts->modal_sel++;
+        else if (ev.kind == KEY_ENTER && ts->modal_sel >= 0 && ts->modal_sel < total) {
+            if ((size_t)ts->modal_sel < oc) {
+                start_oauth_login_modal(ts, ops[ts->modal_sel].id);
+            } else {
+                const char *acp_prov = (ts->modal_sel == (int)oc) ? "agy-acp" : "gemini-acp";
+                run_acp_login_from_tui(ts, acp_prov);
+            }
         }
     } else if (ts->modal == MODAL_LOGIN_PROVIDER || ts->modal == MODAL_LOGOUT) {
         size_t pcount = 0;
@@ -2123,6 +2192,8 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
                 snprintf(msg, sizeof(msg), "Removed stored key for %s", p);
                 set_toast(ts, msg);
                 ts->modal = MODAL_NONE;
+            } else if (pi_acp_is_provider(p)) {
+                run_acp_login_from_tui(ts, p);
             } else {
                 open_login_key_modal(ts, p);
             }
@@ -2390,7 +2461,7 @@ static void run_slash_command(TuiState *ts, const char *line) {
         if (args[0]) {
             if (strcmp(args, "agy-acp") == 0 || strcmp(args, "antigravity") == 0 || strcmp(args, "agy") == 0 ||
                 strcmp(args, "gemini-acp") == 0 || strcmp(args, "gemini-cli") == 0) {
-                set_toast(ts, "Run `pi auth login agy-acp` (or `agy acp --login` / `gemini`) in your terminal");
+                run_acp_login_from_tui(ts, args);
             } else if (pi_oauth_supports_provider(args)) start_oauth_login_modal(ts, args);
             else open_login_key_modal(ts, args);
         } else {
