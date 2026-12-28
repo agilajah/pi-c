@@ -4,9 +4,9 @@ ifeq ($(origin CC),default)
 CC := $(FTLC)
 endif
 
-CORE_SRCS := src/str.c src/json.c src/http.c src/settings.c src/sigv4.c src/ecdsa_p256.c src/oauth.c src/screen.c src/theme.c src/keybindings.c src/templates.c src/packages.c src/provider.c src/tools.c src/ext.c \
+CORE_SRCS := src/str.c src/json.c src/http.c src/settings.c src/sigv4.c src/acp.c src/oauth.c src/screen.c src/theme.c src/keybindings.c src/templates.c src/packages.c src/provider.c src/tools.c src/ext.c \
              src/session.c src/context.c src/codemode.c src/mcp.c src/goal.c src/subagent.c src/agent.c src/rebuild.c src/tui.c src/modes.c src/main.c
-TEST_SRCS := src/str.c src/json.c src/http.c src/settings.c src/sigv4.c src/ecdsa_p256.c src/oauth.c src/screen.c src/theme.c src/keybindings.c src/templates.c src/packages.c src/provider.c src/tools.c src/ext.c \
+TEST_SRCS := src/str.c src/json.c src/http.c src/settings.c src/sigv4.c src/acp.c src/oauth.c src/screen.c src/theme.c src/keybindings.c src/templates.c src/packages.c src/provider.c src/tools.c src/ext.c \
              src/session.c src/context.c src/codemode.c src/mcp.c src/goal.c src/subagent.c src/agent.c src/rebuild.c tests/test_main.c
 EXT_SRCS := $(wildcard ext/*.c)
 QJS_SRC := vendor/quickjs/quickjs-amalgam.c

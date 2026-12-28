@@ -43,17 +43,6 @@ bool http_post_form(
     StrBuf *err_buf
 );
 
-bool http_post_form_ex(
-    const char *url,
-    const char **headers,
-    const char *form_body,
-    StrBuf *resp_buf,
-    StrBuf *resp_headers_out,
-    volatile sig_atomic_t *abort_flag,
-    int *out_status,
-    StrBuf *err_buf
-);
-
 bool http_get_json(
     const char *url,
     const char **headers,

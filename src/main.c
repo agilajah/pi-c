@@ -1,3 +1,4 @@
+#include "acp.h"
 #include "agent.h"
 #include "context.h"
 #include "modes.h"
@@ -95,7 +96,7 @@ static char *read_piped_stdin(void) {
 
 static int list_models_cmd(const char *filter) {
     size_t count = 0;
-    const PiModelInfo *models = pi_model_catalog(&count);
+    const PiModelInfo *models = pi_provider_list_all(&count);
     for (size_t i = 0; i < count; i++) {
         if (filter && filter[0] &&
             !pi_icontains(models[i].id, filter) &&
@@ -137,6 +138,11 @@ static int run_auth_cmd(int argc, char **argv) {
         const char *const *provs = pi_provider_names(&n);
         printf("Provider authentication (auth.json + env):\n");
         for (size_t i = 0; i < n; i++) {
+            if (pi_acp_is_provider(provs[i])) {
+                bool avail = pi_acp_cli_available(provs[i], NULL, 0);
+                printf("  %-16s %s\n", provs[i], avail ? "official CLI (ACP)" : "not installed (official CLI)");
+                continue;
+            }
             PiAuthStatus st = pi_auth_status(provs[i], NULL);
             if (st != PI_AUTH_NONE || pi_oauth_supports_provider(provs[i])) {
                 printf("  %-16s %s%s\n", provs[i], pi_auth_status_label(st),
@@ -147,6 +153,17 @@ static int run_auth_cmd(int argc, char **argv) {
     }
     if (strcmp(sub, "check") == 0) {
         if (argc < 4) { fprintf(stderr, "Usage: pi auth check <provider>\n"); return 1; }
+        const char *cp = argv[3];
+        if (strcmp(cp, "antigravity") == 0 || strcmp(cp, "agy") == 0) cp = "agy-acp";
+        else if (strcmp(cp, "gemini-cli") == 0) cp = "gemini-acp";
+        if (pi_acp_is_provider(cp)) {
+            if (pi_acp_cli_available(cp, NULL, 0)) {
+                printf("%s: configured (official CLI via ACP)\n", cp);
+                return 0;
+            }
+            printf("%s: not installed\n", cp);
+            return 1;
+        }
         PiAuthStatus st = pi_auth_status(argv[3], NULL);
         if (st == PI_AUTH_NONE) {
             printf("%s: not configured\n", argv[3]);
@@ -185,6 +202,11 @@ static int run_auth_cmd(int argc, char **argv) {
     if (strcmp(sub, "login") == 0) {
         if (argc < 4) { fprintf(stderr, "Usage: pi auth login <provider> [--api-key]\n"); return 1; }
         const char *prov = argv[3];
+        if (strcmp(prov, "antigravity") == 0 || strcmp(prov, "agy") == 0) prov = "agy-acp";
+        else if (strcmp(prov, "gemini-cli") == 0) prov = "gemini-acp";
+        if (pi_acp_is_provider(prov)) {
+            return pi_acp_run_login(prov);
+        }
         bool force_key = false;
         for (int i = 4; i < argc; i++) if (strcmp(argv[i], "--api-key") == 0) force_key = true;
         if (!force_key && pi_oauth_supports_provider(prov)) {

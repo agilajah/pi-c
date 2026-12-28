@@ -686,8 +686,6 @@
     { "github-copilot", "o3-mini", "copilot-o3-mini", PI_WIRE_OPENAI, 200000, 32768, true, 0, 0, "https://api.individual.githubcopilot.com" },
     { "kimi-coding", "kimi-for-coding", "kimi-code", PI_WIRE_OPENAI, 256000, 16384, true, 0, 0, "https://api.kimi.com/coding/v1" },
     { "kimi-coding", "kimi-k2.5", NULL, PI_WIRE_OPENAI, 256000, 16384, true, 0, 0, "https://api.kimi.com/coding/v1" },
-    { "google-ai-ultra", "gemini-2.5-pro", "ultra-pro", PI_WIRE_GOOGLE, 1048576, 65536, true, 0, 0, "https://generativelanguage.googleapis.com" },
-    { "google-ai-ultra", "gemini-2.5-flash", "ultra-flash", PI_WIRE_GOOGLE, 1048576, 65536, true, 0, 0, "https://generativelanguage.googleapis.com" },
     { "opencode-go", "default", "opencode-go", PI_WIRE_OPENAI, 128000, 16384, false, 0, 0, "https://api.opencode.ai/v1" },
     { "ollama", "qwen3-coder:30b", "qwen3-coder", PI_WIRE_OPENAI, 65536, 8192, true, 0, 0, "http://127.0.0.1:11434/v1" },
     { "ollama", "qwen2.5-coder:7b", "local", PI_WIRE_OPENAI, 32768, 8192, false, 0, 0, "http://127.0.0.1:11434/v1" },

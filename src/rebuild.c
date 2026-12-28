@@ -252,7 +252,7 @@ bool pi_rebuild_self(const PiRebuildOptions *opts, StrBuf *log_out) {
     sb_init(&def_flag); sb_printf(&def_flag, "-DPI_SRC_DIR=\"%s\"", src_dir);
 
     const char *core_files[] = {
-        "str.c", "json.c", "http.c", "settings.c", "sigv4.c", "ecdsa_p256.c", "oauth.c", "screen.c", "theme.c", "keybindings.c", "templates.c", "packages.c", "provider.c", "tools.c", "ext.c",
+        "str.c", "json.c", "http.c", "settings.c", "sigv4.c", "acp.c", "oauth.c", "screen.c", "theme.c", "keybindings.c", "templates.c", "packages.c", "provider.c", "tools.c", "ext.c",
         "session.c", "context.c", "codemode.c", "mcp.c", "goal.c", "subagent.c", "agent.c", "rebuild.c", "tui.c", "modes.c", "main.c", NULL
     };
 

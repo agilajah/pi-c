@@ -527,7 +527,6 @@ static bool run_curl_request(
     bool sse_mode,
     HttpSseCallback sse_cb,
     StrBuf *resp_buf,
-    StrBuf *resp_headers_out,
     void *userdata,
     volatile sig_atomic_t *abort_flag,
     int *out_status,
@@ -557,7 +556,7 @@ static bool run_native_http_request(
     char host_hdr[280];
     const char *path = NULL;
     if (!parse_http_url(url, host, sizeof(host), port, sizeof(port), host_hdr, sizeof(host_hdr), &path)) {
-        return run_curl_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, NULL, userdata, abort_flag, out_status, err_buf);
+        return run_curl_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, userdata, abort_flag, out_status, err_buf);
     }
 
     if (out_status) *out_status = 0;
@@ -717,7 +716,7 @@ static bool run_native_http_request(
         http_status == 307 || http_status == 308) {
         close(fd);
         sb_free(&hdr_buf);
-        return run_curl_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, NULL, userdata, abort_flag, out_status, err_buf);
+        return run_curl_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, userdata, abort_flag, out_status, err_buf);
     }
 
     bool keep_alive = (is_http11 && !conn_close) || (!is_http11 && conn_keepalive);
@@ -835,7 +834,6 @@ static bool run_curl_request(
     bool sse_mode,
     HttpSseCallback sse_cb,
     StrBuf *resp_buf,
-    StrBuf *resp_headers_out,
     void *userdata,
     volatile sig_atomic_t *abort_flag,
     int *out_status,
@@ -1037,12 +1035,6 @@ static bool run_curl_request(
     int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
     int http_status = parse_http_status_from_headers(hdr_path);
     if (out_status) *out_status = http_status;
-    if (resp_headers_out) {
-        size_t hlen = 0;
-        char *hraw = pi_read_file(hdr_path, &hlen);
-        if (hraw && hlen > 0) sb_putn(resp_headers_out, hraw, hlen);
-        free(hraw);
-    }
 
     unlink(cfg_path);
     unlink(hdr_path);
@@ -1089,7 +1081,7 @@ bool http_post_sse(
     if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
         return run_native_http_request("POST", url, headers, body, true, sse_cb, NULL, userdata, abort_flag, out_status, err_buf);
     }
-    return run_curl_request("POST", url, headers, body, true, sse_cb, NULL, NULL, userdata, abort_flag, out_status, err_buf);
+    return run_curl_request("POST", url, headers, body, true, sse_cb, NULL, userdata, abort_flag, out_status, err_buf);
 }
 
 bool http_post_json(
@@ -1104,23 +1096,7 @@ bool http_post_json(
     if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
         return run_native_http_request("POST", url, headers, body, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
     }
-    return run_curl_request("POST", url, headers, body, false, NULL, resp_buf, NULL, NULL, abort_flag, out_status, err_buf);
-}
-
-bool http_post_form_ex(
-    const char *url,
-    const char **headers,
-    const char *form_body,
-    StrBuf *resp_buf,
-    StrBuf *resp_headers_out,
-    volatile sig_atomic_t *abort_flag,
-    int *out_status,
-    StrBuf *err_buf
-) {
-    if (url && ascii_strncasecmp(url, "http://", 7) == 0 && !resp_headers_out) {
-        return run_native_http_request("POST", url, headers, form_body, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
-    }
-    return run_curl_request("POST", url, headers, form_body, false, NULL, resp_buf, resp_headers_out, NULL, abort_flag, out_status, err_buf);
+    return run_curl_request("POST", url, headers, body, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
 }
 
 bool http_post_form(
@@ -1132,7 +1108,10 @@ bool http_post_form(
     int *out_status,
     StrBuf *err_buf
 ) {
-    return http_post_form_ex(url, headers, form_body, resp_buf, NULL, abort_flag, out_status, err_buf);
+    if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
+        return run_native_http_request("POST", url, headers, form_body, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
+    }
+    return run_curl_request("POST", url, headers, form_body, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
 }
 
 bool http_get_json(
@@ -1146,5 +1125,5 @@ bool http_get_json(
     if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
         return run_native_http_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
     }
-    return run_curl_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, NULL, abort_flag, out_status, err_buf);
+    return run_curl_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
 }

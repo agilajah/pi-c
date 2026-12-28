@@ -439,6 +439,7 @@ void pi_agent_init(
     pi_goal_init(&ag->goal, ag->cwd);
     pi_goal_load(&ag->goal);
     pi_subagent_log_init(&ag->subagent_log);
+    pi_acp_init(&ag->acp);
     pi_ext_runtime_init(&ag->ext, ag->cwd, interactive);
     if (model) {
         ag->ext.ctx.model = model->id;
@@ -469,6 +470,7 @@ void pi_agent_free(PiAgent *ag) {
     pi_mcp_free(&ag->mcp);
     pi_goal_free(&ag->goal);
     pi_subagent_log_free(&ag->subagent_log);
+    pi_acp_close(&ag->acp);
     pi_ext_runtime_free(&ag->ext);
     memset(ag, 0, sizeof(*ag));
 }
@@ -478,6 +480,9 @@ bool pi_agent_set_model(PiAgent *ag, const char *provider_opt, const char *model
     PiThinkingLevel tl = ag->thinking;
     const PiModelInfo *m = pi_resolve_model(provider_opt, model_opt, api_key_override, &tl, &custom, err_buf, err_cap);
     if (!m) return false;
+    if (ag->acp.connected && (m->wire != PI_WIRE_ACP || !ag->acp.provider || strcmp(ag->acp.provider, m->provider) != 0)) {
+        pi_acp_close(&ag->acp);
+    }
     if (m == &custom) {
         ag->custom_model = custom;
         ag->model = &ag->custom_model;
@@ -558,6 +563,66 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     pi_session_append_msg(&ag->session, &umsg, NULL);
     pi_msg_free(&umsg);
     sb_free(&full_prompt);
+
+    if (ag->model->wire == PI_WIRE_ACP) {
+        StrBuf call_err;
+        sb_init(&call_err);
+        if (!pi_acp_connect(&ag->acp, ag->model->provider, ag->cwd, ag->mode_name, !ag->require_approve, &call_err)) {
+            if (err_buf) sb_puts(err_buf, call_err.data);
+            if (events && events->on_error) events->on_error(call_err.data, events->userdata);
+            sb_free(&call_err);
+            return false;
+        }
+        (void)pi_acp_set_model(&ag->acp, ag->model->id, NULL);
+        if (events && events->on_turn_start) events->on_turn_start(1, events->userdata);
+
+        StrBuf turn_text;
+        sb_init(&turn_text);
+        PiUsage usage = {0};
+        char *stop_reason = NULL;
+        PiAcpCallbacks acbs = {
+            .on_text_delta = events ? events->on_text_delta : NULL,
+            .on_thinking_delta = events ? events->on_thinking_delta : NULL,
+            .on_tool_start = events ? events->on_tool_start : NULL,
+            .on_tool_end = events ? events->on_tool_end : NULL,
+            .on_turn_end = events ? events->on_turn_end : NULL,
+            .on_error = events ? events->on_error : NULL,
+            .userdata = events ? events->userdata : NULL
+        };
+        bool aok = pi_acp_prompt(
+            &ag->acp,
+            user_prompt ? user_prompt : "",
+            ag->mode_name,
+            ag->require_approve,
+            &acbs,
+            &ag->abort_flag,
+            &turn_text,
+            &usage,
+            &stop_reason,
+            &call_err
+        );
+        if (!aok) {
+            if (err_buf) sb_puts(err_buf, call_err.data);
+            sb_free(&call_err);
+            sb_free(&turn_text);
+            free(stop_reason);
+            return false;
+        }
+        sb_free(&call_err);
+        free(stop_reason);
+
+        PiMessage amsg;
+        pi_msg_init(&amsg, PI_ROLE_ASSISTANT);
+        if (turn_text.len > 0) pi_msg_add_text(&amsg, turn_text.data);
+        pi_session_append_msg(&ag->session, &amsg, &usage);
+        pi_msg_free(&amsg);
+
+        if (final_text_out) sb_puts(final_text_out, turn_text.data ? turn_text.data : "");
+        pi_ext_fire_assistant_done(&ag->ext, turn_text.data ? turn_text.data : "");
+        pi_js_ext_fire_assistant_done(&ag->js_ext, turn_text.data ? turn_text.data : "");
+        sb_free(&turn_text);
+        return true;
+    }
 
     bool ok = true;
     for (int turn = 1; turn <= ag->max_turns; turn++) {
@@ -792,7 +857,8 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
 
     /* Attempt AI-powered compaction first when credentials are available. */
     bool used_ai = false;
-    if (ag->model && ((ag->api_key && ag->api_key[0]) || ag->model->wire == PI_WIRE_OPENAI)) {
+    if (ag->model && ag->model->wire != PI_WIRE_ACP &&
+        ((ag->api_key && ag->api_key[0]) || ag->model->wire == PI_WIRE_OPENAI)) {
         StrBuf transcript;
         sb_init(&transcript);
         for (size_t i = 0; i < ag->session.msg_count && transcript.len < 24576; i++) {

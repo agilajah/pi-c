@@ -1,6 +1,6 @@
+#include "acp.h"
 #include "agent.h"
 #include "context.h"
-#include "ecdsa_p256.h"
 #include "json.h"
 #include "keybindings.h"
 #include "oauth.h"
@@ -1373,113 +1373,238 @@ static void test_wave2_parity(void) {
     (void)system(cmd);
 }
 
-static void test_google_ai_ultra_dpop(void) {
-    /* 1) Pure-C P-256 ECDSA keygen, RFC 6979 determinism, sign & verify */
+typedef struct AcpTestTrace {
+    StrBuf think;
+    StrBuf text;
+    StrBuf tool_start_name;
+    StrBuf tool_end_res;
+    int turn_starts;
+    int turn_ends;
+    int errors;
+    int in_tok;
+    int out_tok;
+} AcpTestTrace;
+
+static void tr_turn_start(int turn, void *ud) { (void)turn; ((AcpTestTrace *)ud)->turn_starts++; }
+static void tr_think(const char *d, void *ud) { sb_puts(&((AcpTestTrace *)ud)->think, d); }
+static void tr_text(const char *d, void *ud) { sb_puts(&((AcpTestTrace *)ud)->text, d); }
+static void tr_tstart(const char *id, const char *name, const char *args, void *ud) {
+    (void)id; (void)args;
+    sb_puts(&((AcpTestTrace *)ud)->tool_start_name, name ? name : "");
+}
+static void tr_tend(const char *id, const char *name, const char *res, bool err, int64_t ms, void *ud) {
+    (void)id; (void)name; (void)err; (void)ms;
+    sb_puts(&((AcpTestTrace *)ud)->tool_end_res, res ? res : "");
+}
+static void tr_tend_turn(const PiUsage *u, const char *stop, void *ud) {
+    (void)stop;
+    AcpTestTrace *t = (AcpTestTrace *)ud;
+    t->turn_ends++;
+    if (u) { t->in_tok = u->input_tokens; t->out_tok = u->output_tokens; }
+}
+static void tr_err(const char *m, void *ud) { (void)m; ((AcpTestTrace *)ud)->errors++; }
+
+static void test_acp_t3code_route(void) {
+    /* 1) Direct Google consumer OAuth is completely removed */
+    ASSERT_TRUE(!pi_oauth_supports_provider("google-ai-ultra"), "google-ai-ultra direct OAuth removed");
+    ASSERT_TRUE(!pi_oauth_supports_provider("google"), "google direct OAuth removed");
+
+    /* 2) Official ACP providers & aliases resolve with PI_WIRE_ACP */
     {
-        uint8_t priv[32], pub_x[32], pub_y[32];
-        ASSERT_TRUE(pi_p256_keygen(priv, pub_x, pub_y), "P-256 keygen succeeds");
-        uint8_t pub_x2[32], pub_y2[32];
-        ASSERT_TRUE(pi_p256_pubkey(priv, pub_x2, pub_y2), "P-256 pubkey derives");
-        ASSERT_TRUE(memcmp(pub_x, pub_x2, 32) == 0 && memcmp(pub_y, pub_y2, 32) == 0, "P-256 pubkey matches");
-
-        uint8_t hash[32];
-        pi_sha256((const uint8_t *)"pi-c dpop test vector", 21, hash);
-        uint8_t sig1[64], sig2[64];
-        ASSERT_TRUE(pi_p256_sign_hash(priv, hash, sig1), "P-256 sign 1 succeeds");
-        ASSERT_TRUE(pi_p256_sign_hash(priv, hash, sig2), "P-256 sign 2 succeeds");
-        ASSERT_TRUE(memcmp(sig1, sig2, 64) == 0, "P-256 RFC 6979 deterministic signature");
-        ASSERT_TRUE(pi_p256_verify_hash(pub_x, pub_y, hash, sig1), "P-256 verify valid sig");
-
-        hash[0] ^= 0x01;
-        ASSERT_TRUE(!pi_p256_verify_hash(pub_x, pub_y, hash, sig1), "P-256 rejects modified hash");
-        hash[0] ^= 0x01;
-        sig1[63] ^= 0x01;
-        ASSERT_TRUE(!pi_p256_verify_hash(pub_x, pub_y, hash, sig1), "P-256 rejects tampered signature");
+        PiModelInfo custom;
+        PiThinkingLevel tl = PI_THINK_OFF;
+        char err[128] = {0};
+        const PiModelInfo *m1 = pi_resolve_model("agy-acp", "default", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(m1 != NULL && m1->wire == PI_WIRE_ACP && strcmp(m1->provider, "agy-acp") == 0, "agy-acp/default resolves");
+        const PiModelInfo *m2 = pi_resolve_model(NULL, "agy", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(m2 != NULL && m2->wire == PI_WIRE_ACP && strcmp(m2->provider, "agy-acp") == 0, "agy alias resolves");
+        const PiModelInfo *m3 = pi_resolve_model("antigravity", "gemini-4-neon", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(m3 != NULL && m3->wire == PI_WIRE_ACP && strcmp(m3->provider, "agy-acp") == 0 && strcmp(m3->id, "gemini-4-neon") == 0, "antigravity alias resolves");
+        const PiModelInfo *m4 = pi_resolve_model("gemini-acp", "default", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(m4 != NULL && m4->wire == PI_WIRE_ACP && strcmp(m4->provider, "gemini-acp") == 0, "gemini-acp/default resolves");
+        const PiModelInfo *m5 = pi_resolve_model("gemini-cli", "gemini-2.5-pro", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(m5 != NULL && m5->wire == PI_WIRE_ACP && strcmp(m5->provider, "gemini-acp") == 0, "gemini-cli alias resolves");
     }
 
-    /* 2) RFC 9449 DPoP ES256 proof JWT structure & verifiable signature */
+    /* 3) Permission option picker handles both standard ACP and Gemini CLI IDs */
     {
-        uint8_t priv[32], pub_x[32], pub_y[32];
-        ASSERT_TRUE(pi_p256_keygen(priv, pub_x, pub_y), "DPoP keygen");
-        char *jx = pi_base64url_encode(pub_x, 32);
-        char *jy = pi_base64url_encode(pub_y, 32);
-        char *jd = pi_base64url_encode(priv, 32);
-        char *jwt = pi_oauth_create_dpop_proof(jx, jy, jd, "POST", "https://oauth2.googleapis.com/token", "jti_test", "nonce_42", 1700000000);
-        ASSERT_TRUE(jwt != NULL, "DPoP proof JWT generated");
-        char *d1 = strchr(jwt, '.');
-        char *d2 = d1 ? strchr(d1 + 1, '.') : NULL;
-        ASSERT_TRUE(d1 != NULL && d2 != NULL, "DPoP JWT has 3 dot-separated parts");
+        char jerr[128];
+        JsonVal *opts1 = json_parse(
+            "[{\"optionId\":\"reject_once\",\"kind\":\"reject_once\"},"
+            "{\"optionId\":\"allow_once\",\"kind\":\"allow_once\"}]", jerr, sizeof(jerr));
+        char *a1 = pi_acp_pick_permission_option(opts1, true);
+        char *d1 = pi_acp_pick_permission_option(opts1, false);
+        ASSERT_STREQ(a1, "allow_once", "picks allow_once");
+        ASSERT_STREQ(d1, "reject_once", "picks reject_once");
+        free(a1); free(d1);
+        json_free(opts1);
 
-        size_t slen = 0;
-        uint8_t *sig = pi_base64url_decode(d2 + 1, &slen);
-        ASSERT_TRUE(sig != NULL && slen == 64, "DPoP ES256 sig is raw 64-byte R||S");
-        uint8_t digest[32];
-        pi_sha256((const uint8_t *)jwt, (size_t)(d2 - jwt), digest);
-        ASSERT_TRUE(pi_p256_verify_hash(pub_x, pub_y, digest, sig), "DPoP JWT signature verifies with embedded P-256 key");
-        free(sig);
+        JsonVal *opts2 = json_parse(
+            "[{\"optionId\":\"cancel\",\"name\":\"Cancel\"},"
+            "{\"optionId\":\"proceed_once\",\"name\":\"Proceed once\"}]", jerr, sizeof(jerr));
+        char *a2 = pi_acp_pick_permission_option(opts2, true);
+        char *d2 = pi_acp_pick_permission_option(opts2, false);
+        ASSERT_STREQ(a2, "proceed_once", "picks gemini-cli proceed_once");
+        ASSERT_STREQ(d2, "cancel", "picks gemini-cli cancel");
+        free(a2); free(d2);
+        json_free(opts2);
+    }
 
-        /* Verify auth.json dpopKey + dpopNonce persistence round-trip */
-        char tmp[] = "/tmp/pi_dpop_XXXXXX";
+    /* 4) ACP session/update event dispatch */
+    {
+        AcpTestTrace tr;
+        memset(&tr, 0, sizeof(tr));
+        sb_init(&tr.think); sb_init(&tr.text); sb_init(&tr.tool_start_name); sb_init(&tr.tool_end_res);
+        PiAcpCallbacks cbs = {
+            .on_text_delta = tr_text,
+            .on_thinking_delta = tr_think,
+            .on_tool_start = tr_tstart,
+            .on_tool_end = tr_tend,
+            .on_turn_end = tr_tend_turn,
+            .on_error = tr_err,
+            .userdata = &tr
+        };
+        char jerr[128];
+        const char *events[] = {
+            "{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hmm\"}}",
+            "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc1\",\"title\":\"read_file\",\"kind\":\"read\",\"status\":\"in_progress\",\"rawInput\":{\"path\":\"x.c\"}}",
+            "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc1\",\"title\":\"read_file\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"text\":\"file body\"}}]}",
+            "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"DONE\"}}"
+        };
+        StrBuf acc; sb_init(&acc);
+        for (int i = 0; i < 4; i++) {
+            JsonVal *u = json_parse(events[i], jerr, sizeof(jerr));
+            ASSERT_TRUE(u != NULL, "parse update json");
+            pi_acp_dispatch_update(u, &cbs, &acc);
+            json_free(u);
+        }
+        ASSERT_STREQ(tr.think.data, "hmm", "ACP thought chunk dispatched");
+        ASSERT_STREQ(tr.tool_start_name.data, "read_file", "ACP tool_call start dispatched");
+        ASSERT_STREQ(tr.tool_end_res.data, "file body", "ACP tool_call_update end dispatched");
+        ASSERT_STREQ(tr.text.data, "DONE", "ACP message chunk dispatched");
+        ASSERT_STREQ(acc.data, "DONE", "ACP text accumulated");
+        sb_free(&acc); sb_free(&tr.think); sb_free(&tr.text); sb_free(&tr.tool_start_name); sb_free(&tr.tool_end_res);
+    }
+
+    /* 5) Hermetic end-to-end ACP mock server via POSIX /bin/sh (2 turns + session reuse + permission reply) */
+    {
+        char tmp[] = "/tmp/pi_acp_XXXXXX";
         char *dir = mkdtemp(tmp);
-        pi_settings_set_agent_dir(dir);
-        ASSERT_TRUE(pi_auth_set_oauth_dpop("google-ai-ultra", "acc_tok", "ref_tok", pi_epoch_ms() + 3600000, jx, jy, jd, "nonce_42"),
-            "pi_auth_set_oauth_dpop saves credential");
-        PiCredential cred;
-        ASSERT_TRUE(pi_auth_get_credential("google-ai-ultra", NULL, &cred), "load saved DPoP credential");
-        ASSERT_STREQ(cred.dpop_x, jx, "dpop_x persisted");
-        ASSERT_STREQ(cred.dpop_y, jy, "dpop_y persisted");
-        ASSERT_STREQ(cred.dpop_d, jd, "dpop_d persisted");
-        ASSERT_STREQ(cred.dpop_nonce, "nonce_42", "dpop_nonce persisted");
-        pi_cred_free(&cred);
-        pi_settings_set_agent_dir(NULL);
-        char cmd[256];
-        snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
-        (void)system(cmd);
+        ASSERT_TRUE(dir != NULL, "mkdtemp for ACP mock");
+        char mock_path[512];
+        snprintf(mock_path, sizeof(mock_path), "%s/mock_agy.sh", dir);
+        const char *script =
+            "#!/bin/sh\n"
+            "turn=0\n"
+            "while IFS= read -r line; do\n"
+            "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n"
+            "  case \"$line\" in\n"
+            "    *'\"method\":\"initialize\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"mock-agy\",\"version\":\"1.0\"}}}\\n' \"$id\"\n"
+            "      ;;\n"
+            "    *'\"method\":\"session/new\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"sess_mock_1\"}}\\n' \"$id\"\n"
+            "      ;;\n"
+            "    *'\"method\":\"session/set_model\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\"\n"
+            "      ;;\n"
+            "    *'\"method\":\"session/prompt\"'*)\n"
+            "      turn=$((turn+1))\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_mock_1\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"thinking\"}}}}\\n'\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess_mock_1\",\"kind\":\"read\",\"options\":[{\"optionId\":\"reject_once\",\"kind\":\"reject_once\"},{\"optionId\":\"allow_once\",\"kind\":\"allow_once\"}]}}\\n'\n"
+            "      IFS= read -r perm_reply\n"
+            "      case \"$perm_reply\" in\n"
+            "        *'\"optionId\":\"allow_once\"'*)\n"
+            "          printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_mock_1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"ls\",\"kind\":\"read\",\"status\":\"completed\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}}\\n'\n"
+            "          printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_mock_1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ACP_REPLY_%d\"}}}}\\n' \"$turn\"\n"
+            "          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":12,\"outputTokens\":7}}}\\n' \"$id\"\n"
+            "          ;;\n"
+            "        *)\n"
+            "          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32001,\"message\":\"permission reply missing allow_once\"}}\\n' \"$id\"\n"
+            "          ;;\n"
+            "      esac\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n";
+        ASSERT_TRUE(pi_write_file(mock_path, script, strlen(script)), "write mock_agy.sh");
+        ASSERT_TRUE(chmod(mock_path, 0755) == 0, "chmod mock_agy.sh");
 
-        free(jwt); free(jx); free(jy); free(jd);
-    }
+        setenv("PI_AGY_ACP_BIN", mock_path, 1);
+        ASSERT_TRUE(pi_acp_cli_available("agy-acp", NULL, 0), "pi_acp_cli_available sees PI_AGY_ACP_BIN");
 
-    /* 3) Google Interactions API endpoint, request serialization, and SSE stream */
-    {
-        PiModelInfo um = { "google-ai-ultra", "gemini-helium", "helium", PI_WIRE_GOOGLE_INTERACTIONS, 1048576, 65536, true, 0.0, 0.0, "https://generativelanguage.googleapis.com/v1beta" };
-        StrBuf url; sb_init(&url);
-        pi_provider_build_endpoint(&um, um.default_base_url, &url);
-        ASSERT_STREQ(url.data, "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
-            "google-ai-ultra endpoint URL");
-        sb_free(&url);
+        PiModelInfo custom;
+        PiThinkingLevel tl = PI_THINK_OFF;
+        char errbuf[128] = {0};
+        const PiModelInfo *m = pi_resolve_model("agy-acp", "gemini-4-neon", NULL, &tl, &custom, errbuf, sizeof(errbuf));
+        ASSERT_TRUE(m != NULL && m->wire == PI_WIRE_ACP, "resolved agy-acp/gemini-4-neon");
+        ASSERT_TRUE(pi_model_has_auth(m, NULL), "pi_model_has_auth true for available ACP CLI");
 
-        PiMessage msgs[2];
-        pi_msg_init(&msgs[0], PI_ROLE_USER); pi_msg_add_text(&msgs[0], "hi ultra");
-        pi_msg_init(&msgs[1], PI_ROLE_ASSISTANT); pi_msg_add_tool_call(&msgs[1], "fc_1", "read", "{\"path\":\"a.c\"}");
-        StrBuf req; sb_init(&req);
-        pi_build_request_json(&um, "sys", msgs, 2, NULL, 0, PI_THINK_MEDIUM, &req);
-        ASSERT_TRUE(strstr(req.data, "\"store\":false") &&
-                    strstr(req.data, "\"user_input\"") &&
-                    strstr(req.data, "\"skip_thought_signature_validator\"") &&
-                    strstr(req.data, "\"function_call\"") &&
-                    strstr(req.data, "\"thinking_level\":\"medium\""),
-            "Google Interactions request JSON shape");
-        sb_free(&req);
-        pi_msg_free(&msgs[0]); pi_msg_free(&msgs[1]);
+        PiAgent ag;
+        pi_agent_init(&ag, dir, m, NULL, PI_THINK_OFF, false, false);
 
-        PiStreamAccumulator acc;
-        pi_stream_acc_init(&acc, PI_WIRE_GOOGLE_INTERACTIONS, NULL);
-        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}");
-        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"Plan...\"}}}");
-        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}");
-        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"ULTRA_OK\"}}");
-        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"c9\",\"name\":\"ls\"}}");
-        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}}");
-        pi_stream_acc_feed_sse(&acc, NULL, "{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_action\",\"usage\":{\"total_input_tokens\":100,\"total_cached_tokens\":20,\"total_output_tokens\":15,\"total_thought_tokens\":5}}}");
-        pi_stream_acc_finalize(&acc, &um);
-        ASSERT_TRUE(acc.assistant_msg.block_count == 3, "Interactions SSE decodes thought + text + function_call");
-        ASSERT_STREQ(acc.assistant_msg.blocks[0].text, "Plan...", "Interactions thought_summary decoded");
-        ASSERT_STREQ(acc.assistant_msg.blocks[1].text, "ULTRA_OK", "Interactions text delta decoded");
-        ASSERT_STREQ(acc.assistant_msg.blocks[2].name, "ls", "Interactions function_call decoded");
-        ASSERT_STREQ(acc.stop_reason, "tool_use", "Interactions requires_action -> tool_use");
-        ASSERT_TRUE(acc.usage.input_tokens == 80 && acc.usage.cache_read_tokens == 20 && acc.usage.output_tokens == 20,
-            "Interactions usage totals computed");
-        pi_stream_acc_free(&acc);
+        AcpTestTrace tr;
+        memset(&tr, 0, sizeof(tr));
+        sb_init(&tr.think); sb_init(&tr.text); sb_init(&tr.tool_start_name); sb_init(&tr.tool_end_res);
+        PiAgentEvents ev = {
+            .on_turn_start = tr_turn_start,
+            .on_text_delta = tr_text,
+            .on_thinking_delta = tr_think,
+            .on_tool_start = tr_tstart,
+            .on_tool_end = tr_tend,
+            .on_turn_end = tr_tend_turn,
+            .on_error = tr_err,
+            .userdata = &tr
+        };
+        StrBuf out1, e1; sb_init(&out1); sb_init(&e1);
+        ASSERT_TRUE(pi_agent_prompt(&ag, "hello turn 1", &ev, &out1, &e1), "ACP turn 1 succeeded");
+        ASSERT_STREQ(out1.data, "ACP_REPLY_1", "ACP turn 1 reply matches");
+        ASSERT_STREQ(tr.think.data, "thinking", "ACP turn 1 thinking streamed");
+        ASSERT_STREQ(tr.tool_start_name.data, "ls", "ACP turn 1 tool call streamed");
+        ASSERT_TRUE(tr.in_tok == 12 && tr.out_tok == 7, "ACP turn 1 usage captured");
+        pid_t pid1 = ag.acp.pid;
+
+        StrBuf out2, e2; sb_init(&out2); sb_init(&e2);
+        ASSERT_TRUE(pi_agent_prompt(&ag, "hello turn 2", &ev, &out2, &e2), "ACP turn 2 succeeded");
+        ASSERT_STREQ(out2.data, "ACP_REPLY_2", "ACP turn 2 reused live session");
+        ASSERT_TRUE(ag.acp.pid == pid1, "ACP process reused across turns");
+        ASSERT_TRUE(ag.session.msg_count == 4, "ACP session stores user+assistant for both turns");
+
+        sb_free(&out1); sb_free(&e1); sb_free(&out2); sb_free(&e2);
+        sb_free(&tr.think); sb_free(&tr.text); sb_free(&tr.tool_start_name); sb_free(&tr.tool_end_res);
+        pi_agent_free(&ag);
+
+        /* 6) Auth-required (-32000) maps to actionable `agy acp --login` error */
+        char auth_mock[512];
+        snprintf(auth_mock, sizeof(auth_mock), "%s/mock_unauth.sh", dir);
+        const char *unauth_script =
+            "#!/bin/sh\n"
+            "while IFS= read -r line; do\n"
+            "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n"
+            "  case \"$line\" in\n"
+            "    *'\"method\":\"initialize\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"mock-agy\",\"version\":\"1.0\"}}}\\n' \"$id\"\n"
+            "      ;;\n"
+            "    *'\"method\":\"session/new\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}\\n' \"$id\"\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n";
+        ASSERT_TRUE(pi_write_file(auth_mock, unauth_script, strlen(unauth_script)), "write mock_unauth.sh");
+        ASSERT_TRUE(chmod(auth_mock, 0755) == 0, "chmod mock_unauth.sh");
+        setenv("PI_AGY_ACP_BIN", auth_mock, 1);
+
+        PiAgent ag2;
+        pi_agent_init(&ag2, dir, m, NULL, PI_THINK_OFF, false, false);
+        StrBuf out3, e3; sb_init(&out3); sb_init(&e3);
+        ASSERT_TRUE(!pi_agent_prompt(&ag2, "hi", NULL, &out3, &e3), "unauthenticated agy-acp fails cleanly");
+        ASSERT_TRUE(strstr(e3.data, "agy acp --login") != NULL, "helpful agy acp --login hint returned");
+        sb_free(&out3); sb_free(&e3);
+        pi_agent_free(&ag2);
+
+        unsetenv("PI_AGY_ACP_BIN");
+        char rmcmd[256];
+        snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+        (void)system(rmcmd);
     }
 }
 
@@ -1497,7 +1622,7 @@ int main(void) {
     test_daily_driver_upgrades();
     test_wave1_parity();
     test_wave2_parity();
-    test_google_ai_ultra_dpop();
+    test_acp_t3code_route();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

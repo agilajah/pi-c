@@ -1628,7 +1628,10 @@ static void render_frame(TuiState *ts) {
         ts->ag->model ? ts->ag->model->id : "-",
         pi_thinking_name(ts->ag->thinking),
         PI_RST);
-    if (!has_key) {
+    if (ts->ag->model && ts->ag->model->wire == PI_WIRE_ACP) {
+        if (has_key) sb_printf(&right2, " %s[ACP]%s", PI_FG_CYAN, PI_RST);
+        else sb_printf(&right2, " %s[CLI not installed]%s", PI_FG_AMBER, PI_RST);
+    } else if (!has_key) {
         sb_printf(&right2, " %s[no key · /login]%s", PI_FG_AMBER, PI_RST);
     }
 
@@ -2071,7 +2074,9 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
                     set_toast(ts, msg);
                 }
                 if (!pi_model_has_auth(pick, NULL)) {
-                    if (pi_oauth_supports_provider(pick->provider)) {
+                    if (pick->wire == PI_WIRE_ACP) {
+                        set_toast(ts, "Install official CLI ('agy' or 'gemini') to use ACP");
+                    } else if (pi_oauth_supports_provider(pick->provider)) {
                         ts->modal = MODAL_LOGIN_METHOD;
                         ts->modal_sel = 0;
                     } else {
@@ -2383,7 +2388,10 @@ static void run_slash_command(TuiState *ts, const char *line) {
         sb_free(&tlist);
     } else if (strcmp(copy, "login") == 0) {
         if (args[0]) {
-            if (pi_oauth_supports_provider(args)) start_oauth_login_modal(ts, args);
+            if (strcmp(args, "agy-acp") == 0 || strcmp(args, "antigravity") == 0 || strcmp(args, "agy") == 0 ||
+                strcmp(args, "gemini-acp") == 0 || strcmp(args, "gemini-cli") == 0) {
+                set_toast(ts, "Run `pi auth login agy-acp` (or `agy acp --login` / `gemini`) in your terminal");
+            } else if (pi_oauth_supports_provider(args)) start_oauth_login_modal(ts, args);
             else open_login_key_modal(ts, args);
         } else {
             ts->modal = MODAL_LOGIN_METHOD;

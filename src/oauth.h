@@ -42,15 +42,5 @@ uint8_t *pi_base64url_decode(const char *s, size_t *out_len);
 void pi_oauth_parse_callback_input(const char *input, char **code_out, char **state_out);
 char *pi_oauth_extract_copilot_base_url(const char *token);
 char *pi_oauth_extract_jwt_account_id(const char *jwt);
-char *pi_oauth_create_dpop_proof(
-    const char *jwk_x,
-    const char *jwk_y,
-    const char *jwk_d,
-    const char *htm,
-    const char *htu,
-    const char *jti,
-    const char *nonce,
-    int64_t iat_sec
-);
 
 #endif /* PI_OAUTH_H */

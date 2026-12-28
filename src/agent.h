@@ -1,6 +1,7 @@
 #ifndef PI_AGENT_H
 #define PI_AGENT_H
 
+#include "acp.h"
 #include "codemode.h"
 #include "goal.h"
 #include "mcp.h"
@@ -38,6 +39,7 @@ typedef struct PiAgent {
     PiMcpManager mcp;
     PiGoalState goal;
     PiSubagentLog subagent_log;
+    PiAcpClient acp;
     char *system_prompt;
     char *system_prompt_override;
     char **append_system_prompts;
