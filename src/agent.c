@@ -343,6 +343,64 @@ static char *cm_tool_bridge(const char *tool_name, const char *args_json, void *
     return res;
 }
 
+void pi_agent_reset_tool_filters(PiAgent *ag) {
+    if (!ag) return;
+    free_str_arr(ag->tool_allow, ag->tool_allow_count);
+    ag->tool_allow = NULL;
+    ag->tool_allow_count = 0;
+    free_str_arr(ag->tool_exclude, ag->tool_exclude_count);
+    ag->tool_exclude = NULL;
+    ag->tool_exclude_count = 0;
+    ag->no_tools = false;
+    ag->no_builtin_tools = false;
+}
+
+void pi_agent_set_system_prompt(PiAgent *ag, const char *override_prompt, const char *append_prompt) {
+    if (!ag) return;
+    if (override_prompt) {
+        free(ag->system_prompt_override);
+        ag->system_prompt_override = override_prompt[0] ? pi_strdup(override_prompt) : NULL;
+    }
+    if (append_prompt) {
+        free_str_arr(ag->append_system_prompts, ag->append_system_prompt_count);
+        ag->append_system_prompts = NULL;
+        ag->append_system_prompt_count = 0;
+        if (append_prompt[0]) push_str_arr(&ag->append_system_prompts, &ag->append_system_prompt_count, append_prompt);
+    }
+    pi_agent_refresh_system(ag);
+}
+
+bool pi_agent_set_cwd(PiAgent *ag, const char *new_cwd, char *err_buf, size_t err_cap) {
+    if (!ag || !new_cwd || !new_cwd[0]) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "missing cwd path");
+        return false;
+    }
+    if (!pi_is_dir(new_cwd)) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "directory does not exist: %s", new_cwd);
+        return false;
+    }
+    free(ag->cwd);
+    ag->cwd = pi_strdup(new_cwd);
+    free(ag->session.cwd);
+    ag->session.cwd = pi_strdup(new_cwd);
+    ag->ext.ctx.cwd = ag->cwd;
+    pi_acp_close(&ag->acp);
+    pi_agent_refresh_system(ag);
+    return true;
+}
+
+static bool agent_confirm_tool(PiAgent *ag, const char *name, const char *args_json) {
+    if (!ag || !ag->require_approve || !is_mutating_tool_name(name) || !ag->ext.ctx.confirm) {
+        return true;
+    }
+    StrBuf q; sb_init(&q);
+    sb_printf(&q, "Allow %s with %s?", name, args_json ? args_json : "{}");
+    if (q.len > 400) { q.data[400] = '\0'; q.len = 400; sb_puts(&q, "..."); }
+    bool ok = ag->ext.ctx.confirm("Tool Approval", q.data, ag->ext.ctx.host_ctx);
+    sb_free(&q);
+    return ok;
+}
+
 char *pi_agent_exec_tool(PiAgent *ag, const char *name, const char *args_json, bool *is_error) {
     if (!ag || !name) {
         if (is_error) *is_error = true;
@@ -354,16 +412,9 @@ char *pi_agent_exec_tool(PiAgent *ag, const char *name, const char *args_json, b
         sb_printf(&msg, "tool '%s' is disabled by current mode (%s) or tool filter", name, ag->mode_name[0] ? ag->mode_name : "default");
         return sb_take(&msg);
     }
-    if (ag->require_approve && is_mutating_tool_name(name) && ag->ext.ctx.confirm) {
-        StrBuf q; sb_init(&q);
-        sb_printf(&q, "Allow %s with %s?", name, args_json ? args_json : "{}");
-        if (q.len > 140) { q.data[140] = '\0'; q.len = 140; sb_puts(&q, "..."); }
-        bool ok = ag->ext.ctx.confirm("Tool Approval", q.data, ag->ext.ctx.host_ctx);
-        sb_free(&q);
-        if (!ok) {
-            if (is_error) *is_error = true;
-            return pi_strdup("tool call denied by user");
-        }
+    if (!agent_confirm_tool(ag, name, args_json)) {
+        if (is_error) *is_error = true;
+        return pi_strdup("tool call denied by user");
     }
     if (strcmp(name, "codemode") == 0) {
         size_t tcount = 0;
@@ -524,6 +575,41 @@ static void bridge_done(const PiUsage *usage, const char *stop_reason, void *ud)
     if (b->ev && b->ev->on_turn_end) b->ev->on_turn_end(usage, stop_reason, b->ev->userdata);
 }
 
+typedef struct AcpEventBridgeCtx {
+    PiAgent *ag;
+    const PiAgentEvents *ev;
+} AcpEventBridgeCtx;
+
+static void acp_ev_text(const char *d, void *ud) {
+    AcpEventBridgeCtx *b = (AcpEventBridgeCtx *)ud;
+    if (b->ev && b->ev->on_text_delta) b->ev->on_text_delta(d, b->ev->userdata);
+}
+static void acp_ev_think(const char *d, void *ud) {
+    AcpEventBridgeCtx *b = (AcpEventBridgeCtx *)ud;
+    if (b->ev && b->ev->on_thinking_delta) b->ev->on_thinking_delta(d, b->ev->userdata);
+}
+static void acp_ev_tstart(const char *id, const char *name, const char *args, void *ud) {
+    AcpEventBridgeCtx *b = (AcpEventBridgeCtx *)ud;
+    if (b->ev && b->ev->on_tool_start) b->ev->on_tool_start(id, name, args, b->ev->userdata);
+}
+static void acp_ev_tend(const char *id, const char *name, const char *res, bool err, int64_t ms, void *ud) {
+    AcpEventBridgeCtx *b = (AcpEventBridgeCtx *)ud;
+    if (b->ev && b->ev->on_tool_end) b->ev->on_tool_end(id, name, res, err, ms, b->ev->userdata);
+}
+static void acp_ev_turn_end(const PiUsage *u, const char *stop, void *ud) {
+    AcpEventBridgeCtx *b = (AcpEventBridgeCtx *)ud;
+    if (b->ev && b->ev->on_turn_end) b->ev->on_turn_end(u, stop, b->ev->userdata);
+}
+static void acp_ev_error(const char *m, void *ud) {
+    AcpEventBridgeCtx *b = (AcpEventBridgeCtx *)ud;
+    if (b->ev && b->ev->on_error) b->ev->on_error(m, b->ev->userdata);
+}
+static bool acp_confirm_bridge(const char *title, const char *question, void *ud) {
+    AcpEventBridgeCtx *b = (AcpEventBridgeCtx *)ud;
+    if (!b || !b->ag || !b->ag->ext.ctx.confirm) return false;
+    return b->ag->ext.ctx.confirm(title, question, b->ag->ext.ctx.host_ctx);
+}
+
 bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *events, StrBuf *final_text_out, StrBuf *err_buf) {
     if (!ag || !ag->model) {
         if (err_buf) sb_puts(err_buf, "no model configured");
@@ -556,6 +642,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     }
     sb_free(&injected);
 
+    size_t msg_count_before = ag->session.msg_count;
     PiMessage umsg;
     pi_msg_init(&umsg, PI_ROLE_USER);
     pi_msg_add_text(&umsg, full_prompt.data);
@@ -567,6 +654,10 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         StrBuf call_err;
         sb_init(&call_err);
         if (!pi_acp_connect(&ag->acp, ag->model->provider, ag->cwd, ag->mode_name, !ag->require_approve, &call_err)) {
+            if (ag->session.msg_count > msg_count_before) {
+                pi_msg_free(&ag->session.messages[ag->session.msg_count - 1]);
+                ag->session.msg_count--;
+            }
             if (err_buf) sb_puts(err_buf, call_err.data);
             if (events && events->on_error) events->on_error(call_err.data, events->userdata);
             sb_free(&call_err);
@@ -580,14 +671,16 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         sb_init(&turn_text);
         PiUsage usage = {0};
         char *stop_reason = NULL;
+        AcpEventBridgeCtx abctx = { .ag = ag, .ev = events };
         PiAcpCallbacks acbs = {
-            .on_text_delta = events ? events->on_text_delta : NULL,
-            .on_thinking_delta = events ? events->on_thinking_delta : NULL,
-            .on_tool_start = events ? events->on_tool_start : NULL,
-            .on_tool_end = events ? events->on_tool_end : NULL,
-            .on_turn_end = events ? events->on_turn_end : NULL,
-            .on_error = events ? events->on_error : NULL,
-            .userdata = events ? events->userdata : NULL
+            .on_text_delta = acp_ev_text,
+            .on_thinking_delta = acp_ev_think,
+            .on_tool_start = acp_ev_tstart,
+            .on_tool_end = acp_ev_tend,
+            .on_turn_end = acp_ev_turn_end,
+            .on_error = acp_ev_error,
+            .on_confirm = ag->require_approve ? acp_confirm_bridge : NULL,
+            .userdata = &abctx
         };
         bool aok = pi_acp_prompt(
             &ag->acp,
@@ -676,6 +769,10 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         pi_tools_free_defs(tool_defs);
 
         if (!ok) {
+            if (turn == 1 && ag->session.msg_count > msg_count_before) {
+                pi_msg_free(&ag->session.messages[ag->session.msg_count - 1]);
+                ag->session.msg_count--;
+            }
             if (err_buf) sb_puts(err_buf, call_err.data);
             if (events && events->on_error) events->on_error(call_err.data, events->userdata);
             sb_free(&call_err);
@@ -745,6 +842,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                         } else if (!pi_agent_tool_allowed(ag, bk->name)) {
                             free(t_block);
                             blocked_res[k] = pi_strdup("tool disabled by current mode or tool filter");
+                        } else if (!agent_confirm_tool(ag, bk->name, bk->args_json)) {
+                            free(t_block);
+                            blocked_res[k] = pi_strdup("tool call denied by user");
                         } else {
                             free(t_block);
                             job_map[k] = (int)runnable;
@@ -843,6 +943,19 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         pi_session_append_msg(&ag->session, &tmsg, NULL);
         pi_msg_free(&tmsg);
         pi_msg_free(&amsg);
+
+        /* Drain any mid-turn steer message queued via RPC */
+        if (ag->drain_steer) {
+            char *steer_msg = ag->drain_steer(ag->steer_userdata);
+            if (steer_msg && steer_msg[0]) {
+                PiMessage sm;
+                pi_msg_init(&sm, PI_ROLE_USER);
+                pi_msg_add_text(&sm, steer_msg);
+                pi_session_append_msg(&ag->session, &sm, NULL);
+                pi_msg_free(&sm);
+            }
+            free(steer_msg);
+        }
     }
 
     return ok;

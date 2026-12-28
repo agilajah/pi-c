@@ -247,6 +247,7 @@ static bool read_next_line(PiAcpClient *c, int timeout_ms, StrBuf *line_out, boo
         }
 
         int pr = poll(pfds, (nfds_t)nfds, wait_ms);
+        pi_fire_poll_tick();
         if (pr < 0) {
             if (errno == EINTR) continue;
             if (eof_out) *eof_out = true;
@@ -485,7 +486,8 @@ static void handle_server_request(
     const JsonVal *req,
     const char *method,
     const char *mode_name,
-    bool require_approve
+    bool require_approve,
+    const PiAcpCallbacks *cbs
 ) {
     const JsonVal *idv = json_obj_get(req, "id");
     const JsonVal *params = json_obj_get(req, "params");
@@ -494,14 +496,30 @@ static void handle_server_request(
     if (strcmp(method, "session/request_permission") == 0) {
         const JsonVal *options = params ? json_obj_get(params, "options") : NULL;
         const char *tkind = params ? json_get_str(params, "kind", NULL) : NULL;
+        const char *title = params ? json_get_str(params, "title", NULL) : NULL;
         if (!tkind && params) {
             const JsonVal *tc = json_obj_get(params, "toolCall");
-            if (tc) tkind = json_get_str(tc, "kind", NULL);
+            if (tc) {
+                tkind = json_get_str(tc, "kind", NULL);
+                if (!title) title = json_get_str(tc, "title", NULL);
+            }
         }
         bool ro_mode = mode_name && (strcmp(mode_name, "plan") == 0 || strcmp(mode_name, "review") == 0);
         bool allow = true;
-        if (require_approve) allow = false;
-        if (ro_mode && is_mutating_acp_kind(tkind)) allow = false;
+        if (ro_mode && is_mutating_acp_kind(tkind)) {
+            allow = false;
+        } else if (require_approve) {
+            if (cbs && cbs->on_confirm) {
+                StrBuf q; sb_init(&q);
+                sb_printf(&q, "Allow ACP tool '%s' (%s)?",
+                    (title && title[0]) ? title : "tool",
+                    (tkind && tkind[0]) ? tkind : "other");
+                allow = cbs->on_confirm("Tool Approval", q.data, cbs->userdata);
+                sb_free(&q);
+            } else {
+                allow = false;
+            }
+        }
 
         char *opt_id = pi_acp_pick_permission_option(options, allow);
         sb_puts(&reply, "{\"jsonrpc\":\"2.0\",\"id\":");
@@ -558,7 +576,7 @@ static bool wait_for_rpc_response(
         const char *method = json_get_str(v, "method", NULL);
         const JsonVal *idv = json_obj_get(v, "id");
         if (method && idv) {
-            handle_server_request(c, v, method, NULL, false);
+            handle_server_request(c, v, method, NULL, false, NULL);
             json_free(v);
             continue;
         }
@@ -908,7 +926,7 @@ bool pi_acp_prompt(
 
         /* Case A: Server-to-client request */
         if (method && idv) {
-            handle_server_request(c, v, method, mode_name, require_approve);
+            handle_server_request(c, v, method, mode_name, require_approve, cbs);
             json_free(v);
             continue;
         }

@@ -30,7 +30,7 @@ typedef struct ProviderMeta {
 static const ProviderMeta kProviderMeta[] = {
     { "anthropic",                   "ANTHROPIC_API_KEY",            NULL,                       PI_WIRE_ANTHROPIC, "https://api.anthropic.com",                                                       false },
     { "openai",                      "OPENAI_API_KEY",               NULL,                       PI_WIRE_OPENAI,    "https://api.openai.com/v1",                                                       false },
-    { "openai-codex",                "OPENAI_API_KEY",               NULL,                       PI_WIRE_OPENAI,    "https://api.openai.com/v1",                                                       false },
+    { "openai-codex",                "OPENAI_API_KEY",               NULL,                       PI_WIRE_OPENAI_RESPONSES, "https://chatgpt.com/backend-api",                                          false },
     { "github-copilot",              "COPILOT_GITHUB_TOKEN",         NULL,                       PI_WIRE_OPENAI,    "https://api.individual.githubcopilot.com",                                        false },
     { "kimi-coding",                 "KIMI_API_KEY",                 NULL,                       PI_WIRE_OPENAI,    "https://api.kimi.com/coding/v1",                                                  false },
     { "google",                      "GEMINI_API_KEY",               "GOOGLE_API_KEY",           PI_WIRE_GOOGLE,    "https://generativelanguage.googleapis.com",                                       false },
@@ -820,6 +820,16 @@ void pi_provider_build_endpoint(const PiModelInfo *model, const char *base_url, 
         } else {
             sb_printf(url_out, "%s/v1beta/models/%s:streamGenerateContent?alt=sse", base, model->id);
         }
+    } else if (model->wire == PI_WIRE_OPENAI_RESPONSES) {
+        if (strstr(base, "chatgpt.com/backend-api") != NULL) {
+            if (pi_ends_with(base, "/codex/responses")) sb_puts(url_out, base);
+            else if (pi_ends_with(base, "/codex")) sb_printf(url_out, "%s/responses", base);
+            else sb_printf(url_out, "%s/codex/responses", base);
+        } else if (pi_ends_with(base, "/responses")) {
+            sb_puts(url_out, base);
+        } else {
+            sb_printf(url_out, "%s/responses", base);
+        }
     } else {
         sb_printf(url_out, "%s/chat/completions", base);
     }
@@ -987,6 +997,13 @@ const PiModelInfo *pi_resolve_model(
         return best;
     }
 
+    /* Reject unknown explicit provider unless PI_BASE_URL is configured */
+    if (prov && !getenv("PI_BASE_URL") && find_provider_meta(prov) == NULL) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "unknown provider '%s'", prov);
+        free(prov); free(mod);
+        return NULL;
+    }
+
     /* Allow arbitrary custom model ID when provider is explicit or PI_BASE_URL is set */
     if ((prov || getenv("PI_BASE_URL")) && custom_out) {
         static char custom_prov[64];
@@ -1046,7 +1063,22 @@ static void build_anthropic_request(
     sb_printf(out, ",\"max_tokens\":%d,\"stream\":true", max_tok);
 
     if (budget > 0) {
-        sb_printf(out, ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":%d}", budget);
+        const char *mid = model->id ? model->id : "";
+        bool adaptive = (strstr(mid, "haiku-5") != NULL || strstr(mid, "sonnet-5") != NULL ||
+                         strstr(mid, "opus-5") != NULL || strstr(mid, "-5-") != NULL ||
+                         strstr(mid, "-5.") != NULL ||
+                         strstr(mid, "-4-6") != NULL || strstr(mid, "-4.6") != NULL ||
+                         strstr(mid, "-4-7") != NULL || strstr(mid, "-4.7") != NULL ||
+                         strstr(mid, "-4-8") != NULL || strstr(mid, "-4.8") != NULL ||
+                         pi_icontains(mid, "fable") || pi_icontains(mid, "mythos"));
+        if (adaptive) {
+            const char *effort = (thinking == PI_THINK_MINIMAL || thinking == PI_THINK_LOW) ? "low"
+                               : (thinking == PI_THINK_MEDIUM) ? "medium"
+                               : (thinking == PI_THINK_HIGH) ? "high" : "max";
+            sb_printf(out, ",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"%s\"}", effort);
+        } else {
+            sb_printf(out, ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":%d}", budget);
+        }
     }
     if (system_prompt && system_prompt[0]) {
         sb_puts(out, ",\"system\":[{\"type\":\"text\",\"text\":");
@@ -1505,6 +1537,118 @@ bool pi_bedrock_parse_response(
     return true;
 }
 
+static void build_openai_responses_request(
+    const PiModelInfo *model,
+    const char *system_prompt,
+    const PiMessage *messages,
+    size_t msg_count,
+    const PiToolDef *tools,
+    size_t tool_count,
+    PiThinkingLevel thinking,
+    StrBuf *out
+) {
+    sb_puts(out, "{\"model\":");
+    json_write_escaped(out, model->id);
+    sb_puts(out, ",\"store\":false,\"stream\":true,\"tool_choice\":\"auto\",\"parallel_tool_calls\":true");
+
+    if (system_prompt && system_prompt[0]) {
+        sb_puts(out, ",\"instructions\":");
+        json_write_escaped(out, system_prompt);
+    }
+    if (model->supports_thinking && thinking != PI_THINK_OFF) {
+        const char *eff = (thinking == PI_THINK_MINIMAL || thinking == PI_THINK_LOW) ? "low"
+                        : (thinking == PI_THINK_MEDIUM) ? "medium" : "high";
+        sb_printf(out, ",\"reasoning\":{\"effort\":\"%s\"}", eff);
+    }
+    if (tool_count > 0) {
+        sb_puts(out, ",\"tools\":[");
+        for (size_t i = 0; i < tool_count; i++) {
+            if (i > 0) sb_putc(out, ',');
+            sb_puts(out, "{\"type\":\"function\",\"name\":");
+            json_write_escaped(out, tools[i].name);
+            sb_puts(out, ",\"description\":");
+            json_write_escaped(out, tools[i].description);
+            sb_puts(out, ",\"parameters\":");
+            sb_puts(out, tools[i].parameters_json_schema && tools[i].parameters_json_schema[0]
+                    ? tools[i].parameters_json_schema : "{\"type\":\"object\",\"properties\":{}}");
+            sb_putc(out, '}');
+        }
+        sb_putc(out, ']');
+    }
+
+    sb_puts(out, ",\"input\":[");
+    bool first_item = true;
+    for (size_t i = 0; i < msg_count; i++) {
+        const PiMessage *m = &messages[i];
+        if (m->role == PI_ROLE_USER) {
+            if (!first_item) sb_putc(out, ',');
+            first_item = false;
+            sb_puts(out, "{\"role\":\"user\",\"content\":[");
+            bool first_c = true;
+            for (size_t j = 0; j < m->block_count; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type == PI_BLOCK_TEXT) {
+                    if (!first_c) sb_putc(out, ',');
+                    first_c = false;
+                    sb_puts(out, "{\"type\":\"input_text\",\"text\":");
+                    json_write_escaped(out, b->text ? b->text : "");
+                    sb_putc(out, '}');
+                } else if (b->type == PI_BLOCK_IMAGE && b->text && b->text[0]) {
+                    if (!first_c) sb_putc(out, ',');
+                    first_c = false;
+                    sb_puts(out, "{\"type\":\"input_image\",\"image_url\":\"data:");
+                    sb_puts(out, (b->mime_type && b->mime_type[0]) ? b->mime_type : "image/png");
+                    sb_puts(out, ";base64,");
+                    sb_puts(out, b->text);
+                    sb_puts(out, "\"}");
+                }
+            }
+            sb_puts(out, "]}");
+        } else if (m->role == PI_ROLE_ASSISTANT) {
+            StrBuf txt; sb_init(&txt);
+            for (size_t j = 0; j < m->block_count; j++) {
+                if (m->blocks[j].type == PI_BLOCK_TEXT && m->blocks[j].text) {
+                    sb_puts(&txt, m->blocks[j].text);
+                }
+            }
+            if (txt.len > 0) {
+                if (!first_item) sb_putc(out, ',');
+                first_item = false;
+                sb_puts(out, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":");
+                json_write_escaped(out, txt.data);
+                sb_puts(out, "}]}");
+            }
+            sb_free(&txt);
+            for (size_t j = 0; j < m->block_count; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type != PI_BLOCK_TOOL_CALL) continue;
+                if (!first_item) sb_putc(out, ',');
+                first_item = false;
+                sb_puts(out, "{\"type\":\"function_call\",\"call_id\":");
+                json_write_escaped(out, b->id ? b->id : "call_1");
+                sb_puts(out, ",\"name\":");
+                json_write_escaped(out, b->name ? b->name : "");
+                sb_puts(out, ",\"arguments\":");
+                json_write_escaped(out, b->args_json && b->args_json[0] ? b->args_json : "{}");
+                sb_putc(out, '}');
+            }
+        } else if (m->role == PI_ROLE_TOOL) {
+            for (size_t j = 0; j < m->block_count; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type != PI_BLOCK_TOOL_RESULT) continue;
+                if (!first_item) sb_putc(out, ',');
+                first_item = false;
+                sb_puts(out, "{\"type\":\"function_call_output\",\"call_id\":");
+                json_write_escaped(out, b->id ? b->id : "call_1");
+                sb_puts(out, ",\"output\":");
+                json_write_escaped(out, b->text ? b->text : "");
+                sb_putc(out, '}');
+            }
+        }
+    }
+    sb_puts(out, "]}");
+}
+
 void pi_build_request_json(
     const PiModelInfo *model,
     const char *system_prompt,
@@ -1518,6 +1662,8 @@ void pi_build_request_json(
     sb_reserve(out, msg_count * 128 + 4096);
     if (model->wire == PI_WIRE_BEDROCK) {
         build_bedrock_request(model, system_prompt, messages, msg_count, tools, tool_count, out);
+    } else if (model->wire == PI_WIRE_OPENAI_RESPONSES) {
+        build_openai_responses_request(model, system_prompt, messages, msg_count, tools, tool_count, thinking, out);
     } else if (model->wire == PI_WIRE_ANTHROPIC) {
         build_anthropic_request(model, system_prompt, messages, msg_count, tools, tool_count, thinking, out);
     } else if (model->wire == PI_WIRE_GOOGLE) {
@@ -1829,8 +1975,94 @@ static void feed_google_sse(PiStreamAccumulator *acc, const char *data) {
     json_free(root);
 }
 
+static void feed_openai_responses_sse(PiStreamAccumulator *acc, const char *data) {
+    if (!data || !data[0] || strcmp(data, "[DONE]") == 0) return;
+    char err[128];
+    JsonVal *root = json_parse(data, err, sizeof(err));
+    if (!root) return;
+
+    const char *type = json_get_str(root, "type", "");
+    if (strcmp(type, "error") == 0) {
+        JsonVal *e = json_obj_get(root, "error");
+        const char *msg = e ? json_get_str(e, "message", NULL) : json_get_str(root, "message", NULL);
+        snprintf(acc->err_msg, sizeof(acc->err_msg), "%s", msg && msg[0] ? msg : "OpenAI Responses error");
+    } else if (strcmp(type, "response.failed") == 0) {
+        JsonVal *r = json_obj_get(root, "response");
+        JsonVal *e = r ? json_obj_get(r, "error") : NULL;
+        snprintf(acc->err_msg, sizeof(acc->err_msg), "%s", json_get_str(e, "message", "OpenAI Responses failed"));
+    } else if (strcmp(type, "response.output_text.delta") == 0) {
+        const char *d = json_get_str(root, "delta", "");
+        if (d[0]) {
+            sb_puts(&acc->text_buf, d);
+            if (acc->cbs.on_text_delta) acc->cbs.on_text_delta(d, acc->cbs.userdata);
+        }
+    } else if (strcmp(type, "response.reasoning_summary_text.delta") == 0 ||
+               strcmp(type, "response.reasoning_text.delta") == 0) {
+        const char *d = json_get_str(root, "delta", "");
+        if (d[0]) {
+            sb_puts(&acc->think_buf, d);
+            if (acc->cbs.on_thinking_delta) acc->cbs.on_thinking_delta(d, acc->cbs.userdata);
+        }
+    } else if (strcmp(type, "response.output_item.added") == 0) {
+        int out_idx = (int)json_get_num(root, "output_index", 0);
+        JsonVal *item = json_obj_get(root, "item");
+        if (item && strcmp(json_get_str(item, "type", ""), "function_call") == 0 &&
+            out_idx >= 0 && ensure_anthropic_block(acc, (size_t)out_idx)) {
+            size_t ti = acc->tool_count;
+            if (ensure_acc_tool(acc, ti)) {
+                acc->tool_count++;
+                acc->anthropic_tool_idx[out_idx] = (int)ti;
+                acc->tools[ti].active = true;
+                const char *cid = json_get_str(item, "call_id", NULL);
+                if (!cid || !cid[0]) cid = json_get_str(item, "id", "");
+                free(acc->tools[ti].id);
+                free(acc->tools[ti].name);
+                acc->tools[ti].id = pi_strdup(cid);
+                acc->tools[ti].name = pi_strdup(json_get_str(item, "name", ""));
+                if (acc->cbs.on_tool_call_delta) {
+                    acc->cbs.on_tool_call_delta((int)ti, acc->tools[ti].id, acc->tools[ti].name, "", acc->cbs.userdata);
+                }
+            }
+        }
+    } else if (strcmp(type, "response.function_call_arguments.delta") == 0) {
+        int out_idx = (int)json_get_num(root, "output_index", 0);
+        const char *d = json_get_str(root, "delta", "");
+        if (out_idx >= 0 && (size_t)out_idx < acc->anthropic_block_cap && d[0]) {
+            int ti = acc->anthropic_tool_idx[out_idx];
+            if (ti >= 0 && (size_t)ti < acc->tool_cap) {
+                sb_puts(&acc->tools[ti].args, d);
+                if (acc->cbs.on_tool_call_delta) {
+                    acc->cbs.on_tool_call_delta(ti, acc->tools[ti].id, acc->tools[ti].name, d, acc->cbs.userdata);
+                }
+            }
+        }
+    } else if (strcmp(type, "response.function_call_arguments.done") == 0) {
+        int out_idx = (int)json_get_num(root, "output_index", 0);
+        const char *args = json_get_str(root, "arguments", "");
+        if (out_idx >= 0 && (size_t)out_idx < acc->anthropic_block_cap && args[0]) {
+            int ti = acc->anthropic_tool_idx[out_idx];
+            if (ti >= 0 && (size_t)ti < acc->tool_cap && acc->tools[ti].args.len == 0) {
+                sb_puts(&acc->tools[ti].args, args);
+            }
+        }
+    } else if (strcmp(type, "response.completed") == 0) {
+        JsonVal *r = json_obj_get(root, "response");
+        JsonVal *u = r ? json_obj_get(r, "usage") : NULL;
+        if (u) {
+            acc->usage.input_tokens = (int)json_get_num(u, "input_tokens", 0);
+            acc->usage.output_tokens = (int)json_get_num(u, "output_tokens", 0);
+            JsonVal *det = json_obj_get(u, "input_tokens_details");
+            if (det) acc->usage.cache_read_tokens = (int)json_get_num(det, "cached_tokens", 0);
+        }
+        free(acc->stop_reason);
+        acc->stop_reason = pi_strdup(acc->tool_count > 0 ? "tool_use" : "stop");
+    }
+    json_free(root);
+}
+
 void pi_stream_acc_feed_sse(PiStreamAccumulator *acc, const char *event, const char *data) {
     if (acc->wire == PI_WIRE_ANTHROPIC) feed_anthropic_sse(acc, event, data);
+    else if (acc->wire == PI_WIRE_OPENAI_RESPONSES) feed_openai_responses_sse(acc, data);
     else if (acc->wire == PI_WIRE_GOOGLE) feed_google_sse(acc, data);
     else feed_openai_sse(acc, data);
 }
@@ -1941,6 +2173,9 @@ bool pi_provider_stream(
 
     char *copilot_url = NULL;
     const char *eff_base = base_url;
+    if (strcmp(model->provider, "openai-codex") == 0 && !getenv("PI_BASE_URL")) {
+        eff_base = (cred.type == PI_CRED_OAUTH) ? "https://chatgpt.com/backend-api" : "https://api.openai.com/v1";
+    }
     if (strcmp(model->provider, "github-copilot") == 0 && eff_key) {
         copilot_url = pi_oauth_extract_copilot_base_url(eff_key);
         if (copilot_url) eff_base = copilot_url;
@@ -2210,6 +2445,7 @@ bool pi_provider_stream(
     }
 
 stream_done:
+    if (!ok) acc.done_called = true; /* suppress empty turn_end on HTTP/network error */
     pi_stream_acc_finalize(&acc, model);
 
     if (assistant_out) {

@@ -64,6 +64,8 @@ typedef struct PiAgent {
     int max_turns;
     int depth;
     bool no_mcp;
+    char *(*drain_steer)(void *userdata);
+    void *steer_userdata;
     volatile sig_atomic_t abort_flag;
 } PiAgent;
 
@@ -88,6 +90,9 @@ void pi_agent_add_append_prompt(PiAgent *ag, const char *text);
 void pi_agent_add_extra_skill(PiAgent *ag, const char *path);
 bool pi_agent_tool_allowed(const PiAgent *ag, const char *name);
 bool pi_agent_set_model(PiAgent *ag, const char *provider_opt, const char *model_opt, const char *api_key_override, char *err_buf, size_t err_cap);
+bool pi_agent_set_cwd(PiAgent *ag, const char *new_cwd, char *err_buf, size_t err_cap);
+void pi_agent_reset_tool_filters(PiAgent *ag);
+void pi_agent_set_system_prompt(PiAgent *ag, const char *override_prompt, const char *append_prompt);
 
 /* Build complete tool list (built-ins + C ext + JS ext + MCP + active goal tools) */
 PiToolDef *pi_agent_build_tools(const PiAgent *ag, size_t *out_count);

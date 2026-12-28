@@ -660,20 +660,34 @@ int main(int argc, char **argv) {
 
     if (fork_opt) {
         char *resolved = pi_session_resolve_path(cwd, fork_opt);
-        if (resolved) {
-            pi_session_load(&ag.session, resolved);
+        if (!resolved || !pi_session_load(&ag.session, resolved)) {
+            fprintf(stderr, "error: session not found: %s\n", fork_opt);
             free(resolved);
+            pi_agent_free(&ag);
+            sb_free(&prompt_sb);
+            free(cwd);
+            return 1;
         }
+        free(resolved);
         char ferr[128];
         if (!pi_session_fork(&ag.session, ag.model->id, ferr, sizeof(ferr))) {
             fprintf(stderr, "error: %s\n", ferr);
+            pi_agent_free(&ag);
+            sb_free(&prompt_sb);
+            free(cwd);
+            return 1;
         }
     } else if (session_file) {
         char *resolved = pi_session_resolve_path(cwd, session_file);
-        if (resolved) {
-            pi_session_load(&ag.session, resolved);
+        if (!resolved || !pi_session_load(&ag.session, resolved)) {
+            fprintf(stderr, "error: session not found: %s\n", session_file);
             free(resolved);
+            pi_agent_free(&ag);
+            sb_free(&prompt_sb);
+            free(cwd);
+            return 1;
         }
+        free(resolved);
     } else if (cont_session) {
         char *latest = pi_session_find_latest(cwd);
         if (latest) {

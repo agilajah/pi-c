@@ -16,6 +16,7 @@ typedef struct PiAcpCallbacks {
     void (*on_tool_end)(const char *id, const char *name, const char *result, bool is_error, int64_t elapsed_ms, void *userdata);
     void (*on_turn_end)(const PiUsage *usage, const char *stop_reason, void *userdata);
     void (*on_error)(const char *message, void *userdata);
+    bool (*on_confirm)(const char *title, const char *question, void *userdata);
     void *userdata;
 } PiAcpCallbacks;
 

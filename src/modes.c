@@ -1,9 +1,17 @@
 #include "modes.h"
+#include "acp.h"
 #include "json.h"
+#include "oauth.h"
+#include "provider.h"
+#include "session.h"
+#include "settings.h"
 
+#include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ---------- Print mode ---------- */
 static void print_text_delta(const char *delta, void *ud) {
@@ -31,57 +39,139 @@ int pi_run_print(PiAgent *ag, const char *prompt) {
     return ok ? 0 : 1;
 }
 
-/* ---------- JSONL Event mode ---------- */
+/* ---------- JSONL Event helpers (shared by --mode json & --mode rpc) ---------- */
 static void json_emit_line(const char *line) {
     fputs(line, stdout);
     fputc('\n', stdout);
     fflush(stdout);
 }
 
+typedef struct RpcQueueNode {
+    char *text;
+    struct RpcQueueNode *next;
+} RpcQueueNode;
+
+typedef struct RpcQueue {
+    RpcQueueNode *head;
+    RpcQueueNode *tail;
+} RpcQueue;
+
+static void rpc_q_push(RpcQueue *q, const char *text) {
+    if (!q || !text) return;
+    RpcQueueNode *n = (RpcQueueNode *)calloc(1, sizeof(RpcQueueNode));
+    if (!n) return;
+    n->text = pi_strdup(text);
+    if (!q->tail) {
+        q->head = q->tail = n;
+    } else {
+        q->tail->next = n;
+        q->tail = n;
+    }
+}
+
+static char *rpc_q_pop(RpcQueue *q) {
+    if (!q || !q->head) return NULL;
+    RpcQueueNode *n = q->head;
+    q->head = n->next;
+    if (!q->head) q->tail = NULL;
+    char *t = n->text;
+    free(n);
+    return t;
+}
+
+static void rpc_q_free(RpcQueue *q) {
+    char *t;
+    while ((t = rpc_q_pop(q)) != NULL) free(t);
+}
+
+typedef struct RpcState {
+    PiAgent *ag;
+    StrBuf rx_buf;
+    bool stdin_eof;
+    bool running;
+    bool quit;
+    bool error_emitted;
+    char current_req_id[128];
+    int approval_seq;
+    bool waiting_approval;
+    char waiting_approval_id[64];
+    bool approval_resolved;
+    bool approval_allow;
+    RpcQueue pending_cmds;
+    RpcQueue steer_queue;
+    RpcQueue follow_up_queue;
+} RpcState;
+
+static void append_req_id(StrBuf *sb, const RpcState *rpc) {
+    if (rpc && rpc->current_req_id[0]) {
+        sb_puts(sb, ",\"request_id\":");
+        json_write_escaped(sb, rpc->current_req_id);
+    }
+}
+
+static void write_json_args_obj(StrBuf *sb, const char *args_json) {
+    if (args_json && args_json[0]) {
+        char jerr[128];
+        JsonVal *v = json_parse(args_json, jerr, sizeof(jerr));
+        if (v && (v->type == JSON_OBJ || v->type == JSON_ARR)) {
+            sb_puts(sb, args_json);
+            json_free(v);
+            return;
+        }
+        json_free(v);
+    }
+    sb_puts(sb, "{}");
+}
+
 static void j_turn_start(int turn, void *ud) {
-    (void)ud;
+    RpcState *rpc = (RpcState *)ud;
     StrBuf sb; sb_init(&sb);
-    sb_printf(&sb, "{\"type\":\"turn_start\",\"turn\":%d}", turn);
+    sb_printf(&sb, "{\"type\":\"turn_start\",\"turn\":%d", turn);
+    append_req_id(&sb, rpc);
+    sb_putc(&sb, '}');
     json_emit_line(sb.data);
     sb_free(&sb);
 }
 
 static void j_text_delta(const char *delta, void *ud) {
-    (void)ud;
+    RpcState *rpc = (RpcState *)ud;
     StrBuf sb; sb_init(&sb);
     sb_puts(&sb, "{\"type\":\"text_delta\",\"delta\":");
     json_write_escaped(&sb, delta);
+    append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
     json_emit_line(sb.data);
     sb_free(&sb);
 }
 
 static void j_think_delta(const char *delta, void *ud) {
-    (void)ud;
+    RpcState *rpc = (RpcState *)ud;
     StrBuf sb; sb_init(&sb);
     sb_puts(&sb, "{\"type\":\"thinking_delta\",\"delta\":");
     json_write_escaped(&sb, delta);
+    append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
     json_emit_line(sb.data);
     sb_free(&sb);
 }
 
 static void j_tool_start(const char *id, const char *name, const char *args_json, void *ud) {
-    (void)ud;
+    RpcState *rpc = (RpcState *)ud;
     StrBuf sb; sb_init(&sb);
     sb_puts(&sb, "{\"type\":\"tool_call_start\",\"id\":");
     json_write_escaped(&sb, id);
     sb_puts(&sb, ",\"name\":");
     json_write_escaped(&sb, name);
     sb_puts(&sb, ",\"args\":");
-    json_write_escaped(&sb, args_json ? args_json : "{}");
+    write_json_args_obj(&sb, args_json);
+    append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
     json_emit_line(sb.data);
     sb_free(&sb);
 }
 
 static void j_tool_end(const char *id, const char *name, const char *result, bool is_error, int64_t elapsed_ms, void *ud) {
-    (void)ud;
+    RpcState *rpc = (RpcState *)ud;
     StrBuf sb; sb_init(&sb);
     sb_puts(&sb, "{\"type\":\"tool_call_end\",\"id\":");
     json_write_escaped(&sb, id);
@@ -90,45 +180,58 @@ static void j_tool_end(const char *id, const char *name, const char *result, boo
     sb_printf(&sb, ",\"is_error\":%s,\"elapsed_ms\":%lld,\"result\":",
         is_error ? "true" : "false", (long long)elapsed_ms);
     json_write_escaped(&sb, result ? result : "");
+    append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
     json_emit_line(sb.data);
     sb_free(&sb);
 }
 
 static void j_turn_end(const PiUsage *usage, const char *stop_reason, void *ud) {
-    (void)ud;
+    RpcState *rpc = (RpcState *)ud;
     StrBuf sb; sb_init(&sb);
     sb_puts(&sb, "{\"type\":\"turn_end\",\"stop_reason\":");
     json_write_escaped(&sb, stop_reason ? stop_reason : "stop");
     if (usage) {
-        sb_printf(&sb, ",\"usage\":{\"input\":%d,\"output\":%d,\"cost\":%.6f}",
-            usage->input_tokens, usage->output_tokens, usage->cost_usd);
+        sb_printf(&sb, ",\"usage\":{\"input\":%d,\"output\":%d,\"cache_read\":%d,\"cache_write\":%d,\"cost\":%.6f}",
+            usage->input_tokens, usage->output_tokens,
+            usage->cache_read_tokens, usage->cache_write_tokens,
+            usage->cost_usd);
     }
+    append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
     json_emit_line(sb.data);
     sb_free(&sb);
 }
 
 static void j_error(const char *msg, void *ud) {
-    (void)ud;
+    RpcState *rpc = (RpcState *)ud;
+    if (rpc) rpc->error_emitted = true;
     StrBuf sb; sb_init(&sb);
     sb_puts(&sb, "{\"type\":\"error\",\"message\":");
     json_write_escaped(&sb, msg ? msg : "unknown error");
+    append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
     json_emit_line(sb.data);
     sb_free(&sb);
 }
 
-int pi_run_json(PiAgent *ag, const char *prompt) {
+static void emit_session_event(const PiAgent *ag) {
     StrBuf hdr; sb_init(&hdr);
     sb_puts(&hdr, "{\"type\":\"session\",\"id\":");
     json_write_escaped(&hdr, ag->session.session_id ? ag->session.session_id : "");
+    sb_puts(&hdr, ",\"path\":");
+    json_write_escaped(&hdr, ag->session.path ? ag->session.path : "");
+    sb_puts(&hdr, ",\"provider\":");
+    json_write_escaped(&hdr, ag->model ? ag->model->provider : "");
     sb_puts(&hdr, ",\"model\":");
     json_write_escaped(&hdr, ag->model ? ag->model->id : "");
     sb_putc(&hdr, '}');
     json_emit_line(hdr.data);
     sb_free(&hdr);
+}
 
+int pi_run_json(PiAgent *ag, const char *prompt) {
+    emit_session_event(ag);
     json_emit_line("{\"type\":\"agent_start\"}");
 
     PiAgentEvents ev = {
@@ -138,21 +241,380 @@ int pi_run_json(PiAgent *ag, const char *prompt) {
         .on_tool_start = j_tool_start,
         .on_tool_end = j_tool_end,
         .on_turn_end = j_turn_end,
-        .on_error = j_error
+        .on_error = j_error,
+        .userdata = NULL
     };
     StrBuf err; sb_init(&err);
     bool ok = pi_agent_prompt(ag, prompt, &ev, NULL, &err);
     sb_free(&err);
 
     StrBuf end; sb_init(&end);
-    sb_printf(&end, "{\"type\":\"agent_end\",\"ok\":%s}", ok ? "true" : "false");
+    sb_printf(&end, "{\"type\":\"agent_end\",\"ok\":%s,\"aborted\":%s}",
+        ok ? "true" : "false", ag->abort_flag ? "true" : "false");
     json_emit_line(end.data);
     sb_free(&end);
     return ok ? 0 : 1;
 }
 
-/* ---------- RPC mode (JSONL stdin -> JSONL stdout) ---------- */
-int pi_run_rpc(PiAgent *ag) {
+/* ---------- RPC State & Serialization ---------- */
+static void emit_get_state_response(RpcState *rpc, const char *id) {
+    PiAgent *ag = rpc->ag;
+    const PiUsage *tu = &ag->session.total_usage;
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"type\":\"response\",\"command\":\"get_state\",\"id\":");
+    json_write_escaped(&sb, id);
+    sb_puts(&sb, ",\"success\":true,\"data\":{\"provider\":");
+    json_write_escaped(&sb, ag->model ? ag->model->provider : "");
+    sb_puts(&sb, ",\"model\":");
+    json_write_escaped(&sb, ag->model ? ag->model->id : "");
+    sb_puts(&sb, ",\"thinking\":");
+    json_write_escaped(&sb, pi_thinking_name(ag->thinking));
+    sb_puts(&sb, ",\"mode\":");
+    json_write_escaped(&sb, ag->mode_name[0] ? ag->mode_name : "default");
+    sb_puts(&sb, ",\"cwd\":");
+    json_write_escaped(&sb, ag->cwd ? ag->cwd : "");
+    sb_puts(&sb, ",\"session_id\":");
+    json_write_escaped(&sb, ag->session.session_id ? ag->session.session_id : "");
+    sb_puts(&sb, ",\"session_path\":");
+    json_write_escaped(&sb, ag->session.path ? ag->session.path : "");
+    sb_puts(&sb, ",\"session_name\":");
+    json_write_escaped(&sb, ag->session.name ? ag->session.name : "");
+    sb_printf(&sb,
+        ",\"messages\":%zu,\"extensions\":%zu,\"running\":%s,\"tools_enabled\":%s,\"require_approve\":%s"
+        ",\"total_usage\":{\"input\":%d,\"output\":%d,\"cache_read\":%d,\"cache_write\":%d,\"cost\":%.6f}}}",
+        ag->session.msg_count,
+        ag->ext.ext_count,
+        rpc->running ? "true" : "false",
+        ag->no_tools ? "false" : "true",
+        ag->require_approve ? "true" : "false",
+        tu->input_tokens, tu->output_tokens,
+        tu->cache_read_tokens, tu->cache_write_tokens,
+        tu->cost_usd);
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void emit_get_messages_response(RpcState *rpc, const char *id) {
+    PiAgent *ag = rpc->ag;
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"type\":\"response\",\"command\":\"get_messages\",\"id\":");
+    json_write_escaped(&sb, id);
+    sb_printf(&sb, ",\"success\":true,\"count\":%zu,\"messages\":[", ag->session.msg_count);
+    for (size_t i = 0; i < ag->session.msg_count; i++) {
+        if (i > 0) sb_putc(&sb, ',');
+        const PiMessage *m = &ag->session.messages[i];
+        sb_puts(&sb, "{\"role\":");
+        json_write_escaped(&sb, pi_role_name(m->role));
+        sb_printf(&sb, ",\"timestamp_ms\":%lld,\"blocks\":[", (long long)m->timestamp_ms);
+        for (size_t j = 0; j < m->block_count; j++) {
+            if (j > 0) sb_putc(&sb, ',');
+            const PiContentBlock *b = &m->blocks[j];
+            if (b->type == PI_BLOCK_TEXT) {
+                sb_puts(&sb, "{\"type\":\"text\",\"text\":");
+                json_write_escaped(&sb, b->text ? b->text : "");
+                sb_putc(&sb, '}');
+            } else if (b->type == PI_BLOCK_THINKING) {
+                sb_puts(&sb, "{\"type\":\"thinking\",\"text\":");
+                json_write_escaped(&sb, b->text ? b->text : "");
+                sb_putc(&sb, '}');
+            } else if (b->type == PI_BLOCK_TOOL_CALL) {
+                sb_puts(&sb, "{\"type\":\"tool_call\",\"id\":");
+                json_write_escaped(&sb, b->id ? b->id : "");
+                sb_puts(&sb, ",\"name\":");
+                json_write_escaped(&sb, b->name ? b->name : "");
+                sb_puts(&sb, ",\"args\":");
+                write_json_args_obj(&sb, b->args_json);
+                sb_putc(&sb, '}');
+            } else if (b->type == PI_BLOCK_TOOL_RESULT) {
+                sb_puts(&sb, "{\"type\":\"tool_result\",\"id\":");
+                json_write_escaped(&sb, b->id ? b->id : "");
+                sb_puts(&sb, ",\"name\":");
+                json_write_escaped(&sb, b->name ? b->name : "");
+                sb_printf(&sb, ",\"is_error\":%s,\"text\":", b->is_error ? "true" : "false");
+                json_write_escaped(&sb, b->text ? b->text : "");
+                sb_putc(&sb, '}');
+            } else {
+                sb_puts(&sb, "{\"type\":\"image\",\"mime_type\":");
+                json_write_escaped(&sb, b->mime_type ? b->mime_type : "image/png");
+                sb_putc(&sb, '}');
+            }
+        }
+        sb_puts(&sb, "]}");
+    }
+    sb_puts(&sb, "]}");
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void emit_simple_ack(const char *cmd, const char *id, bool ok, const char *err_msg) {
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"type\":\"response\",\"command\":");
+    json_write_escaped(&sb, cmd);
+    sb_puts(&sb, ",\"id\":");
+    json_write_escaped(&sb, id);
+    sb_printf(&sb, ",\"success\":%s", ok ? "true" : "false");
+    if (!ok && err_msg && err_msg[0]) {
+        sb_puts(&sb, ",\"error\":");
+        json_write_escaped(&sb, err_msg);
+    }
+    sb_putc(&sb, '}');
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void emit_list_models_response(const char *id, const JsonVal *cmd) {
+    const char *prov_f = json_get_str(cmd, "provider", NULL);
+    const char *q_f = json_get_str(cmd, "query", NULL);
+    bool only_authed = json_get_bool(cmd, "only_authed", false);
+
+    size_t total = 0;
+    const PiModelInfo *all = pi_provider_list_all(&total);
+    StrBuf items; sb_init(&items);
+    size_t matched = 0;
+    for (size_t i = 0; i < total; i++) {
+        if (prov_f && prov_f[0] && strcmp(all[i].provider, prov_f) != 0) continue;
+        if (q_f && q_f[0] && !pi_icontains(all[i].id, q_f) &&
+            !(all[i].alias && pi_icontains(all[i].alias, q_f)) &&
+            !pi_icontains(all[i].provider, q_f)) continue;
+        bool has_auth = pi_model_has_auth(&all[i], NULL);
+        if (only_authed && !has_auth) continue;
+        if (matched > 0) sb_putc(&items, ',');
+        sb_puts(&items, "{\"provider\":");
+        json_write_escaped(&items, all[i].provider);
+        sb_puts(&items, ",\"id\":");
+        json_write_escaped(&items, all[i].id);
+        sb_puts(&items, ",\"alias\":");
+        if (all[i].alias) json_write_escaped(&items, all[i].alias);
+        else sb_puts(&items, "null");
+        sb_printf(&items, ",\"context_window\":%d,\"max_output\":%d,\"reasoning\":%s,\"has_auth\":%s}",
+            all[i].context_window, all[i].max_output,
+            all[i].supports_thinking ? "true" : "false",
+            has_auth ? "true" : "false");
+        matched++;
+    }
+
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"type\":\"response\",\"command\":\"list_models\",\"id\":");
+    json_write_escaped(&sb, id);
+    sb_printf(&sb, ",\"success\":true,\"count\":%zu,\"models\":[%s]}", matched, items.data ? items.data : "");
+    json_emit_line(sb.data);
+    sb_free(&items);
+    sb_free(&sb);
+}
+
+static void emit_list_providers_response(const char *cmd_name, const char *id) {
+    size_t n = 0;
+    const char *const *provs = pi_provider_names(&n);
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"type\":\"response\",\"command\":");
+    json_write_escaped(&sb, cmd_name);
+    sb_puts(&sb, ",\"id\":");
+    json_write_escaped(&sb, id);
+    sb_puts(&sb, ",\"success\":true,\"providers\":[");
+    for (size_t i = 0; i < n; i++) {
+        if (i > 0) sb_putc(&sb, ',');
+        const char *p = provs[i];
+        bool is_acp = pi_acp_is_provider(p);
+        bool supports_oauth = pi_oauth_supports_provider(p);
+        bool configured = false;
+        const char *status_lbl = "not configured";
+        if (is_acp) {
+            configured = pi_acp_cli_available(p, NULL, 0);
+            status_lbl = configured ? "official CLI (ACP)" : "not installed";
+        } else {
+            PiAuthStatus st = pi_auth_status(p, NULL);
+            if (st != PI_AUTH_NONE) {
+                configured = true;
+                status_lbl = pi_auth_status_label(st);
+            } else if (strcmp(p, "google-vertex") == 0 && pi_vertex_adc_available()) {
+                configured = true;
+                status_lbl = "gcloud ADC";
+            }
+        }
+        sb_puts(&sb, "{\"provider\":");
+        json_write_escaped(&sb, p);
+        sb_printf(&sb, ",\"configured\":%s,\"status\":", configured ? "true" : "false");
+        json_write_escaped(&sb, status_lbl);
+        sb_printf(&sb, ",\"supports_oauth\":%s,\"is_acp\":%s}",
+            supports_oauth ? "true" : "false",
+            is_acp ? "true" : "false");
+    }
+    sb_puts(&sb, "]}");
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+/* ---------- Non-blocking stdin reader & mid-turn control ---------- */
+static void rpc_read_stdin_nonblock(RpcState *rpc, int timeout_ms) {
+    if (rpc->stdin_eof) return;
+    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr <= 0) return;
+    if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+        char buf[4096];
+        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+        if (n > 0) {
+            sb_putn(&rpc->rx_buf, buf, (size_t)n);
+        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            rpc->stdin_eof = true;
+        }
+    }
+}
+
+static char *rpc_pop_line(RpcState *rpc) {
+    if (!rpc->rx_buf.data || rpc->rx_buf.len == 0) return NULL;
+    char *nl = memchr(rpc->rx_buf.data, '\n', rpc->rx_buf.len);
+    if (nl) {
+        size_t linelen = (size_t)(nl - rpc->rx_buf.data);
+        size_t trimmed = linelen;
+        while (trimmed > 0 && rpc->rx_buf.data[trimmed - 1] == '\r') trimmed--;
+        char *line = pi_strndup(rpc->rx_buf.data, trimmed);
+        size_t remain = rpc->rx_buf.len - (linelen + 1);
+        if (remain > 0) memmove(rpc->rx_buf.data, nl + 1, remain);
+        rpc->rx_buf.len = remain;
+        rpc->rx_buf.data[remain] = '\0';
+        return line;
+    }
+    if (rpc->stdin_eof && rpc->rx_buf.len > 0) {
+        size_t trimmed = rpc->rx_buf.len;
+        while (trimmed > 0 && rpc->rx_buf.data[trimmed - 1] == '\r') trimmed--;
+        char *line = pi_strndup(rpc->rx_buf.data, trimmed);
+        sb_reset(&rpc->rx_buf);
+        return line;
+    }
+    return NULL;
+}
+
+static void rpc_handle_midturn_line(RpcState *rpc, const char *raw_line) {
+    const char *t = raw_line;
+    while (*t == ' ' || *t == '\t') t++;
+    if (!*t) return;
+
+    char jerr[128];
+    JsonVal *cmd = json_parse(t, jerr, sizeof(jerr));
+    if (!cmd) {
+        rpc_q_push(&rpc->pending_cmds, t);
+        return;
+    }
+    const char *id = json_get_str(cmd, "id", "");
+    const char *type = json_get_str(cmd, "type", "");
+
+    if (strcmp(type, "abort") == 0 || strcmp(type, "cancel") == 0) {
+        rpc->ag->abort_flag = 1;
+        emit_simple_ack(type, id, true, NULL);
+    } else if (strcmp(type, "get_state") == 0) {
+        emit_get_state_response(rpc, id);
+    } else if (strcmp(type, "steer") == 0) {
+        const char *msg = json_get_str(cmd, "message", "");
+        if (msg[0]) rpc_q_push(&rpc->steer_queue, msg);
+        emit_simple_ack("steer", id, msg[0] != '\0', msg[0] ? NULL : "empty message");
+    } else if (strcmp(type, "follow_up") == 0) {
+        const char *msg = json_get_str(cmd, "message", "");
+        if (msg[0]) rpc_q_push(&rpc->follow_up_queue, msg);
+        emit_simple_ack("follow_up", id, msg[0] != '\0', msg[0] ? NULL : "empty message");
+    } else if (strcmp(type, "tool_approval_response") == 0) {
+        const char *aid = json_get_str(cmd, "approval_id", "");
+        if (rpc->waiting_approval && (!aid[0] || strcmp(aid, rpc->waiting_approval_id) == 0)) {
+            rpc->approval_allow = json_get_bool(cmd, "allow", false);
+            rpc->approval_resolved = true;
+        }
+        emit_simple_ack("tool_approval_response", id, true, NULL);
+    } else if (strcmp(type, "set_thinking") == 0) {
+        const char *lvl = json_get_str(cmd, "level", "off");
+        PiThinkingLevel tl = rpc->ag->thinking;
+        bool ok = pi_parse_thinking(lvl, &tl);
+        if (ok) rpc->ag->thinking = tl;
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_thinking\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s,\"level\":\"%s\"}", ok ? "true" : "false", pi_thinking_name(rpc->ag->thinking));
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "set_mode") == 0) {
+        const char *mn = json_get_str(cmd, "mode", "default");
+        bool ok = pi_agent_set_mode(rpc->ag, mn);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_mode\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s,\"mode\":", ok ? "true" : "false");
+        json_write_escaped(&sb, rpc->ag->mode_name);
+        sb_printf(&sb, ",\"thinking\":\"%s\"}", pi_thinking_name(rpc->ag->thinking));
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else {
+        rpc_q_push(&rpc->pending_cmds, t);
+    }
+    json_free(cmd);
+}
+
+static void rpc_poll_tick(void *ud) {
+    RpcState *rpc = (RpcState *)ud;
+    if (!rpc || !rpc->running) return;
+    rpc_read_stdin_nonblock(rpc, 0);
+    char *line;
+    while ((line = rpc_pop_line(rpc)) != NULL) {
+        rpc_handle_midturn_line(rpc, line);
+        free(line);
+    }
+}
+
+static char *rpc_drain_steer(void *ud) {
+    RpcState *rpc = (RpcState *)ud;
+    return rpc ? rpc_q_pop(&rpc->steer_queue) : NULL;
+}
+
+static bool rpc_ext_confirm(const char *title, const char *question, void *host_ctx) {
+    RpcState *rpc = (RpcState *)host_ctx;
+    if (!rpc) return false;
+    rpc->approval_seq++;
+    snprintf(rpc->waiting_approval_id, sizeof(rpc->waiting_approval_id), "appr_%d", rpc->approval_seq);
+    rpc->waiting_approval = true;
+    rpc->approval_resolved = false;
+    rpc->approval_allow = false;
+
+    StrBuf ev; sb_init(&ev);
+    sb_puts(&ev, "{\"type\":\"tool_approval_request\",\"approval_id\":");
+    json_write_escaped(&ev, rpc->waiting_approval_id);
+    sb_puts(&ev, ",\"title\":");
+    json_write_escaped(&ev, title ? title : "Tool Approval");
+    sb_puts(&ev, ",\"question\":");
+    json_write_escaped(&ev, question ? question : "Allow?");
+    append_req_id(&ev, rpc);
+    sb_putc(&ev, '}');
+    json_emit_line(ev.data);
+    sb_free(&ev);
+
+    while (!rpc->approval_resolved && !rpc->ag->abort_flag && !rpc->stdin_eof) {
+        rpc_read_stdin_nonblock(rpc, 50);
+        char *line;
+        while ((line = rpc_pop_line(rpc)) != NULL) {
+            rpc_handle_midturn_line(rpc, line);
+            free(line);
+        }
+    }
+    bool allow = rpc->approval_resolved && rpc->approval_allow && !rpc->ag->abort_flag;
+    rpc->waiting_approval = false;
+    return allow;
+}
+
+static void rpc_run_prompt(RpcState *rpc, const char *req_id, const char *msg, bool emit_ack) {
+    PiAgent *ag = rpc->ag;
+    if (emit_ack) {
+        emit_simple_ack("prompt", req_id ? req_id : "", true, NULL);
+    }
+
+    snprintf(rpc->current_req_id, sizeof(rpc->current_req_id), "%s", req_id ? req_id : "");
+    rpc->running = true;
+    rpc->error_emitted = false;
+    ag->abort_flag = 0;
+
+    StrBuf start; sb_init(&start);
+    sb_puts(&start, "{\"type\":\"agent_start\"");
+    append_req_id(&start, rpc);
+    sb_putc(&start, '}');
+    json_emit_line(start.data);
+    sb_free(&start);
+
     PiAgentEvents ev = {
         .on_turn_start = j_turn_start,
         .on_text_delta = j_text_delta,
@@ -160,174 +622,348 @@ int pi_run_rpc(PiAgent *ag) {
         .on_tool_start = j_tool_start,
         .on_tool_end = j_tool_end,
         .on_turn_end = j_turn_end,
-        .on_error = j_error
+        .on_error = j_error,
+        .userdata = rpc
     };
+    StrBuf err; sb_init(&err);
+    bool ok = pi_agent_prompt(ag, msg ? msg : "", &ev, NULL, &err);
+    if (!ok && !rpc->error_emitted && err.len > 0) {
+        j_error(err.data, rpc);
+    }
+    sb_free(&err);
 
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
-    while ((n = getline(&line, &cap, stdin)) >= 0) {
-        (void)n;
-        char *trimmed = pi_trim_inplace(line);
-        if (!trimmed[0]) continue;
-        char jerr[128];
-        JsonVal *cmd = json_parse(trimmed, jerr, sizeof(jerr));
-        if (!cmd) {
-            j_error(jerr, NULL);
-            continue;
+    StrBuf end; sb_init(&end);
+    sb_printf(&end, "{\"type\":\"agent_end\",\"ok\":%s,\"aborted\":%s",
+        ok ? "true" : "false", ag->abort_flag ? "true" : "false");
+    append_req_id(&end, rpc);
+    sb_putc(&end, '}');
+    json_emit_line(end.data);
+    sb_free(&end);
+
+    rpc->running = false;
+    rpc->current_req_id[0] = '\0';
+
+    /* Automatically drain follow_up prompts unless aborted */
+    if (!ag->abort_flag) {
+        char *fu;
+        while ((fu = rpc_q_pop(&rpc->follow_up_queue)) != NULL) {
+            rpc_run_prompt(rpc, req_id, fu, false);
+            free(fu);
+            if (ag->abort_flag) break;
         }
-        const char *id = json_get_str(cmd, "id", "");
-        const char *type = json_get_str(cmd, "type", "");
+    } else {
+        rpc_q_free(&rpc->follow_up_queue);
+        rpc_q_free(&rpc->steer_queue);
+    }
+}
 
-        if (strcmp(type, "get_state") == 0) {
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"get_state\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_puts(&sb, ",\"success\":true,\"data\":{\"provider\":");
+static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
+    PiAgent *ag = rpc->ag;
+    char *trimmed_copy = pi_strdup(raw_line);
+    char *trimmed = pi_trim_inplace(trimmed_copy);
+    if (!trimmed[0]) { free(trimmed_copy); return; }
+
+    char jerr[128];
+    JsonVal *cmd = json_parse(trimmed, jerr, sizeof(jerr));
+    free(trimmed_copy);
+    if (!cmd) {
+        j_error(jerr, rpc);
+        return;
+    }
+
+    const char *id = json_get_str(cmd, "id", "");
+    const char *type = json_get_str(cmd, "type", "");
+
+    if (strcmp(type, "get_state") == 0) {
+        emit_get_state_response(rpc, id);
+    } else if (strcmp(type, "set_model") == 0) {
+        const char *prov = json_get_str(cmd, "provider", NULL);
+        const char *mod = json_get_str(cmd, "model", NULL);
+        char merr[256] = {0};
+        bool ok = pi_agent_set_model(ag, prov, mod, NULL, merr, sizeof(merr));
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_model\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s", ok ? "true" : "false");
+        if (ok) {
+            sb_puts(&sb, ",\"provider\":");
             json_write_escaped(&sb, ag->model ? ag->model->provider : "");
             sb_puts(&sb, ",\"model\":");
             json_write_escaped(&sb, ag->model ? ag->model->id : "");
-            sb_printf(&sb, ",\"messages\":%zu,\"extensions\":%zu}}", ag->session.msg_count, ag->ext.ext_count);
-            json_emit_line(sb.data);
-            sb_free(&sb);
-        } else if (strcmp(type, "set_model") == 0) {
-            const char *prov = json_get_str(cmd, "provider", NULL);
-            const char *mod = json_get_str(cmd, "model", NULL);
-            char merr[256];
-            bool ok = pi_agent_set_model(ag, prov, mod, NULL, merr, sizeof(merr));
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_model\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_printf(&sb, ",\"success\":%s", ok ? "true" : "false");
-            if (!ok) {
-                sb_puts(&sb, ",\"error\":");
-                json_write_escaped(&sb, merr);
-            }
-            sb_putc(&sb, '}');
-            json_emit_line(sb.data);
-            sb_free(&sb);
-        } else if (strcmp(type, "set_thinking") == 0) {
-            const char *lvl = json_get_str(cmd, "level", "off");
-            PiThinkingLevel tl = ag->thinking;
-            bool ok = pi_parse_thinking(lvl, &tl);
-            if (ok) ag->thinking = tl;
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_thinking\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_printf(&sb, ",\"success\":%s,\"level\":\"%s\"}", ok ? "true" : "false", pi_thinking_name(ag->thinking));
-            json_emit_line(sb.data);
-            sb_free(&sb);
-        } else if (strcmp(type, "set_mode") == 0) {
-            const char *mn = json_get_str(cmd, "mode", "default");
-            bool ok = pi_agent_set_mode(ag, mn);
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_mode\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_printf(&sb, ",\"success\":%s,\"mode\":", ok ? "true" : "false");
-            json_write_escaped(&sb, ag->mode_name);
-            sb_putc(&sb, '}');
-            json_emit_line(sb.data);
-            sb_free(&sb);
-        } else if (strcmp(type, "list_tools") == 0) {
-            size_t tc = 0;
-            PiToolDef *td = pi_agent_build_tools(ag, &tc);
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"list_tools\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_puts(&sb, ",\"success\":true,\"tools\":[");
-            for (size_t i = 0; i < tc; i++) {
-                if (i > 0) sb_putc(&sb, ',');
-                json_write_escaped(&sb, td[i].name);
-            }
-            sb_puts(&sb, "]}");
-            pi_tools_free_defs(td);
-            json_emit_line(sb.data);
-            sb_free(&sb);
-        } else if (strcmp(type, "compact") == 0) {
-            StrBuf sum; sb_init(&sum);
-            bool ok = pi_agent_compact(ag, &sum);
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"compact\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_printf(&sb, ",\"success\":%s,\"summary\":", ok ? "true" : "false");
-            json_write_escaped(&sb, sum.data ? sum.data : "");
-            sb_putc(&sb, '}');
-            json_emit_line(sb.data);
-            sb_free(&sb);
-            sb_free(&sum);
-        } else if (strcmp(type, "fork") == 0) {
-            char ferr[128];
-            bool ok = pi_session_fork(&ag->session, ag->model ? ag->model->id : "", ferr, sizeof(ferr));
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"fork\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_printf(&sb, ",\"success\":%s,\"session_id\":", ok ? "true" : "false");
-            json_write_escaped(&sb, ag->session.session_id ? ag->session.session_id : "");
-            sb_putc(&sb, '}');
-            json_emit_line(sb.data);
-            sb_free(&sb);
-        } else if (strcmp(type, "set_name") == 0) {
-            const char *nm = json_get_str(cmd, "name", "");
-            bool ok = pi_session_set_name(&ag->session, nm);
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_name\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_printf(&sb, ",\"success\":%s,\"name\":", ok ? "true" : "false");
-            json_write_escaped(&sb, ag->session.name ? ag->session.name : "");
-            sb_putc(&sb, '}');
-            json_emit_line(sb.data);
-            sb_free(&sb);
-        } else if (strcmp(type, "get_messages") == 0) {
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"get_messages\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_printf(&sb, ",\"success\":true,\"count\":%zu}", ag->session.msg_count);
-            json_emit_line(sb.data);
-            sb_free(&sb);
-        } else if (strcmp(type, "new_session") == 0) {
-            pi_session_clear_messages(&ag->session);
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"new_session\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_puts(&sb, ",\"success\":true}");
-            json_emit_line(sb.data);
-            sb_free(&sb);
-        } else if (strcmp(type, "prompt") == 0) {
-            const char *msg = json_get_str(cmd, "message", "");
-            StrBuf resp; sb_init(&resp);
-            sb_puts(&resp, "{\"type\":\"response\",\"command\":\"prompt\",\"id\":");
-            json_write_escaped(&resp, id);
-            sb_puts(&resp, ",\"success\":true}");
-            json_emit_line(resp.data);
-            sb_free(&resp);
-
-            StrBuf err; sb_init(&err);
-            bool ok = pi_agent_prompt(ag, msg, &ev, NULL, &err);
-            sb_free(&err);
-            StrBuf end; sb_init(&end);
-            sb_printf(&end, "{\"type\":\"agent_end\",\"ok\":%s}", ok ? "true" : "false");
-            json_emit_line(end.data);
-            sb_free(&end);
-        } else if (strcmp(type, "shutdown") == 0) {
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"shutdown\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_puts(&sb, ",\"success\":true}");
-            json_emit_line(sb.data);
-            sb_free(&sb);
-            json_free(cmd);
-            break;
+            sb_printf(&sb, ",\"thinking\":\"%s\"", pi_thinking_name(ag->thinking));
         } else {
-            StrBuf sb; sb_init(&sb);
-            sb_puts(&sb, "{\"type\":\"response\",\"id\":");
-            json_write_escaped(&sb, id);
-            sb_puts(&sb, ",\"success\":false,\"error\":\"unknown command\"}");
-            json_emit_line(sb.data);
-            sb_free(&sb);
+            sb_puts(&sb, ",\"error\":");
+            json_write_escaped(&sb, merr[0] ? merr : "failed to set model");
         }
-        json_free(cmd);
+        sb_putc(&sb, '}');
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "set_thinking") == 0) {
+        const char *lvl = json_get_str(cmd, "level", "off");
+        PiThinkingLevel tl = ag->thinking;
+        bool ok = pi_parse_thinking(lvl, &tl);
+        if (ok) ag->thinking = tl;
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_thinking\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s,\"level\":\"%s\"}", ok ? "true" : "false", pi_thinking_name(ag->thinking));
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "set_mode") == 0) {
+        const char *mn = json_get_str(cmd, "mode", "default");
+        bool ok = pi_agent_set_mode(ag, mn);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_mode\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s,\"mode\":", ok ? "true" : "false");
+        json_write_escaped(&sb, ag->mode_name);
+        sb_printf(&sb, ",\"thinking\":\"%s\"}", pi_thinking_name(ag->thinking));
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "set_cwd") == 0) {
+        const char *ncwd = json_get_str(cmd, "cwd", "");
+        char cerr[256] = {0};
+        bool ok = pi_agent_set_cwd(ag, ncwd, cerr, sizeof(cerr));
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_cwd\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s", ok ? "true" : "false");
+        if (ok) {
+            sb_puts(&sb, ",\"cwd\":");
+            json_write_escaped(&sb, ag->cwd ? ag->cwd : "");
+        } else {
+            sb_puts(&sb, ",\"error\":");
+            json_write_escaped(&sb, cerr);
+        }
+        sb_putc(&sb, '}');
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "set_tools") == 0) {
+        const char *tools_spec = json_get_str(cmd, "tools", NULL);
+        const char *excl_spec = json_get_str(cmd, "exclude", NULL);
+        bool has_nt = (json_obj_get(cmd, "no_tools") != NULL);
+        bool has_nbt = (json_obj_get(cmd, "no_builtin_tools") != NULL);
+        bool has_ap = (json_obj_get(cmd, "approve") != NULL);
+        bool has_reset = (tools_spec != NULL || excl_spec != NULL || has_nt || has_nbt);
+        if (has_reset) {
+            pi_agent_reset_tool_filters(ag);
+            pi_agent_configure_tools(
+                ag,
+                tools_spec,
+                excl_spec,
+                has_nt ? json_get_bool(cmd, "no_tools", false) : false,
+                has_nbt ? json_get_bool(cmd, "no_builtin_tools", false) : false
+            );
+        }
+        if (has_ap) {
+            ag->require_approve = json_get_bool(cmd, "approve", false);
+        }
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_tools\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":true,\"tools_enabled\":%s,\"require_approve\":%s}",
+            ag->no_tools ? "false" : "true",
+            ag->require_approve ? "true" : "false");
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "set_system_prompt") == 0) {
+        const char *ovr = json_obj_get(cmd, "system_prompt") ? json_get_str(cmd, "system_prompt", "") : NULL;
+        const char *app = json_obj_get(cmd, "append") ? json_get_str(cmd, "append", "") : NULL;
+        pi_agent_set_system_prompt(ag, ovr, app);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_system_prompt\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":true,\"length\":%zu}",
+            ag->system_prompt ? strlen(ag->system_prompt) : 0);
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "list_tools") == 0) {
+        size_t tc = 0;
+        PiToolDef *td = pi_agent_build_tools(ag, &tc);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"list_tools\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_puts(&sb, ",\"success\":true,\"tools\":[");
+        for (size_t i = 0; i < tc; i++) {
+            if (i > 0) sb_putc(&sb, ',');
+            json_write_escaped(&sb, td[i].name);
+        }
+        sb_puts(&sb, "]}");
+        pi_tools_free_defs(td);
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "list_models") == 0) {
+        emit_list_models_response(id, cmd);
+    } else if (strcmp(type, "list_providers") == 0 || strcmp(type, "auth_status") == 0) {
+        emit_list_providers_response(type, id);
+    } else if (strcmp(type, "list_sessions") == 0) {
+        size_t sc = 0;
+        char **list = pi_session_list(ag->cwd, &sc);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"list_sessions\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_puts(&sb, ",\"success\":true,\"sessions\":[");
+        for (size_t i = 0; i < sc; i++) {
+            if (i > 0) sb_putc(&sb, ',');
+            const char *base = strrchr(list[i], '/');
+            base = base ? base + 1 : list[i];
+            sb_puts(&sb, "{\"path\":");
+            json_write_escaped(&sb, list[i]);
+            sb_puts(&sb, ",\"filename\":");
+            json_write_escaped(&sb, base);
+            sb_putc(&sb, '}');
+        }
+        sb_puts(&sb, "]}");
+        pi_session_free_list(list, sc);
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "load_session") == 0) {
+        const char *spec = json_get_str(cmd, "session", NULL);
+        if (!spec || !spec[0]) spec = json_get_str(cmd, "path", NULL);
+        char *resolved = spec ? pi_session_resolve_path(ag->cwd, spec) : NULL;
+        bool ok = resolved && pi_session_load(&ag->session, resolved);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"load_session\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s", ok ? "true" : "false");
+        if (ok) {
+            sb_puts(&sb, ",\"session_id\":");
+            json_write_escaped(&sb, ag->session.session_id ? ag->session.session_id : "");
+            sb_puts(&sb, ",\"path\":");
+            json_write_escaped(&sb, ag->session.path ? ag->session.path : "");
+            sb_puts(&sb, ",\"name\":");
+            json_write_escaped(&sb, ag->session.name ? ag->session.name : "");
+            sb_printf(&sb, ",\"count\":%zu", ag->session.msg_count);
+        } else {
+            sb_puts(&sb, ",\"error\":\"session not found\"");
+        }
+        sb_putc(&sb, '}');
+        free(resolved);
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "compact") == 0) {
+        StrBuf sum; sb_init(&sum);
+        bool ok = pi_agent_compact(ag, &sum);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"compact\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s,\"summary\":", ok ? "true" : "false");
+        json_write_escaped(&sb, sum.data ? sum.data : "");
+        sb_putc(&sb, '}');
+        json_emit_line(sb.data);
+        sb_free(&sb);
+        sb_free(&sum);
+    } else if (strcmp(type, "fork") == 0) {
+        char ferr[128] = {0};
+        bool ok = pi_session_fork(&ag->session, ag->model ? ag->model->id : "", ferr, sizeof(ferr));
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"fork\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s,\"session_id\":", ok ? "true" : "false");
+        json_write_escaped(&sb, ag->session.session_id ? ag->session.session_id : "");
+        sb_puts(&sb, ",\"path\":");
+        json_write_escaped(&sb, ag->session.path ? ag->session.path : "");
+        sb_putc(&sb, '}');
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "set_name") == 0) {
+        const char *nm = json_get_str(cmd, "name", "");
+        bool ok = pi_session_set_name(&ag->session, nm);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_name\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s,\"name\":", ok ? "true" : "false");
+        json_write_escaped(&sb, ag->session.name ? ag->session.name : "");
+        sb_putc(&sb, '}');
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "get_messages") == 0) {
+        emit_get_messages_response(rpc, id);
+    } else if (strcmp(type, "new_session") == 0) {
+        pi_session_reset(&ag->session);
+        pi_acp_close(&ag->acp);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"new_session\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_puts(&sb, ",\"success\":true,\"session_id\":");
+        json_write_escaped(&sb, ag->session.session_id ? ag->session.session_id : "");
+        sb_putc(&sb, '}');
+        json_emit_line(sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "abort") == 0 || strcmp(type, "cancel") == 0) {
+        ag->abort_flag = 1;
+        emit_simple_ack(type, id, true, NULL);
+    } else if (strcmp(type, "steer") == 0 || strcmp(type, "follow_up") == 0) {
+        const char *msg = json_get_str(cmd, "message", "");
+        if (msg[0]) rpc_q_push(&rpc->follow_up_queue, msg);
+        emit_simple_ack(type, id, msg[0] != '\0', msg[0] ? NULL : "empty message");
+    } else if (strcmp(type, "tool_approval_response") == 0) {
+        emit_simple_ack("tool_approval_response", id, true, NULL);
+    } else if (strcmp(type, "prompt") == 0) {
+        const char *msg = json_get_str(cmd, "message", "");
+        rpc_run_prompt(rpc, id, msg, true);
+    } else if (strcmp(type, "shutdown") == 0) {
+        emit_simple_ack("shutdown", id, true, NULL);
+        rpc->quit = true;
+    } else {
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_puts(&sb, ",\"success\":false,\"error\":\"unknown command\"}");
+        json_emit_line(sb.data);
+        sb_free(&sb);
     }
-    free(line);
+
+    json_free(cmd);
+}
+
+/* ---------- RPC mode (non-blocking JSONL stdin -> JSONL stdout) ---------- */
+int pi_run_rpc(PiAgent *ag) {
+    RpcState rpc;
+    memset(&rpc, 0, sizeof(rpc));
+    rpc.ag = ag;
+    sb_init(&rpc.rx_buf);
+
+    bool (*old_confirm)(const char *, const char *, void *) = ag->ext.ctx.confirm;
+    void *old_host = ag->ext.ctx.host_ctx;
+    char *(*old_steer)(void *) = ag->drain_steer;
+    void *old_steer_ud = ag->steer_userdata;
+
+    ag->ext.ctx.confirm = rpc_ext_confirm;
+    ag->ext.ctx.host_ctx = &rpc;
+    ag->drain_steer = rpc_drain_steer;
+    ag->steer_userdata = &rpc;
+    pi_set_poll_tick(rpc_poll_tick, &rpc);
+
+    emit_session_event(ag);
+
+    while (!rpc.quit) {
+        char *queued = rpc_q_pop(&rpc.pending_cmds);
+        if (queued) {
+            rpc_dispatch_command(&rpc, queued);
+            free(queued);
+            continue;
+        }
+        char *line = rpc_pop_line(&rpc);
+        if (line) {
+            rpc_dispatch_command(&rpc, line);
+            free(line);
+            continue;
+        }
+        if (rpc.stdin_eof) break;
+        rpc_read_stdin_nonblock(&rpc, 50);
+    }
+
+    pi_set_poll_tick(NULL, NULL);
+    ag->ext.ctx.confirm = old_confirm;
+    ag->ext.ctx.host_ctx = old_host;
+    ag->drain_steer = old_steer;
+    ag->steer_userdata = old_steer_ud;
+
+    rpc_q_free(&rpc.pending_cmds);
+    rpc_q_free(&rpc.steer_queue);
+    rpc_q_free(&rpc.follow_up_queue);
+    sb_free(&rpc.rx_buf);
     return 0;
 }
 
@@ -351,74 +987,48 @@ int pi_run_regular_repl(PiAgent *ag, const char *initial_prompt) {
         fflush(stdout);
         ssize_t n = getline(&line, &cap, stdin);
         if (n < 0) break;
-        char *tr = pi_trim_inplace(line);
-        if (!tr[0]) continue;
-        if (tr[0] == '/') {
-            char *sp = strchr(tr + 1, ' ');
-            char *cmd = sp ? pi_strndup(tr + 1, (size_t)(sp - (tr + 1))) : pi_strdup(tr + 1);
-            char *args = sp ? pi_trim_inplace(sp + 1) : (char *)"";
-            if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "exit") == 0) {
-                free(cmd);
-                break;
-            } else if (strcmp(cmd, "help") == 0) {
-                puts("Commands: /model <id>, /thinking <off|minimal|low|medium|high|xhigh>, /mode <default|plan|review|fast>, /compact, /fork, /name <title>, /templates, /quit");
-            } else if (strcmp(cmd, "model") == 0 && args[0]) {
-                char merr[256];
-                if (pi_agent_set_model(ag, NULL, args, NULL, merr, sizeof(merr))) {
-                    printf("Switched to %s/%s\n", ag->model->provider, ag->model->id);
-                } else {
-                    fprintf(stderr, "error: %s\n", merr);
-                }
-            } else if (strcmp(cmd, "thinking") == 0 && args[0]) {
-                PiThinkingLevel tl;
-                if (pi_parse_thinking(args, &tl)) {
-                    ag->thinking = tl;
-                    printf("Thinking: %s\n", pi_thinking_name(tl));
-                } else {
-                    fprintf(stderr, "error: valid levels: off, minimal, low, medium, high, xhigh\n");
-                }
-            } else if (strcmp(cmd, "mode") == 0) {
-                if (!args[0]) printf("Mode: %s\n", ag->mode_name);
-                else if (pi_agent_set_mode(ag, args)) printf("Mode: %s\n", ag->mode_name);
-                else fprintf(stderr, "error: valid modes: default, plan, review, fast\n");
-            } else if (strcmp(cmd, "compact") == 0) {
-                StrBuf sum; sb_init(&sum);
-                pi_agent_compact(ag, &sum);
-                puts(sum.data ? sum.data : "");
-                sb_free(&sum);
-            } else if (strcmp(cmd, "fork") == 0) {
-                char ferr[128];
-                if (pi_session_fork(&ag->session, ag->model ? ag->model->id : "", ferr, sizeof(ferr))) {
-                    printf("Forked session -> %s\n", ag->session.session_id ? ag->session.session_id : "");
-                } else {
-                    fprintf(stderr, "error: %s\n", ferr);
-                }
-            } else if (strcmp(cmd, "name") == 0) {
-                if (args[0]) {
-                    pi_session_set_name(&ag->session, args);
-                    printf("Session named: %s\n", args);
-                } else {
-                    printf("Session name: %s\n", ag->session.name ? ag->session.name : "(unnamed)");
-                }
-            } else if (strcmp(cmd, "templates") == 0) {
-                StrBuf out; sb_init(&out);
-                pi_templates_list(&ag->templates, &out);
-                fputs(out.data, stdout);
-                sb_free(&out);
-            } else {
-                const PiPromptTemplate *tpl = pi_templates_find(&ag->templates, cmd);
-                if (tpl) {
-                    char *exp = pi_templates_expand(tpl, args);
-                    pi_run_print(ag, exp);
-                    free(exp);
-                } else {
-                    fprintf(stderr, "Unknown command '/%s'. Type /help.\n", cmd);
-                }
-            }
-            free(cmd);
+        char *t = pi_trim_inplace(line);
+        if (!t[0]) continue;
+        if (strcmp(t, "/quit") == 0 || strcmp(t, "/exit") == 0) break;
+        if (strcmp(t, "/help") == 0) {
+            puts("Commands: /model <p/id>, /thinking <lvl>, /mode <default|plan|review|fast>, /compact, /quit");
             continue;
         }
-        pi_run_print(ag, tr);
+        if (strncmp(t, "/model ", 7) == 0) {
+            char merr[256];
+            if (pi_agent_set_model(ag, NULL, t + 7, NULL, merr, sizeof(merr))) {
+                printf("Model: %s/%s\n", ag->model->provider, ag->model->id);
+            } else {
+                printf("Error: %s\n", merr);
+            }
+            continue;
+        }
+        if (strncmp(t, "/thinking ", 10) == 0) {
+            PiThinkingLevel tl;
+            if (pi_parse_thinking(t + 10, &tl)) {
+                ag->thinking = tl;
+                printf("Thinking: %s\n", pi_thinking_name(ag->thinking));
+            } else {
+                puts("Invalid thinking level (off|minimal|low|medium|high|xhigh)");
+            }
+            continue;
+        }
+        if (strncmp(t, "/mode ", 6) == 0) {
+            if (pi_agent_set_mode(ag, t + 6)) {
+                printf("Mode: %s\n", ag->mode_name);
+            } else {
+                puts("Invalid mode (default|plan|review|fast)");
+            }
+            continue;
+        }
+        if (strcmp(t, "/compact") == 0) {
+            StrBuf sum; sb_init(&sum);
+            pi_agent_compact(ag, &sum);
+            puts(sum.data ? sum.data : "Compacted.");
+            sb_free(&sum);
+            continue;
+        }
+        pi_run_print(ag, t);
     }
     free(line);
     return 0;

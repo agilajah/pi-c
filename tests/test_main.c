@@ -1879,6 +1879,142 @@ static void test_multiprovider_upstream_parity(void) {
     }
 }
 
+static int g_mock_confirm_calls = 0;
+static bool g_mock_confirm_allow = false;
+static bool mock_confirm_fn(const char *title, const char *q, void *ud) {
+    (void)title; (void)q; (void)ud;
+    g_mock_confirm_calls++;
+    return g_mock_confirm_allow;
+}
+
+static void test_dogfood_bugfixes_and_rpc(void) {
+    /* Bug #2: pi_session_reset clears path, last_entry_id, name & mints new session_id */
+    {
+        char tmp[] = "/tmp/pi_reset_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        PiSession s;
+        pi_session_init(&s, dir, true);
+        pi_session_create(&s, "mock-model");
+        char *old_path = pi_strdup(s.path);
+        char *old_id = pi_strdup(s.session_id);
+        pi_session_set_name(&s, "Old Name");
+        PiMessage m; pi_msg_init(&m, PI_ROLE_USER); pi_msg_add_text(&m, "msg1");
+        pi_session_append_msg(&s, &m, NULL);
+        pi_msg_free(&m);
+
+        pi_session_reset(&s);
+        ASSERT_TRUE(s.path == NULL, "pi_session_reset clears path");
+        ASSERT_TRUE(s.last_entry_id == NULL, "pi_session_reset clears last_entry_id");
+        ASSERT_TRUE(s.name == NULL, "pi_session_reset clears name");
+        ASSERT_TRUE(s.msg_count == 0, "pi_session_reset clears messages");
+        ASSERT_TRUE(s.session_id != NULL && strcmp(s.session_id, old_id) != 0, "pi_session_reset mints new session_id");
+        pi_session_create(&s, "mock-model");
+        ASSERT_TRUE(s.path != NULL && strcmp(s.path, old_path) != 0, "new_session creates a brand new jsonl file");
+
+        free(old_path); free(old_id);
+        pi_session_free(&s);
+        char rmcmd[256]; snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir); (void)system(rmcmd);
+    }
+
+    /* Bug #3: openai-codex uses PI_WIRE_OPENAI_RESPONSES + Responses API builder/decoder */
+    {
+        PiModelInfo custom;
+        PiThinkingLevel tl = PI_THINK_MEDIUM;
+        char err[128] = {0};
+        const PiModelInfo *cx = pi_resolve_model("openai-codex", "gpt-5.3-codex", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(cx != NULL && cx->wire == PI_WIRE_OPENAI_RESPONSES, "openai-codex uses PI_WIRE_OPENAI_RESPONSES");
+        StrBuf url; sb_init(&url);
+        pi_provider_build_endpoint(cx, "https://chatgpt.com/backend-api", &url);
+        ASSERT_STREQ(url.data, "https://chatgpt.com/backend-api/codex/responses", "codex responses URL");
+        sb_free(&url);
+        sb_init(&url);
+        pi_provider_build_endpoint(cx, "https://api.openai.com/v1", &url);
+        ASSERT_STREQ(url.data, "https://api.openai.com/v1/responses", "openai responses URL");
+        sb_free(&url);
+
+        PiMessage msgs[3];
+        pi_msg_init(&msgs[0], PI_ROLE_USER); pi_msg_add_text(&msgs[0], "hello");
+        pi_msg_init(&msgs[1], PI_ROLE_ASSISTANT); pi_msg_add_tool_call(&msgs[1], "fc_9", "ls", "{\"path\":\".\"}");
+        pi_msg_init(&msgs[2], PI_ROLE_TOOL); pi_msg_add_tool_result(&msgs[2], "fc_9", "ls", "a.c", false);
+        StrBuf req; sb_init(&req);
+        pi_build_request_json(cx, "be brief", msgs, 3, NULL, 0, PI_THINK_MEDIUM, &req);
+        ASSERT_TRUE(strstr(req.data, "\"store\":false") &&
+                    strstr(req.data, "\"instructions\":\"be brief\"") &&
+                    strstr(req.data, "\"type\":\"input_text\"") &&
+                    strstr(req.data, "\"type\":\"function_call\"") &&
+                    strstr(req.data, "\"type\":\"function_call_output\"") &&
+                    strstr(req.data, "\"effort\":\"medium\""),
+            "Responses API request JSON shape");
+        sb_free(&req);
+        for (int i = 0; i < 3; i++) pi_msg_free(&msgs[i]);
+
+        PiStreamAccumulator acc;
+        pi_stream_acc_init(&acc, PI_WIRE_OPENAI_RESPONSES, NULL);
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan\"}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"type\":\"response.output_text.delta\",\"delta\":\"RESP_OK\"}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"c_42\",\"name\":\"read\"}}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"path\\\":\\\"README.md\\\"}\"}");
+        pi_stream_acc_feed_sse(&acc, NULL, "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":30}}}}");
+        pi_stream_acc_finalize(&acc, cx);
+        ASSERT_TRUE(acc.assistant_msg.block_count == 3, "Responses SSE decodes thinking + text + tool_call");
+        ASSERT_STREQ(acc.assistant_msg.blocks[0].text, "plan", "Responses thinking decoded");
+        ASSERT_STREQ(acc.assistant_msg.blocks[1].text, "RESP_OK", "Responses text decoded");
+        ASSERT_STREQ(acc.assistant_msg.blocks[2].id, "c_42", "Responses call_id decoded");
+        ASSERT_STREQ(acc.assistant_msg.blocks[2].name, "read", "Responses tool name decoded");
+        ASSERT_STREQ(acc.stop_reason, "tool_use", "Responses stop_reason tool_use");
+        ASSERT_TRUE(acc.usage.input_tokens == 50 && acc.usage.output_tokens == 12 && acc.usage.cache_read_tokens == 30,
+            "Responses usage + cache_read decoded");
+        pi_stream_acc_free(&acc);
+    }
+
+    /* Bug #4: Anthropic adaptive thinking for Claude 5.x vs enabled for Claude 4.5 */
+    {
+        PiModelInfo m5 = { "opencode-go", "claude-haiku-5-5", NULL, PI_WIRE_ANTHROPIC, 1000000, 16384, true, 0, 0, "https://opencode.ai/inference/go/anthropic" };
+        PiModelInfo m45 = { "anthropic", "claude-sonnet-4-5", NULL, PI_WIRE_ANTHROPIC, 200000, 16384, true, 0, 0, "https://api.anthropic.com" };
+        PiMessage u; pi_msg_init(&u, PI_ROLE_USER); pi_msg_add_text(&u, "hi");
+        StrBuf r5, r45; sb_init(&r5); sb_init(&r45);
+        pi_build_request_json(&m5, NULL, &u, 1, NULL, 0, PI_THINK_LOW, &r5);
+        pi_build_request_json(&m45, NULL, &u, 1, NULL, 0, PI_THINK_LOW, &r45);
+        ASSERT_TRUE(strstr(r5.data, "\"type\":\"adaptive\"") && strstr(r5.data, "\"effort\":\"low\""),
+            "Claude 5.x uses adaptive thinking + effort");
+        ASSERT_TRUE(strstr(r45.data, "\"type\":\"enabled\"") && strstr(r45.data, "\"budget_tokens\""),
+            "Claude 4.5 keeps budget_tokens enabled thinking");
+        sb_free(&r5); sb_free(&r45); pi_msg_free(&u);
+    }
+
+    /* Bug #5: Reject bogus provider & nonexistent session resolve returns NULL */
+    {
+        PiModelInfo custom;
+        PiThinkingLevel tl = PI_THINK_OFF;
+        char err[128] = {0};
+        const PiModelInfo *bad = pi_resolve_model("bogus-prov", "no-such-model", NULL, &tl, &custom, err, sizeof(err));
+        ASSERT_TRUE(bad == NULL && strstr(err, "unknown provider") != NULL, "bogus provider rejected cleanly");
+
+        char tmp[] = "/tmp/pi_sres_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        char *miss = pi_session_resolve_path(dir, "does-not-exist-999999");
+        ASSERT_TRUE(miss == NULL, "missing session returns NULL instead of echoing spec");
+        char rmcmd[256]; snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir); (void)system(rmcmd);
+    }
+
+    /* Bug #1: Verify single confirm hook runs cleanly (parallel bash covered in E2E) */
+    {
+        PiAgent ag;
+        PiModelInfo m = { "openai-compat", "mock", NULL, PI_WIRE_OPENAI, 128000, 4096, false, 0, 0, "http://127.0.0.1:9/v1" };
+        pi_agent_init(&ag, ".", &m, "k", PI_THINK_OFF, false, false);
+        ag.require_approve = true;
+        ag.ext.ctx.confirm = mock_confirm_fn;
+        g_mock_confirm_calls = 0;
+        g_mock_confirm_allow = false;
+        bool is_err = false;
+        char *res = pi_agent_exec_tool(&ag, "bash", "{\"command\":\"echo HI\"}", &is_err);
+        ASSERT_TRUE(is_err && g_mock_confirm_calls == 1 && strstr(res, "denied") != NULL,
+            "bash blocked when require_approve denies");
+        free(res);
+        pi_agent_free(&ag);
+    }
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -1896,6 +2032,7 @@ int main(void) {
     test_acp_t3code_route();
     test_google_vertex_adc();
     test_multiprovider_upstream_parity();
+    test_dogfood_bugfixes_and_rpc();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

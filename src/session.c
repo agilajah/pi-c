@@ -47,6 +47,21 @@ void pi_session_free(PiSession *s) {
     memset(s, 0, sizeof(*s));
 }
 
+void pi_session_reset(PiSession *s) {
+    if (!s) return;
+    pi_session_clear_messages(s);
+    free(s->path);
+    s->path = NULL;
+    free(s->last_entry_id);
+    s->last_entry_id = NULL;
+    free(s->name);
+    s->name = NULL;
+    free(s->session_id);
+    s->session_id = pi_rand_id();
+    memset(&s->total_usage, 0, sizeof(s->total_usage));
+    s->compactions = 0;
+}
+
 static bool clone_msg_into_session(PiSession *s, const PiMessage *src) {
     if (s->msg_count == s->msg_cap) {
         size_t ncap = s->msg_cap ? s->msg_cap * 2 : 16;
@@ -608,16 +623,41 @@ char *pi_session_resolve_path(const char *cwd, const char *spec) {
     size_t count = 0;
     char **list = pi_session_list(cwd, &count);
     char *found = NULL;
+
+    /* Pass 1: exact filename, exact stem (without .jsonl), or suffix -<spec>.jsonl */
+    StrBuf suf;
+    sb_init(&suf);
+    sb_printf(&suf, "-%s.jsonl", spec);
+    StrBuf stem_target;
+    sb_init(&stem_target);
+    sb_printf(&stem_target, "%s.jsonl", spec);
+
     for (size_t i = 0; i < count; i++) {
         const char *base = strrchr(list[i], '/');
         base = base ? base + 1 : list[i];
-        if (pi_icontains(base, spec)) {
+        if (strcmp(base, spec) == 0 ||
+            strcmp(base, stem_target.data) == 0 ||
+            pi_ends_with(base, suf.data)) {
             found = pi_strdup(list[i]);
             break;
         }
     }
+    sb_free(&suf);
+    sb_free(&stem_target);
+
+    /* Pass 2: substring match only for sufficiently specific IDs (>= 4 chars) */
+    if (!found && strlen(spec) >= 4) {
+        for (size_t i = 0; i < count; i++) {
+            const char *base = strrchr(list[i], '/');
+            base = base ? base + 1 : list[i];
+            if (pi_icontains(base, spec)) {
+                found = pi_strdup(list[i]);
+                break;
+            }
+        }
+    }
     pi_session_free_list(list, count);
-    return found ? found : pi_strdup(spec);
+    return found;
 }
 
 static void html_escape(StrBuf *sb, const char *s) {

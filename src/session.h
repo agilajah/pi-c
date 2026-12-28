@@ -38,6 +38,7 @@ bool pi_session_set_name(PiSession *s, const char *name);
 bool pi_session_fork(PiSession *s, const char *model_id, char *err_buf, size_t err_cap);
 bool pi_session_rewind(PiSession *s, size_t keep_msg_count);
 void pi_session_clear_messages(PiSession *s);
+void pi_session_reset(PiSession *s);
 
 /* Export a JSONL session file to a standalone HTML or Markdown transcript */
 bool pi_session_export_html(const char *in_jsonl_path, const char *out_html_path, char *err_buf, size_t err_cap);

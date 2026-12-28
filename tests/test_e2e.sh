@@ -317,4 +317,155 @@ echo "$AZURE_OUT" | grep -q "configured (env)"
 BR_OUT="$(HOME="$TMP/fake_home" PI_CODING_AGENT_DIR="$TMP/empty_agent" AWS_BEARER_TOKEN_BEDROCK="br-dummy" "$PI" auth check amazon-bedrock)"
 echo "$BR_OUT" | grep -q "configured (env)"
 
+echo "10) E2E Nala RPC daemon: approve parallel bash, mid-stream abort, session reset, full state & messages..."
+MISS_RC=0
+"$PI" --session does-not-exist-999999 -p "hi" >/dev/null 2>&1 || MISS_RC=$?
+test "$MISS_RC" -ne 0
+
+python3 - "$PI" "$TMP" <<'PY'
+import http.server, json, os, subprocess, sys, threading, time
+
+pi_bin, tmp_dir = sys.argv[1], sys.argv[2]
+state = {"mode": "parallel_bash", "n": 0, "slow_started": threading.Event()}
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_POST(self):
+        l = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(l)
+        state["n"] += 1
+        if state["mode"] == "parallel_bash":
+            if state["n"] == 1:
+                ev1 = {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"echo PAR_A\"}"}}]},"finish_reason":None}]}
+                ev2 = {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"bash","arguments":"{\"command\":\"echo PAR_B\"}"}}]},"finish_reason":"tool_calls"}]}
+                body = (f"data: {json.dumps(ev1)}\n\ndata: {json.dumps(ev2)}\n\ndata: [DONE]\n\n").encode()
+            else:
+                ev = {"choices":[{"delta":{"content":"AFTER_PAR"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}
+                body = (f"data: {json.dumps(ev)}\n\ndata: [DONE]\n\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif state["mode"] == "slow":
+            state["slow_started"].set()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            try:
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"START "}}]}\n\n')
+                self.wfile.flush()
+                for _ in range(30):
+                    time.sleep(0.1)
+                    self.wfile.write(b'data: {"choices":[{"delta":{"content":"."}}]}\n\n')
+                    self.wfile.flush()
+            except Exception:
+                pass
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+
+env = dict(os.environ, PI_BASE_URL=f"http://127.0.0.1:{port}/v1", PI_CODING_AGENT_SESSION_DIR=os.path.join(tmp_dir, "rpc_sess"))
+proc = subprocess.Popen(
+    [pi_bin, "--mode", "rpc", "--provider", "openai-compat", "--model", "mock-m", "--api-key", "k", "--approve"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    cwd=tmp_dir, env=env, text=True, bufsize=1
+)
+
+def send(obj):
+    proc.stdin.write(json.dumps(obj) + "\n")
+    proc.stdin.flush()
+
+def recv_until(pred, timeout=8.0):
+    events = []
+    end = time.time() + timeout
+    while time.time() < end:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        ev = json.loads(line)
+        events.append(ev)
+        if pred(ev):
+            return events
+    raise AssertionError(f"timeout waiting for event, got: {events[-8:]}")
+
+# 1. Startup session event
+ev0 = json.loads(proc.stdout.readline())
+assert ev0["type"] == "session", f"expected session startup event, got {ev0}"
+
+# 2. P1: list_providers, list_models, set_model bogus rejected
+send({"id":"lp","type":"list_providers"})
+evs = recv_until(lambda e: e.get("id") == "lp")
+assert evs[-1]["success"] and len(evs[-1]["providers"]) >= 40
+
+send({"id":"lm","type":"list_models","provider":"opencode-go"})
+evs = recv_until(lambda e: e.get("id") == "lm")
+assert evs[-1]["success"] and evs[-1]["count"] >= 20
+
+# 3. Bug #1 + P0 bidirectional approval on 2x parallel bash (deny first, allow second)
+send({"id":"p1","type":"prompt","message":"run parallel"})
+evs1 = recv_until(lambda e: e.get("type") == "tool_approval_request")
+req1 = evs1[-1]
+assert req1.get("request_id") == "p1"
+send({"id":"a1","type":"tool_approval_response","approval_id":req1["approval_id"],"allow":False})
+evs2 = recv_until(lambda e: e.get("type") == "tool_approval_request")
+req2 = evs2[-1]
+send({"id":"a2","type":"tool_approval_response","approval_id":req2["approval_id"],"allow":True})
+evs3 = recv_until(lambda e: e.get("type") == "agent_end" and e.get("request_id") == "p1")
+all_ev = evs1 + evs2 + evs3
+tstarts = [e for e in all_ev if e.get("type") == "tool_call_start"]
+assert len(tstarts) == 2 and isinstance(tstarts[0]["args"], dict), f"expected native JSON args dict: {tstarts}"
+tends = [e for e in all_ev if e.get("type") == "tool_call_end"]
+assert any(e["is_error"] and "denied" in e["result"] for e in tends), f"PAR_A should be denied: {tends}"
+assert any((not e["is_error"]) and "PAR_B" in e["result"] for e in tends), f"PAR_B should run: {tends}"
+tends_turn = [e for e in all_ev if e.get("type") == "turn_end"]
+assert "cache_read" in tends_turn[0]["usage"] and "cache_write" in tends_turn[0]["usage"]
+
+# 4. get_state & get_messages return rich payload
+send({"id":"gm","type":"get_messages"})
+evs = recv_until(lambda e: e.get("id") == "gm")
+assert evs[-1]["count"] >= 2 and isinstance(evs[-1]["messages"], list) and len(evs[-1]["messages"]) == evs[-1]["count"]
+
+send({"id":"gs","type":"get_state"})
+evs = recv_until(lambda e: e.get("id") == "gs")
+d = evs[-1]["data"]
+assert d["session_path"] and d["require_approve"] is True and "total_usage" in d
+old_path = d["session_path"]
+
+# 5. Bug #2: new_session mints a fresh session id and new file path
+send({"id":"ns","type":"new_session"})
+evs = recv_until(lambda e: e.get("id") == "ns")
+assert evs[-1]["success"] and evs[-1]["session_id"]
+send({"id":"gs2","type":"get_state"})
+evs = recv_until(lambda e: e.get("id") == "gs2")
+assert evs[-1]["data"]["session_path"] == "" and evs[-1]["data"]["messages"] == 0
+
+# 6. load_session restores old_path
+send({"id":"ls","type":"load_session","path":old_path})
+evs = recv_until(lambda e: e.get("id") == "ls")
+assert evs[-1]["success"] and evs[-1]["count"] >= 2
+
+# 7. P0 mid-stream abort cancels slow request immediately
+state["mode"] = "slow"
+state["slow_started"].clear()
+send({"id":"pslow","type":"prompt","message":"slow"})
+assert state["slow_started"].wait(timeout=5.0)
+time.sleep(0.15)
+t_abort = time.time()
+send({"id":"ab","type":"abort"})
+evs = recv_until(lambda e: e.get("type") == "agent_end" and e.get("request_id") == "pslow", timeout=3.0)
+dt = time.time() - t_abort
+assert evs[-1]["aborted"] is True and dt < 2.0, f"abort too slow or flag missing: dt={dt:.2f} ev={evs[-1]}"
+
+send({"id":"sh","type":"shutdown"})
+recv_until(lambda e: e.get("id") == "sh")
+proc.wait(timeout=3)
+srv.shutdown()
+print("   RPC P0/P1 E2E verified: approvals, parallel bash guard, mid-stream abort, new_session, load_session, get_messages!")
+PY
+
 echo "ALL E2E TESTS PASSED!"
