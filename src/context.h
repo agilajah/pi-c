@@ -7,9 +7,21 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+typedef struct PiContextOptions {
+    const char *system_prompt_override;
+    const char *const *append_prompts;
+    size_t append_prompt_count;
+    const char *const *extra_skills;
+    size_t extra_skill_count;
+    bool no_skills;
+    bool no_context_files;
+    const char *agent_mode_note;
+} PiContextOptions;
+
 /* Build the full Pi system prompt including discovered AGENTS.md/CLAUDE.md,
  * .pi/SYSTEM.md, skills summary, and extension system notes. */
 char *pi_context_build_system_prompt(const char *cwd, const PiExtRuntime *rt);
+char *pi_context_build_system_prompt_ex(const char *cwd, const PiExtRuntime *rt, const PiContextOptions *opts);
 
 /* Return MIME type ("image/png", etc.) if path has an image extension, else NULL. */
 const char *pi_image_mime_for_path(const char *path);

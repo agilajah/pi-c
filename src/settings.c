@@ -9,6 +9,50 @@
 #include <sys/stat.h>
 #include <time.h>
 
+static char *g_agent_dir_override = NULL;
+static char *g_session_dir_override = NULL;
+static bool g_offline_override = false;
+
+void pi_settings_set_agent_dir(const char *dir) {
+    free(g_agent_dir_override);
+    g_agent_dir_override = (dir && dir[0]) ? pi_strdup(dir) : NULL;
+}
+
+char *pi_settings_agent_dir(void) {
+    if (g_agent_dir_override && g_agent_dir_override[0]) return pi_strdup(g_agent_dir_override);
+    const char *env = getenv("PI_CODING_AGENT_DIR");
+    if (env && env[0]) return pi_strdup(env);
+    char *home = pi_home_dir();
+    char *p = pi_path_join(home, ".pi/agent");
+    free(home);
+    return p;
+}
+
+void pi_settings_set_session_dir(const char *dir) {
+    free(g_session_dir_override);
+    g_session_dir_override = (dir && dir[0]) ? pi_strdup(dir) : NULL;
+}
+
+char *pi_settings_session_dir(void) {
+    if (g_session_dir_override && g_session_dir_override[0]) return pi_strdup(g_session_dir_override);
+    const char *env = getenv("PI_CODING_AGENT_SESSION_DIR");
+    if (env && env[0]) return pi_strdup(env);
+    return NULL;
+}
+
+void pi_settings_set_offline(bool offline) {
+    g_offline_override = offline;
+}
+
+bool pi_settings_is_offline(void) {
+    if (g_offline_override) return true;
+    const char *env = getenv("PI_OFFLINE");
+    if (env && (strcmp(env, "1") == 0 || pi_strcasecmp(env, "true") == 0 || pi_strcasecmp(env, "yes") == 0)) {
+        return true;
+    }
+    return false;
+}
+
 static char *settings_path(void) {
     char *home = pi_home_dir();
     char *p = pi_path_join(home, ".pi/c-settings.json");
@@ -17,9 +61,9 @@ static char *settings_path(void) {
 }
 
 static char *primary_auth_path(void) {
-    char *home = pi_home_dir();
-    char *p = pi_path_join(home, ".pi/agent/auth.json");
-    free(home);
+    char *adir = pi_settings_agent_dir();
+    char *p = pi_path_join(adir, "auth.json");
+    free(adir);
     return p;
 }
 
@@ -41,6 +85,7 @@ int64_t pi_epoch_ms(void) {
 void pi_settings_defaults(PiSettings *st) {
     memset(st, 0, sizeof(*st));
     snprintf(st->default_thinking, sizeof(st->default_thinking), "off");
+    snprintf(st->theme, sizeof(st->theme), "dark");
     st->expand_tools = false;
     st->show_thinking = true;
 }
@@ -59,9 +104,11 @@ bool pi_settings_load(PiSettings *st) {
     const char *dp = json_get_str(root, "default_provider", "");
     const char *dm = json_get_str(root, "default_model", "");
     const char *dt = json_get_str(root, "default_thinking", "off");
+    const char *th = json_get_str(root, "theme", "dark");
     if (dp[0]) snprintf(st->default_provider, sizeof(st->default_provider), "%s", dp);
     if (dm[0]) snprintf(st->default_model, sizeof(st->default_model), "%s", dm);
     if (dt[0]) snprintf(st->default_thinking, sizeof(st->default_thinking), "%s", dt);
+    if (th[0]) snprintf(st->theme, sizeof(st->theme), "%s", th);
     st->expand_tools = json_get_bool(root, "expand_tools", false);
     st->show_thinking = json_get_bool(root, "show_thinking", true);
 
@@ -80,6 +127,8 @@ bool pi_settings_save(const PiSettings *st) {
     json_write_escaped(&sb, st->default_model);
     sb_puts(&sb, ",\n  \"default_thinking\": ");
     json_write_escaped(&sb, st->default_thinking[0] ? st->default_thinking : "off");
+    sb_puts(&sb, ",\n  \"theme\": ");
+    json_write_escaped(&sb, st->theme[0] ? st->theme : "dark");
     sb_printf(&sb, ",\n  \"expand_tools\": %s", st->expand_tools ? "true" : "false");
     sb_printf(&sb, ",\n  \"show_thinking\": %s\n}\n", st->show_thinking ? "true" : "false");
 
@@ -280,6 +329,10 @@ static const char *env_key_for_provider(const char *provider, bool *optional_out
     if (!env_name) return NULL;
     const char *v = getenv(env_name);
     if ((!v || !v[0]) && alt) v = getenv(alt);
+    if ((!v || !v[0]) && strcmp(provider, "anthropic") == 0) {
+        v = getenv("ANTHROPIC_AUTH_TOKEN");
+        if (!v || !v[0]) v = getenv("ANTHROPIC_OAUTH_TOKEN");
+    }
     return v;
 }
 

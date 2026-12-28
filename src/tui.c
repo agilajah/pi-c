@@ -5,6 +5,37 @@
 #include "rebuild.h"
 #include "screen.h"
 #include "settings.h"
+#include "theme.h"
+
+#undef PI_BG_USER
+#undef PI_BG_TOOL_OK
+#undef PI_BG_TOOL_ERR
+#undef PI_BG_MODAL
+#undef PI_BG_SEL
+#undef PI_FG_TEXT
+#undef PI_FG_DIM
+#undef PI_FG_AMBER
+#undef PI_FG_CYAN
+#undef PI_FG_GREEN
+#undef PI_FG_RED
+#undef PI_FG_PURPLE
+#undef PI_FG_BLUE
+#undef PI_FG_BORDER
+
+#define PI_BG_USER     (pi_theme_active()->bg_user)
+#define PI_BG_TOOL_OK  (pi_theme_active()->bg_tool_ok)
+#define PI_BG_TOOL_ERR (pi_theme_active()->bg_tool_err)
+#define PI_BG_MODAL    (pi_theme_active()->bg_modal)
+#define PI_BG_SEL      (pi_theme_active()->bg_sel)
+#define PI_FG_TEXT     (pi_theme_active()->fg_text)
+#define PI_FG_DIM      (pi_theme_active()->fg_dim)
+#define PI_FG_AMBER    (pi_theme_active()->fg_amber)
+#define PI_FG_CYAN     (pi_theme_active()->fg_cyan)
+#define PI_FG_GREEN    (pi_theme_active()->fg_green)
+#define PI_FG_RED      (pi_theme_active()->fg_red)
+#define PI_FG_PURPLE   (pi_theme_active()->fg_purple)
+#define PI_FG_BLUE     (pi_theme_active()->fg_blue)
+#define PI_FG_BORDER   (pi_theme_active()->fg_border)
 
 #include <ctype.h>
 #include <dirent.h>
@@ -196,6 +227,14 @@ static const SlashEntry kBuiltinSlash[] = {
     { "logout",   "Remove saved provider API key" },
     { "resume",   "Browse and load a saved session" },
     { "sessions", "Alias for /resume" },
+    { "tree",     "Rewind/branch session to an earlier message" },
+    { "rewind",   "Alias for /tree" },
+    { "fork",     "Fork current session into a new JSONL file" },
+    { "name",     "Set or show session display name" },
+    { "mode",     "Switch mode (default|plan|review|fast)" },
+    { "theme",    "Switch TUI theme (dark|light|orbital|blood|<file>)" },
+    { "copy",     "Copy last assistant reply to clipboard" },
+    { "templates","List loaded prompt templates" },
     { "new",      "Start a fresh session" },
     { "clear",    "Clear transcript and start fresh session" },
     { "compact",  "Summarize older messages to shrink context" },
@@ -227,6 +266,7 @@ typedef enum ModalKind {
     MODAL_LOGOUT,
     MODAL_THINKING,
     MODAL_RESUME,
+    MODAL_TREE,
     MODAL_SETTINGS,
     MODAL_HOTKEYS,
     MODAL_CONFIRM
@@ -305,6 +345,10 @@ typedef struct TuiState {
     StrBuf ctx_summary;
     StrBuf skill_summary;
 
+    /* Follow-up prompt queue while streaming */
+    char *queued_prompts[16];
+    size_t queued_count;
+
     bool quit;
     int64_t last_ctrl_c_ms;
 } TuiState;
@@ -331,9 +375,11 @@ static void save_active_model_settings(TuiState *ts) {
 
 static const char *thinking_border_color(PiThinkingLevel tl) {
     switch (tl) {
+        case PI_THINK_MINIMAL: return PI_FG_DIM;
         case PI_THINK_LOW: return PI_FG_BLUE;
         case PI_THINK_MEDIUM: return PI_FG_AMBER;
         case PI_THINK_HIGH: return PI_FG_PURPLE;
+        case PI_THINK_XHIGH: return PI_FG_RED;
         default: return PI_FG_BORDER;
     }
 }
@@ -508,19 +554,86 @@ static void ensure_files_loaded(TuiState *ts) {
     scan_workspace_files_rec(ts->ag->cwd, ts->ag->cwd, ts, 0);
 }
 
-/* ---------- Inline Markdown Formatting ---------- */
+/* ---------- Inline Markdown & Code Syntax Highlighting ---------- */
+static bool is_code_keyword(const char *w, size_t len) {
+    static const char *const kWords[] = {
+        "if", "else", "for", "while", "do", "switch", "case", "break", "continue",
+        "return", "struct", "typedef", "enum", "union", "const", "static", "extern",
+        "void", "int", "char", "long", "short", "float", "double", "bool", "size_t",
+        "true", "false", "null", "NULL", "nil", "None", "True", "False",
+        "function", "async", "await", "let", "var", "import", "export", "from",
+        "class", "def", "fn", "pub", "mut", "match", "try", "catch", "throw",
+        "new", "this", "self", "sizeof", "include", "define", "ifdef", "endif",
+        "package", "func", "defer", "go", "select", "range", "type", "interface",
+        "echo", "fi", "then", "done", "esac", "local", NULL
+    };
+    for (int i = 0; kWords[i]; i++) {
+        if (strlen(kWords[i]) == len && strncmp(w, kWords[i], len) == 0) return true;
+    }
+    return false;
+}
+
+static void style_code_line(const char *line, StrBuf *out) {
+    for (size_t i = 0; line[i]; ) {
+        if ((line[i] == '/' && line[i + 1] == '/') ||
+            (line[i] == '#' && (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t'))) {
+            sb_puts(out, PI_FG_DIM);
+            sb_puts(out, line + i);
+            sb_puts(out, PI_RST);
+            return;
+        }
+        if (line[i] == '"' || line[i] == '\'') {
+            char q = line[i];
+            size_t j = i + 1;
+            while (line[j] && line[j] != q) {
+                if (line[j] == '\\' && line[j + 1]) j++;
+                j++;
+            }
+            if (line[j] == q) j++;
+            sb_puts(out, PI_FG_GREEN);
+            sb_putn(out, line + i, j - i);
+            sb_puts(out, PI_RST);
+            i = j;
+            continue;
+        }
+        if (isdigit((unsigned char)line[i]) && (i == 0 || (!isalnum((unsigned char)line[i - 1]) && line[i - 1] != '_'))) {
+            size_t j = i;
+            while (isalnum((unsigned char)line[j]) || line[j] == '.' || line[j] == '_') j++;
+            sb_puts(out, PI_FG_PURPLE);
+            sb_putn(out, line + i, j - i);
+            sb_puts(out, PI_RST);
+            i = j;
+            continue;
+        }
+        if (isalpha((unsigned char)line[i]) || line[i] == '_') {
+            size_t j = i;
+            while (isalnum((unsigned char)line[j]) || line[j] == '_') j++;
+            if (is_code_keyword(line + i, j - i)) {
+                sb_puts(out, PI_FG_CYAN);
+                sb_putn(out, line + i, j - i);
+                sb_puts(out, PI_RST);
+            } else {
+                sb_puts(out, PI_FG_TEXT);
+                sb_putn(out, line + i, j - i);
+                sb_puts(out, PI_RST);
+            }
+            i = j;
+            continue;
+        }
+        sb_putc(out, line[i++]);
+    }
+}
+
 static void style_markdown_line(const char *line, StrBuf *out, bool *in_code) {
     if (pi_starts_with(line, "```")) {
         *in_code = !(*in_code);
-        sb_puts(out, PI_FG_CYAN);
+        sb_puts(out, PI_FG_DIM);
         sb_puts(out, line);
         sb_puts(out, PI_RST);
         return;
     }
     if (*in_code) {
-        sb_puts(out, PI_FG_CYAN);
-        sb_puts(out, line);
-        sb_puts(out, PI_RST);
+        style_code_line(line, out);
         return;
     }
     if (pi_starts_with(line, "#")) {
@@ -852,6 +965,24 @@ static void update_autocomplete(TuiState *ts) {
                 ts->ac_match_count++;
             }
         }
+        for (size_t i = 0; i < ts->ag->js_ext.cmd_count && ts->ac_match_count < 64; i++) {
+            const char *en = ts->ag->js_ext.commands[i].name;
+            if (!q[0] || pi_icontains(en, q)) {
+                snprintf(ts->ac_match_buf[ts->ac_match_count], 256, "/%s", en);
+                snprintf(ts->ac_match_desc[ts->ac_match_count], 128, "%s",
+                    ts->ag->js_ext.commands[i].description ? ts->ag->js_ext.commands[i].description : "js extension command");
+                ts->ac_match_count++;
+            }
+        }
+        for (size_t i = 0; i < ts->ag->templates.count && ts->ac_match_count < 64; i++) {
+            const char *tn = ts->ag->templates.items[i].name;
+            if (!q[0] || pi_icontains(tn, q)) {
+                snprintf(ts->ac_match_buf[ts->ac_match_count], 256, "/%s", tn);
+                snprintf(ts->ac_match_desc[ts->ac_match_count], 128, "%s",
+                    ts->ag->templates.items[i].description ? ts->ag->templates.items[i].description : "prompt template");
+                ts->ac_match_count++;
+            }
+        }
         if (ts->ac_match_count > 0) {
             ts->ac_active = true;
             if (ts->ac_sel >= (int)ts->ac_match_count) ts->ac_sel = 0;
@@ -918,8 +1049,10 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
         *show_cur_out = true;
 
         if (n == 0) {
-            sb_reset(&ln);
-            pi_append_padded_line(&ln, PI_FG_DIM "(no matching models)", PI_BG_MODAL, w, 2);
+            StrBuf em; sb_init(&em);
+            sb_printf(&em, "%s(no matching models)", PI_FG_DIM);
+            sb_reset(&ln); pi_append_padded_line(&ln, em.data, PI_BG_MODAL, w, 2);
+            sb_free(&em);
             pi_screen_push_line(sc, ln.data);
         } else {
             for (int i = 0; i < max_show && (size_t)(ts->modal_scroll + i) < n; i++) {
@@ -929,7 +1062,8 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
                 bool active = (ts->ag->model && strcmp(ts->ag->model->provider, m->provider) == 0 && strcmp(ts->ag->model->id, m->id) == 0);
                 PiAuthStatus ast = pi_auth_status(m->provider, NULL);
                 bool auth = (ast != PI_AUTH_NONE);
-                const char *auth_dot = (ast == PI_AUTH_OAUTH) ? PI_FG_CYAN "✓" : (auth ? PI_FG_GREEN "✓" : PI_FG_DIM "○");
+                const char *auth_col = (ast == PI_AUTH_OAUTH) ? PI_FG_CYAN : (auth ? PI_FG_GREEN : PI_FG_DIM);
+                const char *auth_sym = auth ? "✓" : "○";
                 const char *bg = sel ? PI_BG_SEL : PI_BG_MODAL;
                 char ctx_buf[16];
                 fmt_ctx(m->context_window, ctx_buf, sizeof(ctx_buf));
@@ -943,12 +1077,13 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
                 snprintf(id_trunc, sizeof(id_trunc), "%s", m->id);
                 if (strlen(m->id) > 34) { id_trunc[32] = '.'; id_trunc[33] = '.'; id_trunc[34] = '\0'; }
                 StrBuf row; sb_init(&row);
-                sb_printf(&row, "%s%s %s%s%s %-14s %-34s %s%-5s %-11s%s%s",
-                    active ? PI_FG_CYAN "●" : " ",
+                sb_printf(&row, "%s%s%s %s%s%s%s %-14s %-34s %s%-5s %-11s%s%s",
+                    active ? PI_FG_CYAN : "",
+                    active ? "●" : " ",
                     bg,
-                    auth_dot,
+                    auth_col, auth_sym,
                     bg,
-                    sel ? "\x1b[1m" PI_FG_TEXT : PI_FG_TEXT,
+                    sel ? "\x1b[1m" : "",
                     m->provider,
                     id_trunc,
                     PI_FG_DIM,
@@ -999,8 +1134,9 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
             const char *bg = ((int)i == ts->modal_sel) ? PI_BG_SEL : PI_BG_MODAL;
             PiAuthStatus st = pi_auth_status(ops[i].id, NULL);
             StrBuf row; sb_init(&row);
-            sb_printf(&row, "%s%s %-30s %s%-16s %s%s",
-                st == PI_AUTH_OAUTH ? PI_FG_CYAN "✓" : (st != PI_AUTH_NONE ? PI_FG_GREEN "✓" : PI_FG_DIM "○"),
+            sb_printf(&row, "%s%s%s %-30s %s%-16s %s%s",
+                st == PI_AUTH_OAUTH ? PI_FG_CYAN : (st != PI_AUTH_NONE ? PI_FG_GREEN : PI_FG_DIM),
+                st != PI_AUTH_NONE ? "✓" : "○",
                 bg, ops[i].label,
                 PI_FG_DIM, ops[i].flow_hint,
                 st != PI_AUTH_NONE ? PI_FG_CYAN : PI_FG_DIM,
@@ -1065,8 +1201,9 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
             const char *bg = sel ? PI_BG_SEL : PI_BG_MODAL;
             PiAuthStatus st = pi_auth_status(provs[idx], NULL);
             StrBuf row; sb_init(&row);
-            sb_printf(&row, "%s%s %-15s %s%s%s",
-                st != PI_AUTH_NONE ? PI_FG_GREEN "✓" : PI_FG_DIM "○",
+            sb_printf(&row, "%s%s%s %-15s %s%s%s",
+                st != PI_AUTH_NONE ? PI_FG_GREEN : PI_FG_DIM,
+                st != PI_AUTH_NONE ? "✓" : "○",
                 bg, provs[idx],
                 st != PI_AUTH_NONE ? PI_FG_GREEN : PI_FG_DIM,
                 pi_auth_status_label(st), bg);
@@ -1092,24 +1229,74 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
         *cur_col_out = 4 + (int)ts->modal_query.len;
         *show_cur_out = true;
     } else if (ts->modal == MODAL_THINKING) {
-        const char *levels[] = { "off", "low", "medium", "high" };
-        const char *desc[] = { "No extended reasoning", "Light reasoning budget (2k)", "Balanced reasoning budget (8k)", "Deep reasoning budget (16k)" };
+        const char *levels[] = { "off", "minimal", "low", "medium", "high", "xhigh" };
+        const char *desc[] = {
+            "No extended reasoning",
+            "Minimal reasoning budget (1k)",
+            "Light reasoning budget (2k)",
+            "Balanced reasoning budget (8k)",
+            "Deep reasoning budget (16k)",
+            "Maximum reasoning budget (32k)"
+        };
         StrBuf hdr; sb_init(&hdr);
         sb_printf(&hdr, "%s\x1b[1mThinking Level%s%s  %s[Enter apply & save · Esc close]%s",
             PI_FG_CYAN, PI_RST, PI_BG_MODAL, PI_FG_DIM, PI_BG_MODAL);
         sb_reset(&ln); pi_append_padded_line(&ln, hdr.data, PI_BG_MODAL, w, 1);
         pi_screen_push_line(sc, ln.data);
         sb_free(&hdr);
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 6; i++) {
             bool sel = (i == ts->modal_sel);
             bool active = ((int)ts->ag->thinking == i);
             const char *bg = sel ? PI_BG_SEL : PI_BG_MODAL;
             StrBuf row; sb_init(&row);
-            sb_printf(&row, "%s%s %-8s %s%s%s",
-                active ? PI_FG_PURPLE "●" : " ", bg, levels[i], PI_FG_DIM, desc[i], bg);
+            sb_printf(&row, "%s%s%s %-9s %s%s%s",
+                active ? PI_FG_PURPLE : "", active ? "●" : " ", bg, levels[i], PI_FG_DIM, desc[i], bg);
             sb_reset(&ln); pi_append_padded_line(&ln, row.data, bg, w, 2);
             pi_screen_push_line(sc, ln.data);
             sb_free(&row);
+        }
+        *show_cur_out = false;
+    } else if (ts->modal == MODAL_TREE) {
+        StrBuf hdr; sb_init(&hdr);
+        sb_printf(&hdr, "%s\x1b[1mSession Tree / Rewind (%zu messages)%s%s  %s[Enter branch here · Esc close]%s",
+            PI_FG_CYAN, ts->ag->session.msg_count, PI_RST, PI_BG_MODAL, PI_FG_DIM, PI_BG_MODAL);
+        sb_reset(&ln); pi_append_padded_line(&ln, hdr.data, PI_BG_MODAL, w, 1);
+        pi_screen_push_line(sc, ln.data);
+        sb_free(&hdr);
+        if (ts->ag->session.msg_count == 0) {
+            StrBuf em; sb_init(&em);
+            sb_printf(&em, "%s(empty session)", PI_FG_DIM);
+            sb_reset(&ln); pi_append_padded_line(&ln, em.data, PI_BG_MODAL, w, 2);
+            sb_free(&em);
+            pi_screen_push_line(sc, ln.data);
+        } else {
+            int max_show = 10;
+            if (ts->modal_sel < ts->modal_scroll) ts->modal_scroll = ts->modal_sel;
+            if (ts->modal_sel >= ts->modal_scroll + max_show) ts->modal_scroll = ts->modal_sel - max_show + 1;
+            for (int i = 0; i < max_show && (size_t)(ts->modal_scroll + i) < ts->ag->session.msg_count; i++) {
+                int idx = ts->modal_scroll + i;
+                const PiMessage *m = &ts->ag->session.messages[idx];
+                char preview[80] = {0};
+                for (size_t b = 0; b < m->block_count; b++) {
+                    if (m->blocks[b].type == PI_BLOCK_TEXT && m->blocks[b].text) {
+                        snprintf(preview, sizeof(preview), "%s", m->blocks[b].text);
+                        break;
+                    } else if (m->blocks[b].type == PI_BLOCK_TOOL_CALL && m->blocks[b].name) {
+                        snprintf(preview, sizeof(preview), "[call %s]", m->blocks[b].name);
+                        break;
+                    } else if (m->blocks[b].type == PI_BLOCK_TOOL_RESULT && m->blocks[b].name) {
+                        snprintf(preview, sizeof(preview), "[result %s]", m->blocks[b].name);
+                        break;
+                    }
+                }
+                for (size_t k = 0; preview[k]; k++) if (preview[k] == '\n' || preview[k] == '\r') preview[k] = ' ';
+                const char *bg = (idx == ts->modal_sel) ? PI_BG_SEL : PI_BG_MODAL;
+                StrBuf row; sb_init(&row);
+                sb_printf(&row, "%s#%-3d %-9s %s%s%s", PI_FG_CYAN, idx + 1, pi_role_name(m->role), PI_FG_TEXT, preview, bg);
+                sb_reset(&ln); pi_append_padded_line(&ln, row.data, bg, w, 2);
+                pi_screen_push_line(sc, ln.data);
+                sb_free(&row);
+            }
         }
         *show_cur_out = false;
     } else if (ts->modal == MODAL_RESUME) {
@@ -1120,7 +1307,10 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
         pi_screen_push_line(sc, ln.data);
         sb_free(&hdr);
         if (ts->resume_count == 0) {
-            sb_reset(&ln); pi_append_padded_line(&ln, PI_FG_DIM "(no saved sessions for this directory)", PI_BG_MODAL, w, 2);
+            StrBuf em; sb_init(&em);
+            sb_printf(&em, "%s(no saved sessions for this directory)", PI_FG_DIM);
+            sb_reset(&ln); pi_append_padded_line(&ln, em.data, PI_BG_MODAL, w, 2);
+            sb_free(&em);
             pi_screen_push_line(sc, ln.data);
         } else {
             int max_show = 8;
@@ -1145,8 +1335,8 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
         sb_free(&hdr);
         const char *labels[3] = { "Expand tool outputs", "Show thinking blocks", "Save current model as default" };
         char vals[3][64];
-        snprintf(vals[0], 64, "%s", ts->settings.expand_tools ? PI_FG_GREEN "ON" : PI_FG_DIM "OFF");
-        snprintf(vals[1], 64, "%s", ts->settings.show_thinking ? PI_FG_GREEN "ON" : PI_FG_DIM "OFF");
+        snprintf(vals[0], 64, "%s%s", ts->settings.expand_tools ? PI_FG_GREEN : PI_FG_DIM, ts->settings.expand_tools ? "ON" : "OFF");
+        snprintf(vals[1], 64, "%s%s", ts->settings.show_thinking ? PI_FG_GREEN : PI_FG_DIM, ts->settings.show_thinking ? "ON" : "OFF");
         snprintf(vals[2], 64, "%s%s/%s", PI_FG_CYAN, ts->ag->model->provider, ts->ag->model->id);
         for (int i = 0; i < 3; i++) {
             const char *bg = (i == ts->modal_sel) ? PI_BG_SEL : PI_BG_MODAL;
@@ -1191,7 +1381,10 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
         sb_reset(&ln); pi_append_padded_line(&ln, hdr.data, PI_BG_MODAL, w, 1);
         pi_screen_push_line(sc, ln.data);
         sb_free(&hdr);
-        sb_reset(&ln); pi_append_padded_line(&ln, PI_FG_TEXT "Press [y] to allow, [n] or [Esc] to deny", PI_BG_MODAL, w, 2);
+        StrBuf pr; sb_init(&pr);
+        sb_printf(&pr, "%sPress [y] to allow, [n] or [Esc] to deny", PI_FG_TEXT);
+        sb_reset(&ln); pi_append_padded_line(&ln, pr.data, PI_BG_MODAL, w, 2);
+        sb_free(&pr);
         pi_screen_push_line(sc, ln.data);
         *show_cur_out = false;
     }
@@ -1224,7 +1417,11 @@ static int modal_height(const TuiState *ts) {
             return 1 + show;
         }
         case MODAL_LOGIN_KEY: return 2;
-        case MODAL_THINKING: return 5;
+        case MODAL_THINKING: return 7;
+        case MODAL_TREE: {
+            int show = ts->ag->session.msg_count == 0 ? 1 : (ts->ag->session.msg_count > 10 ? 10 : (int)ts->ag->session.msg_count);
+            return 1 + show;
+        }
         case MODAL_RESUME: {
             int show = ts->resume_count == 0 ? 1 : (ts->resume_count > 8 ? 8 : (int)ts->resume_count);
             return 1 + show;
@@ -1319,9 +1516,14 @@ static void render_frame(TuiState *ts) {
         int64_t elapsed = pi_now_ms() - ts->busy_start_ms;
         if (elapsed < 0) elapsed = 0;
         const char *phase = ts->busy_phase ? ts->busy_phase : "Working";
-        char label[112];
-        snprintf(label, sizeof(label), "── %s %s %.1fs (esc to interrupt) ",
-            kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0);
+        char label[144];
+        if (ts->queued_count > 0) {
+            snprintf(label, sizeof(label), "── %s %s %.1fs [queued: %zu] (esc stop) ",
+                kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0, ts->queued_count);
+        } else {
+            snprintf(label, sizeof(label), "── %s %s %.1fs (esc to interrupt) ",
+                kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0);
+        }
         sb_puts(&top, label);
         int rem = cols - (int)pi_utf8_display_width(label);
         pi_append_repeat(&top, "─", rem > 0 ? rem : 0);
@@ -1397,6 +1599,9 @@ static void render_frame(TuiState *ts) {
 
     StrBuf right2; sb_init(&right2);
     bool has_key = pi_model_has_auth(ts->ag->model, NULL);
+    if (ts->ag->mode_name[0] && strcmp(ts->ag->mode_name, "default") != 0) {
+        sb_printf(&right2, "%s[%s]%s ", PI_FG_AMBER, ts->ag->mode_name, PI_RST);
+    }
     sb_printf(&right2, "%s(%s) %s • %s%s",
         PI_FG_DIM,
         ts->ag->model ? ts->ag->model->provider : "-",
@@ -1450,6 +1655,54 @@ static void tui_poll_tick(void *ud) {
         need_redraw = true;
     } else if (ev.kind == KEY_PGDN) {
         ts->scroll_from_bottom -= 8;
+        if (ts->scroll_from_bottom < 0) ts->scroll_from_bottom = 0;
+        need_redraw = true;
+    } else if (ev.kind == KEY_MOUSE_UP) {
+        ts->scroll_from_bottom += 3;
+        need_redraw = true;
+    } else if (ev.kind == KEY_MOUSE_DOWN) {
+        ts->scroll_from_bottom -= 3;
+        if (ts->scroll_from_bottom < 0) ts->scroll_from_bottom = 0;
+        need_redraw = true;
+    } else if (ev.kind == KEY_CHAR) {
+        sb_reserve(&ts->editor, 1);
+        if (ts->editor.data && ts->cursor < ts->editor.len) {
+            memmove(ts->editor.data + ts->cursor + 1, ts->editor.data + ts->cursor, ts->editor.len - ts->cursor + 1);
+            ts->editor.data[ts->cursor] = (char)ev.ch;
+            ts->editor.len++;
+            ts->cursor++;
+        } else {
+            sb_putc(&ts->editor, (char)ev.ch);
+            ts->cursor = ts->editor.len;
+        }
+        need_redraw = true;
+    } else if (ev.kind == KEY_BACKSPACE && ts->cursor > 0) {
+        memmove(ts->editor.data + ts->cursor - 1, ts->editor.data + ts->cursor, ts->editor.len - ts->cursor + 1);
+        ts->editor.len--;
+        ts->cursor--;
+        need_redraw = true;
+    } else if (ev.kind == KEY_LEFT && ts->cursor > 0) {
+        ts->cursor--;
+        need_redraw = true;
+    } else if (ev.kind == KEY_RIGHT && ts->cursor < ts->editor.len) {
+        ts->cursor++;
+        need_redraw = true;
+    } else if (ev.kind == KEY_CTRL_U && ts->cursor > 0) {
+        memmove(ts->editor.data, ts->editor.data + ts->cursor, ts->editor.len - ts->cursor + 1);
+        ts->editor.len -= ts->cursor;
+        ts->cursor = 0;
+        need_redraw = true;
+    } else if (ev.kind == KEY_ENTER && ts->editor.len > 0) {
+        char *line = sb_take(&ts->editor);
+        ts->cursor = 0;
+        char *tr = pi_trim_inplace(line);
+        if (tr[0] && ts->queued_count < 16) {
+            ts->queued_prompts[ts->queued_count++] = pi_strdup(tr);
+            char qmsg[64];
+            snprintf(qmsg, sizeof(qmsg), "Queued follow-up (%zu)", ts->queued_count);
+            set_toast(ts, qmsg);
+        }
+        free(line);
         need_redraw = true;
     }
 
@@ -1706,12 +1959,26 @@ static void start_oauth_login_modal(TuiState *ts, const char *provider) {
 }
 
 static void cycle_thinking(TuiState *ts) {
-    int next = ((int)ts->ag->thinking + 1) % 4;
+    int next = ((int)ts->ag->thinking + 1) % 6;
     ts->ag->thinking = (PiThinkingLevel)next;
     save_active_model_settings(ts);
     char msg[64];
     snprintf(msg, sizeof(msg), "Thinking: %s", pi_thinking_name(ts->ag->thinking));
     set_toast(ts, msg);
+}
+
+static bool model_matches_cycle_filter(const PiAgent *ag, const PiModelInfo *m) {
+    if (!ag || ag->model_cycle_pattern_count == 0) return true;
+    char combo[320];
+    snprintf(combo, sizeof(combo), "%s/%s", m->provider, m->id);
+    for (size_t i = 0; i < ag->model_cycle_pattern_count; i++) {
+        const char *pat = ag->model_cycle_patterns[i];
+        if (pi_glob_match(pat, combo) || pi_glob_match(pat, m->id) ||
+            pi_icontains(combo, pat)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void cycle_model(TuiState *ts) {
@@ -1720,6 +1987,7 @@ static void cycle_model(TuiState *ts) {
     if (total == 0) return;
     int cur = -1;
     bool any_auth = false;
+    bool any_pat = (ts->ag->model_cycle_pattern_count > 0);
     for (size_t i = 0; i < total; i++) {
         if (pi_model_has_auth(&all[i], NULL)) any_auth = true;
         if (ts->ag->model && strcmp(all[i].provider, ts->ag->model->provider) == 0 && strcmp(all[i].id, ts->ag->model->id) == 0) {
@@ -1728,6 +1996,7 @@ static void cycle_model(TuiState *ts) {
     }
     for (size_t step = 1; step <= total; step++) {
         size_t idx = (size_t)((cur + (int)step) % (int)total);
+        if (any_pat && !model_matches_cycle_filter(ts->ag, &all[idx])) continue;
         if (!any_auth || pi_model_has_auth(&all[idx], NULL)) {
             char err[128];
             if (pi_agent_set_model(ts->ag, all[idx].provider, all[idx].id, NULL, err, sizeof(err))) {
@@ -1858,12 +2127,24 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
         }
     } else if (ts->modal == MODAL_THINKING) {
         if (ev.kind == KEY_UP && ts->modal_sel > 0) ts->modal_sel--;
-        else if (ev.kind == KEY_DOWN && ts->modal_sel < 3) ts->modal_sel++;
+        else if (ev.kind == KEY_DOWN && ts->modal_sel < 5) ts->modal_sel++;
         else if (ev.kind == KEY_ENTER || ev.kind == KEY_CTRL_S) {
             ts->ag->thinking = (PiThinkingLevel)ts->modal_sel;
             save_active_model_settings(ts);
             char msg[64];
             snprintf(msg, sizeof(msg), "Thinking: %s (saved)", pi_thinking_name(ts->ag->thinking));
+            set_toast(ts, msg);
+            ts->modal = MODAL_NONE;
+        }
+    } else if (ts->modal == MODAL_TREE) {
+        if (ev.kind == KEY_UP && ts->modal_sel > 0) ts->modal_sel--;
+        else if (ev.kind == KEY_DOWN && ts->modal_sel + 1 < (int)ts->ag->session.msg_count) ts->modal_sel++;
+        else if (ev.kind == KEY_ENTER && ts->ag->session.msg_count > 0) {
+            size_t keep = (size_t)(ts->modal_sel + 1);
+            pi_session_rewind(&ts->ag->session, keep);
+            populate_items_from_session(ts);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Branched at message #%zu", keep);
             set_toast(ts, msg);
             ts->modal = MODAL_NONE;
         }
@@ -1904,45 +2185,59 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
 
 /* ---------- Execute Slash Command ---------- */
 static void run_prompt_turn(TuiState *ts, const char *prompt) {
-    char *expanded = pi_context_expand_at_files(ts->ag->cwd, prompt, NULL, 0);
-    add_item(ts, ITEM_USER, prompt);
-    ts->scroll_from_bottom = 0;
-    ts->busy = true;
-    ts->busy_start_ms = pi_now_ms();
-    ts->turn_start_ms = ts->busy_start_ms;
-    ts->first_token_ms = 0;
-    ts->last_render_ms = ts->busy_start_ms;
-    ts->busy_phase = "Connecting";
-    ts->active_think_idx = -1;
-    ts->active_asst_idx = -1;
-    render_frame(ts);
+    char *next_prompt = pi_strdup(prompt ? prompt : "");
+    while (next_prompt && next_prompt[0]) {
+        char *expanded = pi_context_expand_at_files(ts->ag->cwd, next_prompt, NULL, 0);
+        add_item(ts, ITEM_USER, next_prompt);
+        free(next_prompt);
+        next_prompt = NULL;
+        ts->scroll_from_bottom = 0;
+        ts->busy = true;
+        ts->busy_start_ms = pi_now_ms();
+        ts->turn_start_ms = ts->busy_start_ms;
+        ts->first_token_ms = 0;
+        ts->last_render_ms = ts->busy_start_ms;
+        ts->busy_phase = "Connecting";
+        ts->active_think_idx = -1;
+        ts->active_asst_idx = -1;
+        render_frame(ts);
 
-    PiAgentEvents evs = {
-        .on_turn_start = ev_turn_start,
-        .on_text_delta = ev_text_delta,
-        .on_thinking_delta = ev_thinking_delta,
-        .on_tool_start = ev_tool_start,
-        .on_tool_end = ev_tool_end,
-        .on_turn_end = ev_turn_end,
-        .on_error = ev_error,
-        .userdata = ts
-    };
-    StrBuf err; sb_init(&err);
-    pi_agent_prompt(ts->ag, expanded, &evs, NULL, &err);
-    sb_free(&err);
-    free(expanded);
-    ts->busy = false;
-    ts->last_total_ms = pi_now_ms() - ts->turn_start_ms;
-    ts->last_ttft_ms = (ts->first_token_ms > 0) ? (ts->first_token_ms - ts->turn_start_ms) : 0;
-    if (ts->last_ttft_ms > 0) {
-        char tmsg[96];
-        snprintf(tmsg, sizeof(tmsg), "ttft %.2fs · total %.2fs",
-            (double)ts->last_ttft_ms / 1000.0, (double)ts->last_total_ms / 1000.0);
-        set_toast(ts, tmsg);
+        PiAgentEvents evs = {
+            .on_turn_start = ev_turn_start,
+            .on_text_delta = ev_text_delta,
+            .on_thinking_delta = ev_thinking_delta,
+            .on_tool_start = ev_tool_start,
+            .on_tool_end = ev_tool_end,
+            .on_turn_end = ev_turn_end,
+            .on_error = ev_error,
+            .userdata = ts
+        };
+        StrBuf err; sb_init(&err);
+        pi_agent_prompt(ts->ag, expanded, &evs, NULL, &err);
+        sb_free(&err);
+        free(expanded);
+        ts->busy = false;
+        ts->last_total_ms = pi_now_ms() - ts->turn_start_ms;
+        ts->last_ttft_ms = (ts->first_token_ms > 0) ? (ts->first_token_ms - ts->turn_start_ms) : 0;
+        if (ts->last_ttft_ms > 0) {
+            char tmsg[96];
+            snprintf(tmsg, sizeof(tmsg), "ttft %.2fs · total %.2fs",
+                (double)ts->last_ttft_ms / 1000.0, (double)ts->last_total_ms / 1000.0);
+            set_toast(ts, tmsg);
+        }
+        ts->active_think_idx = -1;
+        ts->active_asst_idx = -1;
+        render_frame(ts);
+
+        if (!ts->ag->abort_flag && ts->queued_count > 0) {
+            next_prompt = ts->queued_prompts[0];
+            ts->queued_count--;
+            if (ts->queued_count > 0) {
+                memmove(&ts->queued_prompts[0], &ts->queued_prompts[1], ts->queued_count * sizeof(char *));
+            }
+        }
     }
-    ts->active_think_idx = -1;
-    ts->active_asst_idx = -1;
-    render_frame(ts);
+    free(next_prompt);
 }
 
 static void run_slash_command(TuiState *ts, const char *line) {
@@ -1979,9 +2274,93 @@ static void run_slash_command(TuiState *ts, const char *line) {
                 snprintf(msg, sizeof(msg), "Thinking: %s (saved)", pi_thinking_name(tl));
                 set_toast(ts, msg);
             } else {
-                add_item(ts, ITEM_ERROR, "Valid thinking levels: off, low, medium, high");
+                add_item(ts, ITEM_ERROR, "Valid thinking levels: off, minimal, low, medium, high, xhigh");
             }
         }
+    } else if (strcmp(copy, "tree") == 0 || strcmp(copy, "rewind") == 0) {
+        ts->modal = MODAL_TREE;
+        ts->modal_sel = ts->ag->session.msg_count > 0 ? (int)ts->ag->session.msg_count - 1 : 0;
+        ts->modal_scroll = ts->modal_sel > 9 ? ts->modal_sel - 9 : 0;
+    } else if (strcmp(copy, "fork") == 0) {
+        char ferr[128];
+        if (pi_session_fork(&ts->ag->session, ts->ag->model ? ts->ag->model->id : "", ferr, sizeof(ferr))) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Forked session -> %s", ts->ag->session.session_id ? ts->ag->session.session_id : "new");
+            set_toast(ts, msg);
+        } else {
+            add_item(ts, ITEM_ERROR, ferr);
+        }
+    } else if (strcmp(copy, "name") == 0) {
+        if (args[0]) {
+            pi_session_set_name(&ts->ag->session, args);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Session named: %s", args);
+            set_toast(ts, msg);
+        } else {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Session name: %s", ts->ag->session.name ? ts->ag->session.name : "(unnamed)");
+            add_item(ts, ITEM_NOTICE, msg);
+        }
+    } else if (strcmp(copy, "mode") == 0) {
+        if (!args[0]) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Active mode: %s (available: default, plan, review, fast)", ts->ag->mode_name);
+            add_item(ts, ITEM_NOTICE, msg);
+        } else if (pi_agent_set_mode(ts->ag, args)) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Mode: %s", ts->ag->mode_name);
+            set_toast(ts, msg);
+        } else {
+            add_item(ts, ITEM_ERROR, "Valid modes: default, plan, review, fast");
+        }
+    } else if (strcmp(copy, "theme") == 0) {
+        if (!args[0]) {
+            StrBuf tlist; sb_init(&tlist);
+            pi_theme_list_names(ts->ag->cwd, &tlist);
+            add_item(ts, ITEM_NOTICE, tlist.data);
+            sb_free(&tlist);
+        } else {
+            PiTheme nt;
+            if (pi_theme_resolve(ts->ag->cwd, args, NULL, false, &nt)) {
+                pi_theme_set_active(&nt);
+                snprintf(ts->settings.theme, sizeof(ts->settings.theme), "%s", nt.name);
+                pi_settings_save(&ts->settings);
+                char msg[96];
+                snprintf(msg, sizeof(msg), "Theme: %s (saved)", nt.name);
+                set_toast(ts, msg);
+            } else {
+                add_item(ts, ITEM_ERROR, "Theme not found. Use /theme to list available themes.");
+            }
+        }
+    } else if (strcmp(copy, "copy") == 0) {
+        const char *last = NULL;
+        for (int i = (int)ts->item_count - 1; i >= 0; i--) {
+            if (ts->items[i].kind == ITEM_ASSISTANT && ts->items[i].text.len > 0) {
+                last = ts->items[i].text.data;
+                break;
+            }
+        }
+        if (!last) {
+            add_item(ts, ITEM_NOTICE, "No assistant reply to copy yet.");
+        } else {
+#ifdef __APPLE__
+            FILE *cp = popen("pbcopy", "w");
+#else
+            FILE *cp = popen("wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || xsel -ib 2>/dev/null", "w");
+#endif
+            if (cp) {
+                fputs(last, cp);
+                int cr = pclose(cp);
+                set_toast(ts, cr == 0 ? "Copied last reply to clipboard" : "Clipboard command failed");
+            } else {
+                add_item(ts, ITEM_ERROR, "Failed to open clipboard helper.");
+            }
+        }
+    } else if (strcmp(copy, "templates") == 0) {
+        StrBuf tlist; sb_init(&tlist);
+        pi_templates_list(&ts->ag->templates, &tlist);
+        add_item(ts, ITEM_NOTICE, tlist.data);
+        sb_free(&tlist);
     } else if (strcmp(copy, "login") == 0) {
         if (args[0]) {
             if (pi_oauth_supports_provider(args)) start_oauth_login_modal(ts, args);
@@ -2102,6 +2481,14 @@ static void run_slash_command(TuiState *ts, const char *line) {
             sb_printf(&msg, "  /%-12s %s\n", ts->ag->ext.commands[i].name,
                 ts->ag->ext.commands[i].description ? ts->ag->ext.commands[i].description : "");
         }
+        for (size_t i = 0; i < ts->ag->js_ext.cmd_count; i++) {
+            sb_printf(&msg, "  /%-12s %s\n", ts->ag->js_ext.commands[i].name,
+                ts->ag->js_ext.commands[i].description ? ts->ag->js_ext.commands[i].description : "");
+        }
+        for (size_t i = 0; i < ts->ag->templates.count; i++) {
+            sb_printf(&msg, "  /%-12s %s\n", ts->ag->templates.items[i].name,
+                ts->ag->templates.items[i].description ? ts->ag->templates.items[i].description : "");
+        }
         add_item(ts, ITEM_NOTICE, msg.data);
         sb_free(&msg);
     } else if (strcmp(copy, "export") == 0) {
@@ -2110,7 +2497,10 @@ static void run_slash_command(TuiState *ts, const char *line) {
         } else {
             const char *out = args[0] ? args : "pi-session.html";
             char err[256];
-            if (pi_session_export_html(ts->ag->session.path, out, err, sizeof(err))) {
+            bool ok = (pi_ends_with(out, ".md") || pi_ends_with(out, ".markdown"))
+                ? pi_session_export_md(ts->ag->session.path, out, err, sizeof(err))
+                : pi_session_export_html(ts->ag->session.path, out, err, sizeof(err));
+            if (ok) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "Exported session to %s", out);
                 add_item(ts, ITEM_NOTICE, msg);
@@ -2160,9 +2550,24 @@ static void run_slash_command(TuiState *ts, const char *line) {
                 sb_free(&out);
             }
         } else {
-            char msg[128];
-            snprintf(msg, sizeof(msg), "Unknown command '/%s'. Type /help for commands.", copy);
-            add_item(ts, ITEM_ERROR, msg);
+            bool js_found = false, js_err = false;
+            char *jres = pi_js_ext_run_command(&ts->ag->js_ext, copy, args, &js_found, &js_err);
+            if (js_found) {
+                if (jres && jres[0]) add_item(ts, js_err ? ITEM_ERROR : ITEM_NOTICE, jres);
+                free(jres);
+            } else {
+                free(jres);
+                const PiPromptTemplate *tpl = pi_templates_find(&ts->ag->templates, copy);
+                if (tpl) {
+                    char *exp = pi_templates_expand(tpl, args);
+                    run_prompt_turn(ts, exp);
+                    free(exp);
+                } else {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "Unknown command '/%s'. Type /help for commands.", copy);
+                    add_item(ts, ITEM_ERROR, msg);
+                }
+            }
         }
     }
     free(copy);
@@ -2532,5 +2937,6 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
     for (int i = 0; i < ts.hist_count; i++) free(ts.history[i]);
     for (size_t i = 0; i < ts.ac_file_count; i++) free(ts.ac_files[i]);
     for (size_t i = 0; i < ts.resume_count; i++) free(ts.resume_files[i]);
+    for (size_t i = 0; i < ts.queued_count; i++) free(ts.queued_prompts[i]);
     return 0;
 }

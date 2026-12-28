@@ -8,6 +8,7 @@
 typedef struct PiSession {
     char *path;
     char *session_id;
+    char *name;
     char *cwd;
     char *last_entry_id;
     bool persistent;
@@ -27,14 +28,19 @@ void pi_session_free(PiSession *s);
 bool pi_session_create(PiSession *s, const char *model_id);
 bool pi_session_load(PiSession *s, const char *path);
 char *pi_session_find_latest(const char *cwd);
+char *pi_session_resolve_path(const char *cwd, const char *spec);
 char **pi_session_list(const char *cwd, size_t *out_count);
 void pi_session_free_list(char **list, size_t count);
 
 bool pi_session_append_msg(PiSession *s, const PiMessage *msg, const PiUsage *usage);
 bool pi_session_append_compaction(PiSession *s, const char *summary, size_t dropped_count);
+bool pi_session_set_name(PiSession *s, const char *name);
+bool pi_session_fork(PiSession *s, const char *model_id, char *err_buf, size_t err_cap);
+bool pi_session_rewind(PiSession *s, size_t keep_msg_count);
 void pi_session_clear_messages(PiSession *s);
 
-/* Export a JSONL session file to a standalone HTML transcript */
+/* Export a JSONL session file to a standalone HTML or Markdown transcript */
 bool pi_session_export_html(const char *in_jsonl_path, const char *out_html_path, char *err_buf, size_t err_cap);
+bool pi_session_export_md(const char *in_jsonl_path, const char *out_md_path, char *err_buf, size_t err_cap);
 
 #endif /* PI_SESSION_H */

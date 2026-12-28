@@ -171,11 +171,15 @@ assert "(openai) gpt-4o-mini" in txt3, f"model did not switch to gpt-4o-mini: {t
 os.write(master, b"\x1b")
 read_for(0.2)
 
-# Cycle thinking with Shift+Tab (ESC[Z)
+# Cycle thinking with Shift+Tab (ESC[Z): off -> minimal -> low
+os.write(master, b"\x1b[Z")
+out4a = read_for(0.25)
+txt4a = strip_ansi(out4a)
+assert "Thinking: minimal" in txt4a or "gpt-4o-mini • minimal" in txt4a, f"Shift+Tab did not cycle to minimal: {txt4a[-400:]!r}"
 os.write(master, b"\x1b[Z")
 out4 = read_for(0.3)
 txt4 = strip_ansi(out4)
-assert "Thinking: low" in txt4 or "gpt-4o-mini • low" in txt4, f"Shift+Tab did not cycle thinking: {txt4[-400:]!r}"
+assert "Thinking: low" in txt4 or "gpt-4o-mini • low" in txt4, f"Shift+Tab did not cycle to low: {txt4[-400:]!r}"
 
 # Open slash autocomplete popup
 os.write(master, b"/")
@@ -282,5 +286,25 @@ RETRY_OUT="$(cd "$TMP" && PI_BASE_URL="http://127.0.0.1:$RETRY_PORT/v1" "$PI" --
 kill "$RETRY_PID" 2>/dev/null || true
 echo "   got: $RETRY_OUT"
 echo "$RETRY_OUT" | grep -q "RETRY_OK_3"
+
+echo "8) E2E Wave 1 parity CLI & RPC checks..."
+RPC2="$(printf '{"id":"1","type":"set_thinking","level":"xhigh"}\n{"id":"2","type":"set_mode","mode":"plan"}\n{"id":"3","type":"list_tools"}\n{"id":"4","type":"set_name","name":"Parity Run"}\n{"id":"5","type":"fork"}\n{"id":"6","type":"shutdown"}\n' | \
+    (cd "$TMP" && "$PI" --no-session --provider openai-compat --model mock-model --api-key test --mode rpc --system-prompt "custom sys" --append-system-prompt "extra sys"))"
+echo "$RPC2" | grep -q '"level":"xhigh"'
+echo "$RPC2" | grep -q '"mode":"plan"'
+echo "$RPC2" | grep -q '"tools":\["read","grep","find","ls"\]'
+echo "$RPC2" | grep -q '"name":"Parity Run"'
+echo "$RPC2" | grep -q '"command":"fork","id":"5","success":true'
+
+AUTH_CHK_RC=0
+HOME="$TMP/fake_home" PI_CODING_AGENT_DIR="$TMP/empty_agent" "$PI" auth check anthropic >/dev/null 2>&1 || AUTH_CHK_RC=$?
+test "$AUTH_CHK_RC" -ne 0
+OUT_CHK="$(HOME="$TMP/fake_home" PI_CODING_AGENT_DIR="$TMP/empty_agent" OPENAI_API_KEY="sk-dummy" "$PI" auth check openai)"
+echo "$OUT_CHK" | grep -q "configured (env)"
+
+mkdir -p "$TMP/local_pkg/skills"
+PI_CODING_AGENT_DIR="$TMP/pkg_agent" "$PI" install "$TMP/local_pkg" | grep -q "Installed local_pkg"
+PI_CODING_AGENT_DIR="$TMP/pkg_agent" "$PI" list | grep -q "local_pkg"
+PI_CODING_AGENT_DIR="$TMP/pkg_agent" "$PI" remove local_pkg | grep -q "Removed package local_pkg"
 
 echo "ALL E2E TESTS PASSED!"

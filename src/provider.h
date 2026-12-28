@@ -48,9 +48,11 @@ typedef struct PiUsage {
 
 typedef enum PiThinkingLevel {
     PI_THINK_OFF = 0,
+    PI_THINK_MINIMAL,
     PI_THINK_LOW,
     PI_THINK_MEDIUM,
-    PI_THINK_HIGH
+    PI_THINK_HIGH,
+    PI_THINK_XHIGH
 } PiThinkingLevel;
 
 typedef enum PiWireFormat {

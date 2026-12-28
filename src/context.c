@@ -1,4 +1,5 @@
 #include "context.h"
+#include "packages.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -93,10 +94,47 @@ static void scan_skills_dir(const char *dir, StrBuf *out) {
     closedir(d);
 }
 
+static void add_single_skill_path(const char *cwd, const char *path, StrBuf *out) {
+    if (!path || !path[0]) return;
+    char *full = pi_path_resolve(cwd, path);
+    if (pi_is_dir(full)) {
+        char *sm = pi_path_join(full, "SKILL.md");
+        if (pi_file_exists(sm)) {
+            const char *base = strrchr(full, '/');
+            base = base ? base + 1 : full;
+            char *desc = read_skill_description(sm);
+            if (desc && desc[0]) sb_printf(out, "- %s: %s (%s)\n", base, desc, sm);
+            else sb_printf(out, "- %s (%s)\n", base, sm);
+            free(desc);
+        } else {
+            scan_skills_dir(full, out);
+        }
+        free(sm);
+    } else if (pi_file_exists(full)) {
+        char *desc = read_skill_description(full);
+        const char *base = strrchr(full, '/');
+        base = base ? base + 1 : full;
+        if (desc && desc[0]) sb_printf(out, "- %s: %s (%s)\n", base, desc, full);
+        else sb_printf(out, "- %s (%s)\n", base, full);
+        free(desc);
+    }
+    free(full);
+}
+
 void pi_context_list_skills(const char *cwd, StrBuf *out) {
     char *local = pi_path_join(cwd, ".pi/skills");
     scan_skills_dir(local, out);
     free(local);
+
+    size_t pn = 0;
+    char **pdirs = pi_packages_dirs(cwd, &pn);
+    for (size_t i = 0; i < pn; i++) {
+        char *ps = pi_path_join(pdirs[i], "skills");
+        scan_skills_dir(ps, out);
+        free(ps);
+    }
+    pi_packages_free_dirs(pdirs, pn);
+
     char *home = pi_home_dir();
     char *agents = pi_path_join(home, ".agents/skills");
     scan_skills_dir(agents, out);
@@ -108,54 +146,97 @@ void pi_context_list_skills(const char *cwd, StrBuf *out) {
 }
 
 char *pi_context_build_system_prompt(const char *cwd, const PiExtRuntime *rt) {
+    return pi_context_build_system_prompt_ex(cwd, rt, NULL);
+}
+
+char *pi_context_build_system_prompt_ex(const char *cwd, const PiExtRuntime *rt, const PiContextOptions *opts) {
     StrBuf sb;
     sb_init(&sb);
 
-    sb_puts(&sb,
-        "You are pi-c, a minimal native C23 coding agent compiled with FTLC.\n"
-        "You help users inspect, edit, build, and debug code directly in their terminal.\n\n"
-        "Available built-in tools: read, write, edit, bash, grep, find, ls.\n"
-        "Guidelines:\n"
-        "- Read files before editing them; use edit for targeted unique replacements.\n"
-        "- Be concise, accurate, and verify changes with commands when helpful.\n"
-        "- You can extend yourself with compile-in C extensions: create a .c file in "
-        ".pi/c-extensions/<name>.c (using #include \"pi_ext.h\" and PI_EXTENSION(<name>)) "
-        "and run `pi rebuild` to recompile everything into one fast executable.\n"
-    );
+    if (opts && opts->system_prompt_override && opts->system_prompt_override[0]) {
+        sb_puts(&sb, opts->system_prompt_override);
+    } else {
+        sb_puts(&sb,
+            "You are pi-c, a minimal native C23 coding agent compiled with FTLC.\n"
+            "You help users inspect, edit, build, and debug code directly in their terminal.\n\n"
+            "Available built-in tools: read, write, edit, bash, grep, find, ls.\n"
+            "Guidelines:\n"
+            "- Read files before editing them; use edit for targeted unique replacements.\n"
+            "- Be concise, accurate, and verify changes with commands when helpful.\n"
+            "- You can extend yourself with compile-in C extensions: create a .c file in "
+            ".pi/c-extensions/<name>.c (using #include \"pi_ext.h\" and PI_EXTENSION(<name>)) "
+            "and run `pi rebuild` to recompile everything into one fast executable.\n"
+        );
+    }
 
-    sb_printf(&sb, "\nWorking directory: %s\n", cwd ? cwd : ".");
+    sb_printf(&sb, "\n\nWorking directory: %s\n", cwd ? cwd : ".");
 
-    char *git_root = find_git_root(cwd);
-    char *check_dir = pi_strdup(cwd ? cwd : ".");
-    for (int depth = 0; depth < 32; depth++) {
-        const char *files[] = { ".pi/SYSTEM.md", "AGENTS.md", "CLAUDE.md", NULL };
-        for (int i = 0; files[i]; i++) {
-            char *p = pi_path_join(check_dir, files[i]);
-            if (pi_file_exists(p)) append_file_if_present(&sb, p, p);
-            free(p);
+    if (opts && opts->agent_mode_note && opts->agent_mode_note[0]) {
+        sb_puts(&sb, "\n\n# Active Mode\n");
+        sb_puts(&sb, opts->agent_mode_note);
+        sb_putc(&sb, '\n');
+    }
+
+    if (!opts || !opts->no_context_files) {
+        char *git_root = find_git_root(cwd);
+        char *check_dir = pi_strdup(cwd ? cwd : ".");
+        for (int depth = 0; depth < 32; depth++) {
+            const char *files[] = { ".pi/SYSTEM.md", "AGENTS.md", "CLAUDE.md", NULL };
+            for (int i = 0; files[i]; i++) {
+                char *p = pi_path_join(check_dir, files[i]);
+                if (pi_file_exists(p)) append_file_if_present(&sb, p, p);
+                free(p);
+            }
+            if (git_root && strcmp(check_dir, git_root) == 0) break;
+            if (!git_root && depth == 0) break;
+            char *slash = strrchr(check_dir, '/');
+            if (!slash || slash == check_dir) break;
+            *slash = '\0';
         }
-        if (git_root && strcmp(check_dir, git_root) == 0) break;
-        if (!git_root && depth == 0) break;
-        char *slash = strrchr(check_dir, '/');
-        if (!slash || slash == check_dir) break;
-        *slash = '\0';
+        free(check_dir);
+        free(git_root);
     }
-    free(check_dir);
-    free(git_root);
 
-    StrBuf skills;
-    sb_init(&skills);
-    pi_context_list_skills(cwd, &skills);
-    if (skills.len > 0) {
-        sb_puts(&sb, "\n\n# Discovered Skills\n");
-        sb_puts(&sb, skills.data);
+    if (!opts || !opts->no_skills) {
+        StrBuf skills;
+        sb_init(&skills);
+        pi_context_list_skills(cwd, &skills);
+        if (opts) {
+            for (size_t i = 0; i < opts->extra_skill_count; i++) {
+                add_single_skill_path(cwd, opts->extra_skills[i], &skills);
+            }
+        }
+        if (skills.len > 0) {
+            sb_puts(&sb, "\n\n# Discovered Skills\n");
+            sb_puts(&sb, skills.data);
+        }
+        sb_free(&skills);
+    } else if (opts && opts->extra_skill_count > 0) {
+        StrBuf skills;
+        sb_init(&skills);
+        for (size_t i = 0; i < opts->extra_skill_count; i++) {
+            add_single_skill_path(cwd, opts->extra_skills[i], &skills);
+        }
+        if (skills.len > 0) {
+            sb_puts(&sb, "\n\n# Discovered Skills\n");
+            sb_puts(&sb, skills.data);
+        }
+        sb_free(&skills);
     }
-    sb_free(&skills);
 
     if (rt && rt->system_notes.len > 0) {
         sb_puts(&sb, "\n\n# Extension Notes\n");
         sb_puts(&sb, rt->system_notes.data);
         sb_putc(&sb, '\n');
+    }
+
+    if (opts) {
+        for (size_t i = 0; i < opts->append_prompt_count; i++) {
+            if (opts->append_prompts[i] && opts->append_prompts[i][0]) {
+                sb_puts(&sb, "\n\n");
+                sb_puts(&sb, opts->append_prompts[i]);
+            }
+        }
     }
 
     return sb_take(&sb);

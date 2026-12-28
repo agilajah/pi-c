@@ -2,11 +2,14 @@
 #include "context.h"
 #include "modes.h"
 #include "oauth.h"
+#include "packages.h"
 #include "provider.h"
 #include "rebuild.h"
 #include "session.h"
 #include "settings.h"
 #include "str.h"
+#include "templates.h"
+#include "theme.h"
 #include "tui.h"
 
 #include <stdio.h>
@@ -23,27 +26,56 @@ static void print_usage(void) {
         "  pi [options] [--] [@files...] [prompt...]\n"
         "  pi rebuild [--no-default-ext] [--with <file.c>]\n"
         "  pi update-models   (sync 600+ models from models.dev & rebuild)\n"
-        "  pi auth <status|login <provider> [--api-key]|logout <provider>>\n"
+        "  pi install <source> [-l]  |  pi remove|uninstall <name> [-l]\n"
+        "  pi list  |  pi update [name]\n"
+        "  pi auth <status|list|check <provider>|print-bearer-token [--provider <p>]|login <provider> [--api-key]|logout <provider>>\n"
         "  pi mcp <list|add <name> [-l] (--url <url> | -- <cmd> [args])|remove <name> [-l]>\n"
         "  pi ext <list|new <name>|add <file.c>> [--global]\n\n"
         "Options:\n"
-        "  -p, --print              Run prompt once, print reply to stdout, exit\n"
-        "      --mode <text|json|rpc>  Select output/control interface\n"
-        "      --provider <name>    anthropic, openai, google, openrouter, ollama, openai-compat\n"
-        "      --model <pattern>    Model ID, alias (sonnet, gpt4o, gemini-flash), or provider/id:thinking\n"
-        "      --thinking <level>   off | low | medium | high\n"
-        "      --api-key <key>      Override API key for this run\n"
-        "      --goal <objective>   Set an active goal with goal_update/goal_complete tools\n"
-        "  -e, --extension <file.js>  Load a plain JS extension in embedded QuickJS\n"
-        "      --no-mcp             Skip connecting configured MCP servers\n"
-        "      --list-models [q]    List built-in models and exit\n"
-        "  -c, --continue           Continue the most recent session for this directory\n"
-        "  -r, --resume             List saved sessions and exit (pass --session <file> to open)\n"
-        "      --session <file>     Load/append a specific JSONL session file\n"
-        "      --no-session         Disable session persistence\n"
-        "      --export <in> [out]  Export a JSONL session to HTML and exit\n"
-        "  -v, --version            Print version and exit\n"
-        "  -h, --help               Show this help\n"
+        "  -p, --print                     Run prompt once, print reply to stdout, exit\n"
+        "      --mode <text|json|rpc>      Select output/control interface\n"
+        "      --tui-mode <fullscreen|regular>  Select fullscreen TUI or inline REPL\n"
+        "      --start-mode <name>         default | plan | review | fast\n"
+        "      --provider <name>           anthropic, openai, google, openrouter, ollama, ...\n"
+        "      --model <pattern>           Model ID, alias, or provider/id:thinking\n"
+        "      --models <patterns>         Comma-separated globs for Ctrl+P model cycling\n"
+        "      --thinking <level>          off | minimal | low | medium | high | xhigh\n"
+        "      --api-key <key>             Override API key for this run\n"
+        "      --system-prompt <text|file> Replace base system prompt\n"
+        "      --append-system-prompt <t>  Append text or file contents to system prompt\n"
+        "  -t, --tools <list|patterns>     Allow tools (comma list, +name, -name, globs)\n"
+        " -xt, --exclude-tools <list>      Exclude tools (comma list or globs)\n"
+        " -nt, --no-tools                  Disable all tools\n"
+        "-nbt, --no-builtin-tools          Disable built-in tools (keep ext/MCP tools)\n"
+        "  -a, --approve                   Require confirmation before mutating tools\n"
+        " -na, --no-approve                Disable confirmation prompts (default)\n"
+        "      --goal <objective>          Set an active goal with goal_update/goal_complete\n"
+        "  -e, --extension <file.js>       Load a plain JS extension in embedded QuickJS\n"
+        " -ne, --no-extensions             Disable auto-discovered extensions\n"
+        "      --skill <path>              Load an additional skill directory or SKILL.md\n"
+        " -ns, --no-skills                 Disable auto-discovered skills\n"
+        " -nc, --no-context-files          Skip loading AGENTS.md / CLAUDE.md / SYSTEM.md\n"
+        "      --prompt-template <path>    Load an extra prompt template file or dir\n"
+        " -np, --no-prompt-templates       Disable prompt templates\n"
+        "      --theme <path>              Load a custom JSON theme file\n"
+        "      --use-theme <name>          Select theme (dark|light|orbital|blood|<name>)\n"
+        "      --no-themes                 Force default dark theme\n"
+        "      --no-mcp                    Skip connecting configured MCP servers\n"
+        "      --offline                   Block non-local HTTP requests & git operations\n"
+        "      --verbose                   Print extra diagnostic details\n"
+        "      --list-models [q]           List built-in models and exit\n"
+        "  -c, --continue                  Continue most recent session for this dir\n"
+        "  -r, --resume                    List saved sessions and exit\n"
+        "      --session <file|id>         Load/append a session file or partial ID\n"
+        "      --session-id <id>           Set explicit session ID for new session\n"
+        "      --fork <file|id>            Load a session and immediately fork to a new file\n"
+        "      --session-dir <dir>         Override session storage directory\n"
+        "      --agent-dir <dir>           Override agent config directory (~/.pi/agent)\n"
+        "  -n, --name <title>              Set display name for the session\n"
+        "      --no-session                Disable session persistence\n"
+        "      --export <in> [out]         Export JSONL session to HTML or Markdown (.md)\n"
+        "  -v, --version                   Print version and exit\n"
+        "  -h, --help                      Show this help\n"
     );
 }
 
@@ -100,10 +132,10 @@ static bool cli_oauth_manual(const char *prompt, char *out, size_t cap, void *ud
 
 static int run_auth_cmd(int argc, char **argv) {
     const char *sub = (argc >= 3) ? argv[2] : "status";
-    if (strcmp(sub, "status") == 0) {
+    if (strcmp(sub, "status") == 0 || strcmp(sub, "list") == 0) {
         size_t n = 0;
         const char *const *provs = pi_provider_names(&n);
-        printf("Provider authentication (~/.pi/agent/auth.json + env):\n");
+        printf("Provider authentication (auth.json + env):\n");
         for (size_t i = 0; i < n; i++) {
             PiAuthStatus st = pi_auth_status(provs[i], NULL);
             if (st != PI_AUTH_NONE || pi_oauth_supports_provider(provs[i])) {
@@ -111,6 +143,37 @@ static int run_auth_cmd(int argc, char **argv) {
                     pi_oauth_supports_provider(provs[i]) ? " (supports OAuth)" : "");
             }
         }
+        return 0;
+    }
+    if (strcmp(sub, "check") == 0) {
+        if (argc < 4) { fprintf(stderr, "Usage: pi auth check <provider>\n"); return 1; }
+        PiAuthStatus st = pi_auth_status(argv[3], NULL);
+        if (st == PI_AUTH_NONE) {
+            printf("%s: not configured\n", argv[3]);
+            return 1;
+        }
+        printf("%s: configured (%s)\n", argv[3], pi_auth_status_label(st));
+        return 0;
+    }
+    if (strcmp(sub, "print-bearer-token") == 0) {
+        const char *prov = NULL;
+        for (int i = 3; i < argc; i++) {
+            if (strcmp(argv[i], "--provider") == 0 && i + 1 < argc) prov = argv[++i];
+            else if (argv[i][0] != '-' && !prov) prov = argv[i];
+        }
+        if (!prov || !prov[0]) {
+            PiSettings st;
+            pi_settings_load(&st);
+            prov = st.default_provider[0] ? st.default_provider : "anthropic";
+        }
+        PiCredential cred;
+        if (!pi_auth_get_credential(prov, NULL, &cred) || !cred.token || !cred.token[0]) {
+            pi_cred_free(&cred);
+            fprintf(stderr, "error: no credential configured for '%s'\n", prov);
+            return 1;
+        }
+        puts(cred.token);
+        pi_cred_free(&cred);
         return 0;
     }
     if (strcmp(sub, "logout") == 0) {
@@ -164,6 +227,16 @@ int main(int argc, char **argv) {
 
     if (argc >= 2 && strcmp(argv[1], "mcp") == 0) {
         int rc = pi_mcp_cli(argc, argv, cwd);
+        free(cwd);
+        return rc;
+    }
+
+    if (argc >= 2 && (strcmp(argv[1], "install") == 0 ||
+                      strcmp(argv[1], "remove") == 0 ||
+                      strcmp(argv[1], "uninstall") == 0 ||
+                      strcmp(argv[1], "list") == 0 ||
+                      (strcmp(argv[1], "update") == 0 && !(argc >= 3 && strcmp(argv[2], "--models") == 0)))) {
+        int rc = pi_packages_cli(argc, argv, cwd);
         free(cwd);
         return rc;
     }
@@ -245,16 +318,46 @@ int main(int argc, char **argv) {
 
     bool print_mode = false;
     const char *mode = "text";
+    const char *tui_mode = "fullscreen";
+    const char *start_mode = NULL;
     const char *provider_opt = NULL;
     const char *model_opt = NULL;
+    const char *models_cycle_opt = NULL;
     const char *api_key_opt = NULL;
+    const char *sys_prompt_opt = NULL;
+    const char *append_sys_opts[16];
+    size_t append_sys_count = 0;
+    const char *tools_opt = NULL;
+    const char *exclude_tools_opt = NULL;
+    bool no_tools = false;
+    bool no_builtin_tools = false;
+    bool require_approve = false;
+    bool approve_set = false;
     PiThinkingLevel thinking = PI_THINK_OFF;
     bool thinking_set = false;
     bool cont_session = false;
     bool resume_list = false;
     const char *session_file = NULL;
+    const char *session_id_opt = NULL;
+    const char *fork_opt = NULL;
+    const char *session_dir_opt = NULL;
+    const char *agent_dir_opt = NULL;
+    const char *name_opt = NULL;
     bool no_session = false;
     bool no_mcp = false;
+    bool no_skills = false;
+    bool no_context_files = false;
+    bool no_extensions = false;
+    bool no_prompt_templates = false;
+    bool no_themes = false;
+    bool offline = false;
+    bool verbose = false;
+    const char *theme_path_opt = NULL;
+    const char *use_theme_opt = NULL;
+    const char *skill_opts[32];
+    size_t skill_count = 0;
+    const char *tpl_opts[32];
+    size_t tpl_count = 0;
     const char *goal_opt = NULL;
     const char *js_exts[32];
     size_t js_ext_count = 0;
@@ -288,15 +391,37 @@ int main(int argc, char **argv) {
             print_mode = true;
         } else if (!stop_opts && strcmp(a, "--mode") == 0 && i + 1 < argc) {
             mode = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--tui-mode") == 0 && i + 1 < argc) {
+            tui_mode = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--start-mode") == 0 && i + 1 < argc) {
+            start_mode = argv[++i];
         } else if (!stop_opts && strcmp(a, "--provider") == 0 && i + 1 < argc) {
             provider_opt = argv[++i];
         } else if (!stop_opts && strcmp(a, "--model") == 0 && i + 1 < argc) {
             model_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--models") == 0 && i + 1 < argc) {
+            models_cycle_opt = argv[++i];
         } else if (!stop_opts && strcmp(a, "--api-key") == 0 && i + 1 < argc) {
             api_key_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--system-prompt") == 0 && i + 1 < argc) {
+            sys_prompt_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--append-system-prompt") == 0 && i + 1 < argc && append_sys_count < 16) {
+            append_sys_opts[append_sys_count++] = argv[++i];
+        } else if (!stop_opts && (strcmp(a, "-t") == 0 || strcmp(a, "--tools") == 0) && i + 1 < argc) {
+            tools_opt = argv[++i];
+        } else if (!stop_opts && (strcmp(a, "-xt") == 0 || strcmp(a, "--exclude-tools") == 0) && i + 1 < argc) {
+            exclude_tools_opt = argv[++i];
+        } else if (!stop_opts && (strcmp(a, "-nt") == 0 || strcmp(a, "--no-tools") == 0)) {
+            no_tools = true;
+        } else if (!stop_opts && (strcmp(a, "-nbt") == 0 || strcmp(a, "--no-builtin-tools") == 0)) {
+            no_builtin_tools = true;
+        } else if (!stop_opts && (strcmp(a, "-a") == 0 || strcmp(a, "--approve") == 0)) {
+            require_approve = true; approve_set = true;
+        } else if (!stop_opts && (strcmp(a, "-na") == 0 || strcmp(a, "--no-approve") == 0)) {
+            require_approve = false; approve_set = true;
         } else if (!stop_opts && strcmp(a, "--thinking") == 0 && i + 1 < argc) {
             if (!pi_parse_thinking(argv[++i], &thinking)) {
-                fprintf(stderr, "error: invalid --thinking level (off|low|medium|high)\n");
+                fprintf(stderr, "error: invalid --thinking level (off|minimal|low|medium|high|xhigh)\n");
                 sb_free(&prompt_sb); free(cwd);
                 return 1;
             }
@@ -307,10 +432,42 @@ int main(int argc, char **argv) {
             resume_list = true;
         } else if (!stop_opts && strcmp(a, "--session") == 0 && i + 1 < argc) {
             session_file = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--session-id") == 0 && i + 1 < argc) {
+            session_id_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--fork") == 0 && i + 1 < argc) {
+            fork_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--session-dir") == 0 && i + 1 < argc) {
+            session_dir_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--agent-dir") == 0 && i + 1 < argc) {
+            agent_dir_opt = argv[++i];
+        } else if (!stop_opts && (strcmp(a, "-n") == 0 || strcmp(a, "--name") == 0) && i + 1 < argc) {
+            name_opt = argv[++i];
         } else if (!stop_opts && strcmp(a, "--no-session") == 0) {
             no_session = true;
         } else if (!stop_opts && strcmp(a, "--no-mcp") == 0) {
             no_mcp = true;
+        } else if (!stop_opts && strcmp(a, "--skill") == 0 && i + 1 < argc && skill_count < 32) {
+            skill_opts[skill_count++] = argv[++i];
+        } else if (!stop_opts && (strcmp(a, "-ns") == 0 || strcmp(a, "--no-skills") == 0)) {
+            no_skills = true;
+        } else if (!stop_opts && (strcmp(a, "-nc") == 0 || strcmp(a, "--no-context-files") == 0)) {
+            no_context_files = true;
+        } else if (!stop_opts && (strcmp(a, "-ne") == 0 || strcmp(a, "--no-extensions") == 0)) {
+            no_extensions = true;
+        } else if (!stop_opts && strcmp(a, "--prompt-template") == 0 && i + 1 < argc && tpl_count < 32) {
+            tpl_opts[tpl_count++] = argv[++i];
+        } else if (!stop_opts && (strcmp(a, "-np") == 0 || strcmp(a, "--no-prompt-templates") == 0)) {
+            no_prompt_templates = true;
+        } else if (!stop_opts && strcmp(a, "--theme") == 0 && i + 1 < argc) {
+            theme_path_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--use-theme") == 0 && i + 1 < argc) {
+            use_theme_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--no-themes") == 0) {
+            no_themes = true;
+        } else if (!stop_opts && strcmp(a, "--offline") == 0) {
+            offline = true;
+        } else if (!stop_opts && strcmp(a, "--verbose") == 0) {
+            verbose = true;
         } else if (!stop_opts && strcmp(a, "--goal") == 0 && i + 1 < argc) {
             goal_opt = argv[++i];
         } else if (!stop_opts && (strcmp(a, "-e") == 0 || strcmp(a, "--extension") == 0) && i + 1 < argc && js_ext_count < 32) {
@@ -326,6 +483,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (agent_dir_opt) pi_settings_set_agent_dir(agent_dir_opt);
+    if (session_dir_opt) pi_settings_set_session_dir(session_dir_opt);
+    if (offline) pi_settings_set_offline(true);
+
     if (export_in) {
         char *out = export_out ? pi_strdup(export_out) : NULL;
         if (!out) {
@@ -334,7 +495,9 @@ int main(int argc, char **argv) {
             out = sb_take(&ob);
         }
         char err[256];
-        bool ok = pi_session_export_html(export_in, out, err, sizeof(err));
+        bool ok = (pi_ends_with(out, ".md") || pi_ends_with(out, ".markdown"))
+            ? pi_session_export_md(export_in, out, err, sizeof(err))
+            : pi_session_export_html(export_in, out, err, sizeof(err));
         if (ok) printf("Exported %s -> %s\n", export_in, out);
         else fprintf(stderr, "error: %s\n", err);
         free(out);
@@ -372,6 +535,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    PiTheme active_theme;
+    const char *want_theme = use_theme_opt ? use_theme_opt : settings.theme;
+    pi_theme_resolve(cwd, want_theme, theme_path_opt, no_themes, &active_theme);
+    pi_theme_set_active(&active_theme);
+
     bool is_rpc = (strcmp(mode, "rpc") == 0);
     bool is_json = (strcmp(mode, "json") == 0);
     bool interactive = !print_mode && !is_rpc && !is_json && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
@@ -382,21 +550,87 @@ int main(int argc, char **argv) {
         ag.custom_model = custom_model;
         ag.model = &ag.custom_model;
     }
+    ag.no_skills = no_skills;
+    ag.no_context_files = no_context_files;
+    ag.no_extensions = no_extensions;
+    ag.verbose = verbose;
+    if (approve_set) ag.require_approve = require_approve;
+
+    if (sys_prompt_opt && sys_prompt_opt[0]) {
+        char *full = pi_path_resolve(cwd, sys_prompt_opt);
+        if (pi_file_exists(full) && !pi_is_dir(full)) {
+            ag.system_prompt_override = pi_read_file(full, NULL);
+        } else {
+            ag.system_prompt_override = pi_strdup(sys_prompt_opt);
+        }
+        free(full);
+    }
+    for (size_t i = 0; i < append_sys_count; i++) {
+        char *full = pi_path_resolve(cwd, append_sys_opts[i]);
+        if (pi_file_exists(full) && !pi_is_dir(full)) {
+            char *txt = pi_read_file(full, NULL);
+            if (txt) { pi_agent_add_append_prompt(&ag, txt); free(txt); }
+        } else {
+            pi_agent_add_append_prompt(&ag, append_sys_opts[i]);
+        }
+        free(full);
+    }
+    for (size_t i = 0; i < skill_count; i++) pi_agent_add_extra_skill(&ag, skill_opts[i]);
+    pi_agent_configure_tools(&ag, tools_opt, exclude_tools_opt, no_tools, no_builtin_tools);
+    if (models_cycle_opt) pi_agent_set_model_cycle(&ag, models_cycle_opt);
+    if (start_mode && !pi_agent_set_mode(&ag, start_mode)) {
+        fprintf(stderr, "error: invalid --start-mode '%s' (default|plan|review|fast)\n", start_mode);
+        pi_agent_free(&ag);
+        sb_free(&prompt_sb);
+        free(cwd);
+        return 1;
+    }
     if (goal_opt && goal_opt[0]) {
         pi_goal_start(&ag.goal, goal_opt);
-        pi_agent_refresh_system(&ag);
     }
+    pi_agent_refresh_system(&ag);
     pi_agent_load_js_ext(&ag, js_exts, js_ext_count);
+    pi_agent_load_templates(&ag, tpl_opts, tpl_count, no_prompt_templates);
     pi_agent_load_mcp(&ag, no_mcp);
 
-    if (session_file) {
-        pi_session_load(&ag.session, session_file);
+    if (verbose) {
+        size_t tcnt = 0;
+        PiToolDef *td = pi_agent_build_tools(&ag, &tcnt);
+        fprintf(stderr, "[pi-c] model=%s/%s thinking=%s mode=%s theme=%s tools=%zu templates=%zu js_ext=%zu mcp=%zu\n",
+            ag.model->provider, ag.model->id, pi_thinking_name(ag.thinking),
+            ag.mode_name, active_theme.name, tcnt, ag.templates.count, ag.js_ext.loaded_files, ag.mcp.tool_count);
+        pi_tools_free_defs(td);
+    }
+
+    if (fork_opt) {
+        char *resolved = pi_session_resolve_path(cwd, fork_opt);
+        if (resolved) {
+            pi_session_load(&ag.session, resolved);
+            free(resolved);
+        }
+        char ferr[128];
+        if (!pi_session_fork(&ag.session, ag.model->id, ferr, sizeof(ferr))) {
+            fprintf(stderr, "error: %s\n", ferr);
+        }
+    } else if (session_file) {
+        char *resolved = pi_session_resolve_path(cwd, session_file);
+        if (resolved) {
+            pi_session_load(&ag.session, resolved);
+            free(resolved);
+        }
     } else if (cont_session) {
         char *latest = pi_session_find_latest(cwd);
         if (latest) {
             pi_session_load(&ag.session, latest);
             free(latest);
         }
+    }
+    if (session_id_opt && session_id_opt[0]) {
+        free(ag.session.session_id);
+        ag.session.session_id = pi_strdup(session_id_opt);
+    }
+    if (name_opt && name_opt[0]) {
+        pi_session_set_name(&ag.session, name_opt);
     }
 
     int rc = 0;
@@ -412,6 +646,21 @@ int main(int argc, char **argv) {
             free(piped);
         }
         if (prompt_sb.len > 0) sb_puts(&combined, prompt_sb.data);
+
+        /* Expand leading /<template> [args] if it matches a loaded prompt template */
+        if (combined.len > 1 && combined.data[0] == '/') {
+            char *sp = strchr(combined.data + 1, ' ');
+            char *tname = sp ? pi_strndup(combined.data + 1, (size_t)(sp - (combined.data + 1))) : pi_strdup(combined.data + 1);
+            const char *targs = sp ? sp + 1 : "";
+            const PiPromptTemplate *tpl = pi_templates_find(&ag.templates, tname);
+            free(tname);
+            if (tpl) {
+                char *texp = pi_templates_expand(tpl, targs);
+                sb_reset(&combined);
+                sb_puts(&combined, texp);
+                free(texp);
+            }
+        }
 
         char *expanded = (combined.len > 0 || at_count > 0)
             ? pi_context_expand_at_files(cwd, combined.data ? combined.data : "", at_files, at_count)
@@ -432,6 +681,8 @@ int main(int argc, char **argv) {
             } else {
                 rc = pi_run_print(&ag, expanded);
             }
+        } else if (strcmp(tui_mode, "regular") == 0) {
+            rc = pi_run_regular_repl(&ag, expanded);
         } else {
             rc = pi_run_tui(&ag, expanded, argv0);
         }

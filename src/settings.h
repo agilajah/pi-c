@@ -9,6 +9,7 @@ typedef struct PiSettings {
     char default_provider[64];
     char default_model[128];
     char default_thinking[16];
+    char theme[64];
     bool expand_tools;
     bool show_thinking;
 } PiSettings;
@@ -40,6 +41,13 @@ typedef struct PiCredential {
 void pi_settings_defaults(PiSettings *st);
 bool pi_settings_load(PiSettings *st);
 bool pi_settings_save(const PiSettings *st);
+
+void pi_settings_set_agent_dir(const char *dir);
+char *pi_settings_agent_dir(void);
+void pi_settings_set_session_dir(const char *dir);
+char *pi_settings_session_dir(void);
+void pi_settings_set_offline(bool offline);
+bool pi_settings_is_offline(void);
 
 void pi_cred_free(PiCredential *c);
 bool pi_auth_get_credential(const char *provider, const char *override_key, PiCredential *out);

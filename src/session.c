@@ -1,5 +1,6 @@
 #include "session.h"
 #include "json.h"
+#include "settings.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -8,6 +9,8 @@
 #include <sys/stat.h>
 
 static char *session_dir_for_cwd(const char *cwd) {
+    char *override = pi_settings_session_dir();
+    if (override) return override;
     char *home = pi_home_dir();
     char *slug = pi_cwd_slug(cwd);
     StrBuf sb;
@@ -38,6 +41,7 @@ void pi_session_free(PiSession *s) {
     pi_session_clear_messages(s);
     free(s->path);
     free(s->session_id);
+    free(s->name);
     free(s->cwd);
     free(s->last_entry_id);
     memset(s, 0, sizeof(*s));
@@ -197,6 +201,146 @@ bool pi_session_append_compaction(PiSession *s, const char *summary, size_t drop
     return ok;
 }
 
+static bool write_msg_jsonl_line(PiSession *s, const PiMessage *msg, const PiUsage *usage) {
+    char *eid = pi_rand_id();
+    StrBuf line;
+    sb_init(&line);
+    sb_puts(&line, "{\"type\":\"message\",\"id\":");
+    json_write_escaped(&line, eid);
+    sb_puts(&line, ",\"parent_id\":");
+    if (s->last_entry_id) json_write_escaped(&line, s->last_entry_id);
+    else sb_puts(&line, "null");
+    sb_puts(&line, ",\"role\":");
+    json_write_escaped(&line, pi_role_name(msg->role));
+    sb_puts(&line, ",\"blocks\":[");
+    for (size_t i = 0; i < msg->block_count; i++) {
+        if (i > 0) sb_putc(&line, ',');
+        const PiContentBlock *b = &msg->blocks[i];
+        sb_putc(&line, '{');
+        if (b->type == PI_BLOCK_TEXT) {
+            sb_puts(&line, "\"type\":\"text\",\"text\":");
+            json_write_escaped(&line, b->text);
+        } else if (b->type == PI_BLOCK_THINKING) {
+            sb_puts(&line, "\"type\":\"thinking\",\"text\":");
+            json_write_escaped(&line, b->text);
+        } else if (b->type == PI_BLOCK_TOOL_CALL) {
+            sb_puts(&line, "\"type\":\"tool_call\",\"id\":");
+            json_write_escaped(&line, b->id);
+            sb_puts(&line, ",\"name\":");
+            json_write_escaped(&line, b->name);
+            sb_puts(&line, ",\"args\":");
+            json_write_escaped(&line, b->args_json ? b->args_json : "{}");
+        } else if (b->type == PI_BLOCK_TOOL_RESULT) {
+            sb_puts(&line, "\"type\":\"tool_result\",\"id\":");
+            json_write_escaped(&line, b->id);
+            sb_puts(&line, ",\"name\":");
+            json_write_escaped(&line, b->name);
+            sb_puts(&line, ",\"text\":");
+            json_write_escaped(&line, b->text);
+            if (b->is_error) sb_puts(&line, ",\"is_error\":true");
+        } else if (b->type == PI_BLOCK_IMAGE) {
+            sb_puts(&line, "\"type\":\"image\",\"mime\":");
+            json_write_escaped(&line, b->mime_type ? b->mime_type : "image/png");
+            sb_puts(&line, ",\"name\":");
+            json_write_escaped(&line, b->name ? b->name : "");
+        }
+        sb_putc(&line, '}');
+    }
+    sb_putc(&line, ']');
+    if (usage) {
+        sb_printf(&line, ",\"usage\":{\"input\":%d,\"output\":%d,\"cost\":%.6f}",
+            usage->input_tokens, usage->output_tokens, usage->cost_usd);
+    }
+    sb_putc(&line, '}');
+
+    bool ok = append_jsonl_line(s->path, line.data);
+    sb_free(&line);
+    free(s->last_entry_id);
+    s->last_entry_id = eid;
+    return ok;
+}
+
+bool pi_session_set_name(PiSession *s, const char *name) {
+    if (!s) return false;
+    if (s->name != name) {
+        char *copy = (name && name[0]) ? pi_strdup(name) : NULL;
+        free(s->name);
+        s->name = copy;
+    }
+    if (!s->persistent || !s->path) return true;
+    char *eid = pi_rand_id();
+    StrBuf line;
+    sb_init(&line);
+    sb_puts(&line, "{\"type\":\"session_info\",\"id\":");
+    json_write_escaped(&line, eid);
+    sb_puts(&line, ",\"parent_id\":");
+    if (s->last_entry_id) json_write_escaped(&line, s->last_entry_id);
+    else sb_puts(&line, "null");
+    sb_puts(&line, ",\"name\":");
+    json_write_escaped(&line, s->name ? s->name : "");
+    sb_putc(&line, '}');
+    bool ok = append_jsonl_line(s->path, line.data);
+    sb_free(&line);
+    free(s->last_entry_id);
+    s->last_entry_id = eid;
+    return ok;
+}
+
+bool pi_session_rewind(PiSession *s, size_t keep_msg_count) {
+    if (!s) return false;
+    if (keep_msg_count > s->msg_count) keep_msg_count = s->msg_count;
+    for (size_t i = keep_msg_count; i < s->msg_count; i++) {
+        pi_msg_free(&s->messages[i]);
+    }
+    s->msg_count = keep_msg_count;
+    if (!s->persistent || !s->path) return true;
+    char *eid = pi_rand_id();
+    StrBuf line;
+    sb_init(&line);
+    sb_puts(&line, "{\"type\":\"branch\",\"id\":");
+    json_write_escaped(&line, eid);
+    sb_puts(&line, ",\"parent_id\":");
+    if (s->last_entry_id) json_write_escaped(&line, s->last_entry_id);
+    else sb_puts(&line, "null");
+    sb_printf(&line, ",\"keep\":%zu}", keep_msg_count);
+    bool ok = append_jsonl_line(s->path, line.data);
+    sb_free(&line);
+    free(s->last_entry_id);
+    s->last_entry_id = eid;
+    return ok;
+}
+
+bool pi_session_fork(PiSession *s, const char *model_id, char *err_buf, size_t err_cap) {
+    if (!s) return false;
+    char *old_id = s->session_id ? pi_strdup(s->session_id) : NULL;
+    free(s->session_id);
+    s->session_id = pi_rand_id();
+    free(s->last_entry_id);
+    s->last_entry_id = NULL;
+    if (!s->persistent) {
+        free(old_id);
+        return true;
+    }
+    if (!pi_session_create(s, model_id)) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "failed to create forked session file");
+        free(old_id);
+        return false;
+    }
+    if (s->name && s->name[0]) {
+        pi_session_set_name(s, s->name);
+    }
+    for (size_t i = 0; i < s->msg_count; i++) {
+        if (!write_msg_jsonl_line(s, &s->messages[i], NULL)) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "failed writing forked session messages");
+            free(old_id);
+            return false;
+        }
+    }
+    (void)old_id;
+    free(old_id);
+    return true;
+}
+
 static bool move_msg_into_session(PiSession *s, PiMessage *src) {
     if (s->msg_count == s->msg_cap) {
         size_t ncap = s->msg_cap ? s->msg_cap * 2 : 16;
@@ -300,6 +444,21 @@ bool pi_session_load(PiSession *s, const char *path) {
                     if (id) {
                         free(s->session_id);
                         s->session_id = pi_strdup(id);
+                    }
+                    const char *nm = json_get_str(obj, "name", NULL);
+                    if (nm && nm[0]) {
+                        free(s->name);
+                        s->name = pi_strdup(nm);
+                    }
+                } else if (strcmp(type, "session_info") == 0) {
+                    const char *nm = json_get_str(obj, "name", NULL);
+                    free(s->name);
+                    s->name = (nm && nm[0]) ? pi_strdup(nm) : NULL;
+                } else if (strcmp(type, "branch") == 0) {
+                    long keep = (long)json_get_num(obj, "keep", (double)s->msg_count);
+                    if (keep >= 0 && (size_t)keep <= s->msg_count) {
+                        for (size_t k = (size_t)keep; k < s->msg_count; k++) pi_msg_free(&s->messages[k]);
+                        s->msg_count = (size_t)keep;
                     }
                 } else if (strcmp(type, "compaction") == 0) {
                     const char *sum = json_get_str(obj, "summary", "");
@@ -424,6 +583,24 @@ char *pi_session_find_latest(const char *cwd) {
     return latest;
 }
 
+char *pi_session_resolve_path(const char *cwd, const char *spec) {
+    if (!spec || !spec[0]) return NULL;
+    if (pi_file_exists(spec) && !pi_is_dir(spec)) return pi_strdup(spec);
+    size_t count = 0;
+    char **list = pi_session_list(cwd, &count);
+    char *found = NULL;
+    for (size_t i = 0; i < count; i++) {
+        const char *base = strrchr(list[i], '/');
+        base = base ? base + 1 : list[i];
+        if (pi_icontains(base, spec)) {
+            found = pi_strdup(list[i]);
+            break;
+        }
+    }
+    pi_session_free_list(list, count);
+    return found ? found : pi_strdup(spec);
+}
+
 static void html_escape(StrBuf *sb, const char *s) {
     if (!s) return;
     for (; *s; s++) {
@@ -495,5 +672,53 @@ bool pi_session_export_html(const char *in_jsonl_path, const char *out_html_path
     bool ok = pi_write_file(out_html_path, h.data, h.len);
     sb_free(&h);
     if (!ok && err_buf && err_cap > 0) snprintf(err_buf, err_cap, "cannot write '%s'", out_html_path);
+    return ok;
+}
+
+bool pi_session_export_md(const char *in_jsonl_path, const char *out_md_path, char *err_buf, size_t err_cap) {
+    PiSession s;
+    pi_session_init(&s, ".", false);
+    if (!pi_session_load(&s, in_jsonl_path)) {
+        pi_session_free(&s);
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "cannot read session '%s'", in_jsonl_path);
+        return false;
+    }
+
+    StrBuf m;
+    sb_init(&m);
+    sb_printf(&m, "# %s\n\n", (s.name && s.name[0]) ? s.name : "pi-c session");
+    sb_printf(&m, "- Session ID: `%s`\n- Messages: %zu\n- Cost: `$%.4f`\n\n",
+        s.session_id ? s.session_id : "-", s.msg_count, s.total_usage.cost_usd);
+
+    for (size_t i = 0; i < s.msg_count; i++) {
+        const PiMessage *msg = &s.messages[i];
+        const char *hdr = (msg->role == PI_ROLE_USER) ? "User"
+                        : (msg->role == PI_ROLE_ASSISTANT) ? "Assistant" : "Tool";
+        sb_printf(&m, "## %s\n\n", hdr);
+        for (size_t j = 0; j < msg->block_count; j++) {
+            const PiContentBlock *b = &msg->blocks[j];
+            if (b->type == PI_BLOCK_THINKING) {
+                sb_puts(&m, "<details><summary>Thinking</summary>\n\n");
+                sb_puts(&m, b->text ? b->text : "");
+                sb_puts(&m, "\n\n</details>\n\n");
+            } else if (b->type == PI_BLOCK_TEXT) {
+                sb_puts(&m, b->text ? b->text : "");
+                sb_puts(&m, "\n\n");
+            } else if (b->type == PI_BLOCK_TOOL_CALL) {
+                sb_printf(&m, "**tool_call `%s`**\n```json\n%s\n```\n\n",
+                    b->name ? b->name : "", b->args_json ? b->args_json : "{}");
+            } else if (b->type == PI_BLOCK_TOOL_RESULT) {
+                sb_printf(&m, "**tool_result `%s`%s**\n```\n%s\n```\n\n",
+                    b->name ? b->name : "", b->is_error ? " (error)" : "", b->text ? b->text : "");
+            } else if (b->type == PI_BLOCK_IMAGE) {
+                sb_printf(&m, "*[image: %s (%s)]*\n\n", b->name ? b->name : "image", b->mime_type ? b->mime_type : "");
+            }
+        }
+    }
+    pi_session_free(&s);
+
+    bool ok = pi_write_file(out_md_path, m.data, m.len);
+    sb_free(&m);
+    if (!ok && err_buf && err_cap > 0) snprintf(err_buf, err_cap, "cannot write '%s'", out_md_path);
     return ok;
 }

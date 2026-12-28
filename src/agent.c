@@ -1,13 +1,199 @@
 #include "agent.h"
 #include "context.h"
+#include "packages.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+static void free_str_arr(char **arr, size_t n) {
+    if (!arr) return;
+    for (size_t i = 0; i < n; i++) free(arr[i]);
+    free(arr);
+}
+
+static void push_str_arr(char ***arr, size_t *n, const char *val) {
+    if (!val || !val[0]) return;
+    char **na = (char **)realloc(*arr, (*n + 1) * sizeof(char *));
+    if (!na) return;
+    *arr = na;
+    (*arr)[(*n)++] = pi_strdup(val);
+}
+
+static bool is_builtin_tool_name(const char *name) {
+    if (!name) return false;
+    return strcmp(name, "read") == 0 || strcmp(name, "write") == 0 ||
+           strcmp(name, "edit") == 0 || strcmp(name, "bash") == 0 ||
+           strcmp(name, "grep") == 0 || strcmp(name, "find") == 0 ||
+           strcmp(name, "ls") == 0 || strcmp(name, "codemode") == 0 ||
+           strcmp(name, "subagent") == 0;
+}
+
+static bool is_readonly_tool_name(const char *name) {
+    if (!name) return false;
+    return strcmp(name, "read") == 0 || strcmp(name, "grep") == 0 ||
+           strcmp(name, "find") == 0 || strcmp(name, "ls") == 0 ||
+           strcmp(name, "goal_update") == 0 || strcmp(name, "goal_complete") == 0;
+}
+
+static bool is_mutating_tool_name(const char *name) {
+    if (!name) return false;
+    return strcmp(name, "bash") == 0 || strcmp(name, "write") == 0 ||
+           strcmp(name, "edit") == 0 || strcmp(name, "codemode") == 0;
+}
+
+static const char *mode_prompt_note(const char *mode_name) {
+    if (!mode_name || !mode_name[0] || strcmp(mode_name, "default") == 0) return NULL;
+    if (strcmp(mode_name, "plan") == 0) {
+        return "You are in PLAN mode (read-only). Inspect code, analyze architecture, and produce a clear step-by-step plan. Write/edit/bash tools are disabled.";
+    }
+    if (strcmp(mode_name, "review") == 0) {
+        return "You are in REVIEW mode (read-only). Audit code for bugs, security risks, edge cases, and regressions. Write/edit/bash tools are disabled.";
+    }
+    if (strcmp(mode_name, "fast") == 0) {
+        return "You are in FAST mode. Give concise, direct answers and keep tool calls minimal.";
+    }
+    return NULL;
+}
+
+void pi_agent_add_append_prompt(PiAgent *ag, const char *text) {
+    if (!ag || !text || !text[0]) return;
+    push_str_arr(&ag->append_system_prompts, &ag->append_system_prompt_count, text);
+}
+
+void pi_agent_add_extra_skill(PiAgent *ag, const char *path) {
+    if (!ag || !path || !path[0]) return;
+    push_str_arr(&ag->extra_skills, &ag->extra_skill_count, path);
+}
+
+bool pi_agent_configure_tools(PiAgent *ag, const char *tools_spec, const char *exclude_spec, bool no_tools, bool no_builtin_tools) {
+    if (!ag) return false;
+    ag->no_tools = no_tools;
+    ag->no_builtin_tools = no_builtin_tools;
+
+    if (tools_spec && tools_spec[0]) {
+        char *copy = pi_strdup(tools_spec);
+        char *p = copy;
+        while (*p) {
+            char *comma = strchr(p, ',');
+            if (comma) *comma = '\0';
+            char *tok = pi_trim_inplace(p);
+            if (tok[0] == '+') {
+                const char *nm = tok + 1;
+                if (nm[0]) {
+                    /* Remove matching excludes and add to allowlist only if allowlist is already active */
+                    for (size_t i = 0; i < ag->tool_exclude_count; ) {
+                        if (strcmp(ag->tool_exclude[i], nm) == 0) {
+                            free(ag->tool_exclude[i]);
+                            ag->tool_exclude[i] = ag->tool_exclude[--ag->tool_exclude_count];
+                        } else i++;
+                    }
+                    if (ag->tool_allow_count > 0) push_str_arr(&ag->tool_allow, &ag->tool_allow_count, nm);
+                }
+            } else if (tok[0] == '-') {
+                if (tok[1]) push_str_arr(&ag->tool_exclude, &ag->tool_exclude_count, tok + 1);
+            } else if (tok[0]) {
+                push_str_arr(&ag->tool_allow, &ag->tool_allow_count, tok);
+            }
+            if (!comma) break;
+            p = comma + 1;
+        }
+        free(copy);
+    }
+
+    if (exclude_spec && exclude_spec[0]) {
+        char *copy = pi_strdup(exclude_spec);
+        char *p = copy;
+        while (*p) {
+            char *comma = strchr(p, ',');
+            if (comma) *comma = '\0';
+            char *tok = pi_trim_inplace(p);
+            if (tok[0]) push_str_arr(&ag->tool_exclude, &ag->tool_exclude_count, tok);
+            if (!comma) break;
+            p = comma + 1;
+        }
+        free(copy);
+    }
+    return true;
+}
+
+void pi_agent_set_model_cycle(PiAgent *ag, const char *patterns_csv) {
+    if (!ag) return;
+    free_str_arr(ag->model_cycle_patterns, ag->model_cycle_pattern_count);
+    ag->model_cycle_patterns = NULL;
+    ag->model_cycle_pattern_count = 0;
+    if (!patterns_csv || !patterns_csv[0]) return;
+    char *copy = pi_strdup(patterns_csv);
+    char *p = copy;
+    while (*p) {
+        char *comma = strchr(p, ',');
+        if (comma) *comma = '\0';
+        char *tok = pi_trim_inplace(p);
+        if (tok[0]) push_str_arr(&ag->model_cycle_patterns, &ag->model_cycle_pattern_count, tok);
+        if (!comma) break;
+        p = comma + 1;
+    }
+    free(copy);
+}
+
+bool pi_agent_set_mode(PiAgent *ag, const char *mode_name) {
+    if (!ag || !mode_name || !mode_name[0]) return false;
+    if (pi_strcasecmp(mode_name, "default") != 0 &&
+        pi_strcasecmp(mode_name, "plan") != 0 &&
+        pi_strcasecmp(mode_name, "review") != 0 &&
+        pi_strcasecmp(mode_name, "fast") != 0) {
+        return false;
+    }
+    snprintf(ag->mode_name, sizeof(ag->mode_name), "%s", mode_name);
+    for (char *q = ag->mode_name; *q; q++) {
+        if (*q >= 'A' && *q <= 'Z') *q = (char)(*q - 'A' + 'a');
+    }
+    if (strcmp(ag->mode_name, "fast") == 0) {
+        ag->thinking = PI_THINK_OFF;
+    }
+    pi_agent_refresh_system(ag);
+    return true;
+}
+
+bool pi_agent_tool_allowed(const PiAgent *ag, const char *name) {
+    if (!ag || !name || !name[0]) return false;
+    if (ag->no_tools) return false;
+    if (ag->no_builtin_tools && is_builtin_tool_name(name)) return false;
+    if ((strcmp(ag->mode_name, "plan") == 0 || strcmp(ag->mode_name, "review") == 0) && !is_readonly_tool_name(name)) {
+        return false;
+    }
+    if (ag->tool_allow_count > 0) {
+        bool matched = false;
+        for (size_t i = 0; i < ag->tool_allow_count; i++) {
+            if (strcmp(ag->tool_allow[i], name) == 0 || pi_glob_match(ag->tool_allow[i], name)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    for (size_t i = 0; i < ag->tool_exclude_count; i++) {
+        if (strcmp(ag->tool_exclude[i], name) == 0 || pi_glob_match(ag->tool_exclude[i], name)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void pi_agent_refresh_system(PiAgent *ag) {
     free(ag->system_prompt);
-    char *base = pi_context_build_system_prompt(ag->cwd, &ag->ext);
+    PiContextOptions copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.system_prompt_override = ag->system_prompt_override;
+    copts.append_prompts = (const char *const *)ag->append_system_prompts;
+    copts.append_prompt_count = ag->append_system_prompt_count;
+    copts.extra_skills = (const char *const *)ag->extra_skills;
+    copts.extra_skill_count = ag->extra_skill_count;
+    copts.no_skills = ag->no_skills;
+    copts.no_context_files = ag->no_context_files;
+    copts.agent_mode_note = mode_prompt_note(ag->mode_name);
+
+    char *base = pi_context_build_system_prompt_ex(ag->cwd, &ag->ext, &copts);
     if (ag->goal.active) {
         StrBuf sb;
         sb_init(&sb);
@@ -28,7 +214,18 @@ void pi_agent_load_mcp(PiAgent *ag, bool disabled) {
 
 void pi_agent_load_js_ext(PiAgent *ag, const char *const *extra_files, size_t extra_count) {
     if (!ag) return;
-    pi_js_ext_load_dirs(&ag->js_ext, ag->cwd, extra_files, extra_count);
+    pi_js_ext_load_dirs_ex(&ag->js_ext, ag->cwd, extra_files, extra_count, ag->no_extensions);
+}
+
+void pi_agent_load_templates(PiAgent *ag, const char *const *extra_paths, size_t extra_count, bool disabled) {
+    if (!ag) return;
+    pi_templates_free(&ag->templates);
+    pi_templates_init(&ag->templates);
+    if (disabled) return;
+    size_t pn = 0;
+    char **pdirs = pi_packages_dirs(ag->cwd, &pn);
+    pi_templates_load(&ag->templates, ag->cwd, extra_paths, extra_count, (const char *const *)pdirs, pn, false);
+    pi_packages_free_dirs(pdirs, pn);
 }
 
 static const PiToolDef kGoalTools[] = {
@@ -45,6 +242,10 @@ static const PiToolDef kGoalTools[] = {
 };
 
 PiToolDef *pi_agent_build_tools(const PiAgent *ag, size_t *out_count) {
+    if (ag && ag->no_tools) {
+        if (out_count) *out_count = 0;
+        return NULL;
+    }
     size_t base_n = 0;
     PiToolDef *base = pi_tools_build_defs(ag ? &ag->ext : NULL, &base_n);
     size_t js_n = ag ? ag->js_ext.tool_count : 0;
@@ -59,27 +260,31 @@ PiToolDef *pi_agent_build_tools(const PiAgent *ag, size_t *out_count) {
         return NULL;
     }
     size_t idx = 0;
-    for (size_t i = 0; i < base_n; i++) defs[idx++] = base[i];
+    for (size_t i = 0; i < base_n; i++) {
+        if (!ag || pi_agent_tool_allowed(ag, base[i].name)) defs[idx++] = base[i];
+    }
     pi_tools_free_defs(base);
     if (ag) {
         for (size_t i = 0; i < js_n; i++) {
+            if (!pi_agent_tool_allowed(ag, ag->js_ext.tools[i].name)) continue;
             defs[idx].name = ag->js_ext.tools[i].name;
             defs[idx].description = ag->js_ext.tools[i].description;
             defs[idx].parameters_json_schema = ag->js_ext.tools[i].params_schema;
             idx++;
         }
         for (size_t i = 0; i < mcp_n; i++) {
+            if (!pi_agent_tool_allowed(ag, ag->mcp.tools[i].full_name)) continue;
             defs[idx].name = ag->mcp.tools[i].full_name;
             defs[idx].description = ag->mcp.tools[i].description;
             defs[idx].parameters_json_schema = ag->mcp.tools[i].input_schema;
             idx++;
         }
         if (goal_n > 0) {
-            defs[idx++] = kGoalTools[0];
-            defs[idx++] = kGoalTools[1];
+            if (pi_agent_tool_allowed(ag, kGoalTools[0].name)) defs[idx++] = kGoalTools[0];
+            if (pi_agent_tool_allowed(ag, kGoalTools[1].name)) defs[idx++] = kGoalTools[1];
         }
     }
-    if (out_count) *out_count = total;
+    if (out_count) *out_count = idx;
     return defs;
 }
 
@@ -96,7 +301,8 @@ static char *cm_tool_bridge(const char *tool_name, const char *args_json, void *
     char *t_block = NULL;
     StrBuf t_inj;
     sb_init(&t_inj);
-    if (!pi_ext_fire_tool_call(&bc->ag->ext, tool_name, args_json, &t_block, &t_inj)) {
+    if (!pi_ext_fire_tool_call(&bc->ag->ext, tool_name, args_json, &t_block, &t_inj) ||
+        !pi_js_ext_fire_tool_call(&bc->ag->js_ext, tool_name, args_json, &t_block, &t_inj)) {
         sb_free(&t_inj);
         if (is_error) *is_error = true;
         return t_block ? t_block : pi_strdup("blocked by extension");
@@ -114,6 +320,7 @@ static char *cm_tool_bridge(const char *tool_name, const char *args_json, void *
     }
     sb_free(&t_inj);
     pi_ext_fire_tool_result(&bc->ag->ext, tool_name, res, is_error ? *is_error : false);
+    pi_js_ext_fire_tool_result(&bc->ag->js_ext, tool_name, res, is_error ? *is_error : false);
     return res;
 }
 
@@ -121,6 +328,23 @@ char *pi_agent_exec_tool(PiAgent *ag, const char *name, const char *args_json, b
     if (!ag || !name) {
         if (is_error) *is_error = true;
         return pi_strdup("missing tool name");
+    }
+    if (!pi_agent_tool_allowed(ag, name)) {
+        if (is_error) *is_error = true;
+        StrBuf msg; sb_init(&msg);
+        sb_printf(&msg, "tool '%s' is disabled by current mode (%s) or tool filter", name, ag->mode_name[0] ? ag->mode_name : "default");
+        return sb_take(&msg);
+    }
+    if (ag->require_approve && is_mutating_tool_name(name) && ag->ext.ctx.confirm) {
+        StrBuf q; sb_init(&q);
+        sb_printf(&q, "Allow %s with %s?", name, args_json ? args_json : "{}");
+        if (q.len > 140) { q.data[140] = '\0'; q.len = 140; sb_puts(&q, "..."); }
+        bool ok = ag->ext.ctx.confirm("Tool Approval", q.data, ag->ext.ctx.host_ctx);
+        sb_free(&q);
+        if (!ok) {
+            if (is_error) *is_error = true;
+            return pi_strdup("tool call denied by user");
+        }
     }
     if (strcmp(name, "codemode") == 0) {
         size_t tcount = 0;
@@ -169,6 +393,8 @@ void pi_agent_init(
     ag->model = model;
     ag->thinking = thinking;
     ag->max_turns = 64;
+    snprintf(ag->mode_name, sizeof(ag->mode_name), "default");
+    pi_templates_init(&ag->templates);
     if (model) {
         ag->api_key = pi_get_api_key(model->provider, api_key_override);
         ag->base_url = pi_get_base_url(model);
@@ -198,6 +424,13 @@ void pi_agent_free(PiAgent *ag) {
     free(ag->api_key);
     free(ag->base_url);
     free(ag->system_prompt);
+    free(ag->system_prompt_override);
+    free_str_arr(ag->append_system_prompts, ag->append_system_prompt_count);
+    free_str_arr(ag->extra_skills, ag->extra_skill_count);
+    free_str_arr(ag->tool_allow, ag->tool_allow_count);
+    free_str_arr(ag->tool_exclude, ag->tool_exclude_count);
+    free_str_arr(ag->model_cycle_patterns, ag->model_cycle_pattern_count);
+    pi_templates_free(&ag->templates);
     pi_session_free(&ag->session);
     pi_cm_store_free(&ag->cm_store);
     pi_js_ext_free(&ag->js_ext);
@@ -264,7 +497,8 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     char *block_reason = NULL;
     StrBuf injected;
     sb_init(&injected);
-    if (!pi_ext_fire_before_turn(&ag->ext, user_prompt, &block_reason, &injected)) {
+    if (!pi_ext_fire_before_turn(&ag->ext, user_prompt, &block_reason, &injected) ||
+        !pi_js_ext_fire_before_turn(&ag->js_ext, user_prompt, &block_reason, &injected)) {
         if (err_buf) sb_puts(err_buf, block_reason ? block_reason : "blocked by extension");
         if (events && events->on_error) events->on_error(block_reason ? block_reason : "blocked by extension", events->userdata);
         free(block_reason);
@@ -359,6 +593,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         if (n_calls == 0) {
             if (final_text_out) sb_puts(final_text_out, turn_text.data ? turn_text.data : "");
             pi_ext_fire_assistant_done(&ag->ext, turn_text.data ? turn_text.data : "");
+            pi_js_ext_fire_assistant_done(&ag->js_ext, turn_text.data ? turn_text.data : "");
             sb_free(&turn_text);
             free(stop_reason);
             pi_msg_free(&amsg);
@@ -400,8 +635,12 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                             events->on_tool_start(bk->id, bk->name, bk->args_json, events->userdata);
                         }
                         char *t_block = NULL;
-                        if (!pi_ext_fire_tool_call(&ag->ext, bk->name, bk->args_json, &t_block, &inj[k])) {
+                        if (!pi_ext_fire_tool_call(&ag->ext, bk->name, bk->args_json, &t_block, &inj[k]) ||
+                            !pi_js_ext_fire_tool_call(&ag->js_ext, bk->name, bk->args_json, &t_block, &inj[k])) {
                             blocked_res[k] = t_block ? t_block : pi_strdup("blocked by extension");
+                        } else if (!pi_agent_tool_allowed(ag, bk->name)) {
+                            free(t_block);
+                            blocked_res[k] = pi_strdup("tool disabled by current mode or tool filter");
                         } else {
                             free(t_block);
                             job_map[k] = (int)runnable;
@@ -439,6 +678,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                         }
                         sb_free(&inj[k]);
                         pi_ext_fire_tool_result(&ag->ext, bk->name, res, is_err);
+                        pi_js_ext_fire_tool_result(&ag->js_ext, bk->name, res, is_err);
                         if (events && events->on_tool_end) {
                             events->on_tool_end(bk->id, bk->name, res, is_err, elapsed, events->userdata);
                         }
@@ -466,7 +706,8 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             bool is_err = false;
             char *res = NULL;
 
-            if (!pi_ext_fire_tool_call(&ag->ext, b->name, b->args_json, &t_block, &t_inj)) {
+            if (!pi_ext_fire_tool_call(&ag->ext, b->name, b->args_json, &t_block, &t_inj) ||
+                !pi_js_ext_fire_tool_call(&ag->js_ext, b->name, b->args_json, &t_block, &t_inj)) {
                 is_err = true;
                 res = t_block ? t_block : pi_strdup("blocked by extension");
                 t_block = NULL;
@@ -487,6 +728,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
 
             int64_t elapsed = pi_now_ms() - t0;
             pi_ext_fire_tool_result(&ag->ext, b->name, res, is_err);
+            pi_js_ext_fire_tool_result(&ag->js_ext, b->name, res, is_err);
             if (events && events->on_tool_end) {
                 events->on_tool_end(b->id, b->name, res, is_err, elapsed, events->userdata);
             }

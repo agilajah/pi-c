@@ -46,7 +46,7 @@ Measured head-to-head using [`arhen/pi-blood`'s own `bench/compare.py`](https://
 > - **Local HTTP mock vs real models:** Most rows run against a local HTTP/1.1 mock server; with real cloud LLMs, model inference latency dominates wall time.
 > - **HTTP vs HTTPS transport:** `pi-c` uses a zero-dependency native POSIX socket HTTP/1.1 keep-alive client for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library, which is why the binary stays 1.9 MB and single HTTPS startup is 117 ms, though multi-turn `https://` sessions do not reuse one persistent TLS socket yet).
 > - **Where other ports win:** `pi-blood` is faster on 20 sequential 1-per-turn `bash` calls (`139 ms` vs `193 ms`, though `pi-c` batches parallel `bash` calls in the same turn and reuses 1 TCP connection vs 21). `pi-blood` (`845 ms`) and `pi-rust` (`849 ms`) are faster on the 20M QuickJS CPU loop because FTLC compiles QuickJS in ~1.8 s with lighter codegen than LLVM/clang `-O2` (compiling `quickjs-amalgam.c` with `cc -O2` brings `pi-c` down to parity).
-> - **Parity scope:** `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` has 152 unit tests + 6 E2E/PTY tests covering the core agent, TUI, OAuth, MCP, Goals, Subagents, Codemode, and extensions.
+> - **Parity scope:** `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` now has 213 unit tests + 8 E2E/PTY tests covering the core agent, TUI, themes, prompt templates, modes (`default`/`plan`/`review`/`fast`), session branching/forking, package manager, OAuth, MCP, Goals, Subagents, Codemode, JS extension hooks, and compile-in C extensions. Still remaining for 100% parity: AWS Bedrock / Azure / Vertex / Google DPoP interactive OAuth, MCP resources/OAuth, custom `keybindings.json`, and porting upstream parity test ledgers.
 
 Run the local benchmark suite yourself with `make bench`.
 
@@ -112,14 +112,20 @@ QuickJS is initialized lazily only when `codemode` or a `.js` extension is used 
 | Key / Command | Action |
 |---|---|
 | `Ctrl+L` / `/model` | Multi-word fuzzy model picker (**696 models, 22 providers**); `Enter` switches & saves default |
-| `Ctrl+P` | Cycle next authenticated model |
-| `Shift+Tab` / `/thinking` | Cycle/pick reasoning level (`off` / `low` / `medium` / `high`), saved automatically |
+| `Ctrl+P` | Cycle next authenticated model (filtered by `--models` globs if set) |
+| `Shift+Tab` / `/thinking` | Cycle/pick reasoning level (`off` / `minimal` / `low` / `medium` / `high` / `xhigh`), saved automatically |
+| `/mode` | Switch agent mode (`default`, `plan` read-only, `review` read-only, `fast`) |
+| `/theme` | Switch TUI theme live (`dark`, `light`, `orbital`, `blood`, or custom JSON hex file) |
+| `/tree`, `/rewind`, `/fork`, `/name` | Rewind/branch session history, fork into a new JSONL file, or name the session |
+| `/templates` | List discovered prompt templates (`.pi/prompts/*.md`, invoke via `/<name> [args]`) |
+| `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` / `wl-copy` / `xclip`) |
+| `/paste` | Attach an image from the macOS clipboard for vision models (`@image.png` works everywhere) |
 | `/login` / `/logout` | Sign in with an account (**OAuth / Device Code**) or API key (shared `~/.pi/agent/auth.json`) |
 | `/mcp` | Inspect connected MCP servers & tools (configure via `pi-c mcp add/list/remove`) |
 | `/goal` | Set/track a persistent project goal (`--goal "..."`, conditional `goal_update` / `goal_complete` tools) |
 | `/subagents` | Inspect subagent runs executed in the current session |
 | `Ctrl+O` / `Ctrl+T` | Toggle tool output cards / thinking blocks |
-| `PgUp` / `PgDn` | Scroll transcript |
+| `PgUp` / `PgDn` / mouse wheel | Scroll transcript (even while streaming; typing queues a follow-up prompt) |
 | `/` and `@` | Live slash-command & workspace-file autocomplete popups |
 | `!cmd` / `!!cmd` | Run bash and attach output to chat / run locally only |
 | `/resume`, `/compact` | Browse saved JSONL sessions (supports Pi v3 format) / compact history |
@@ -142,7 +148,13 @@ QuickJS is initialized lazily only when `codemode` or a `.js` extension is used 
 ## Features
 
 - **Fullscreen TUI**: alternate screen buffer, flicker-free synchronized rendering, framed user blocks, dark-green collapsible tool cards, thinking-colored editor border with live phase & elapsed timer (`Connecting` / `Thinking` / `Streaming`), and `ttft` footer toast.
-- **Modes**: interactive TUI, `-p`/`--print`, `--mode json` (JSONL event stream), `--mode rpc` (JSONL stdin/stdout control).
+- **Modes**: interactive fullscreen TUI, inline `--tui-mode regular` REPL, `-p`/`--print`, `--mode json` (JSONL event stream), `--mode rpc` (JSONL stdin/stdout control including `set_thinking`, `set_mode`, `list_tools`, `compact`, `fork`, `set_name`, `get_messages`).
+- **Agent Controls & CLI Parity**: `--system-prompt`, `--append-system-prompt`, `--tools`/`--exclude-tools`/`--no-tools`/`--no-builtin-tools`, `--models`, `--start-mode`, `--approve`/`--no-approve`, `--skill`/`--no-skills`, `--no-context-files`, `--no-extensions`, `--prompt-template`/`--no-prompt-templates`, `--theme`/`--use-theme`/`--no-themes`, `--offline` (`PI_OFFLINE`), `--agent-dir` (`PI_CODING_AGENT_DIR`), `--session-dir` (`PI_CODING_AGENT_SESSION_DIR`), `--session-id`, `--fork`, `--name`, partial session ID lookup, and `--export <in> [out.html|out.md]`.
+- **Package Manager**: `pi-c install <git-url|github:owner/repo|local-dir> [-l]`, `remove`/`uninstall`, `list`, and `update` managing `packages.json` and auto-loading installed `skills`, `prompts`, `themes`, and `js-extensions`/`extensions`.
+- **Auth CLI**: `pi-c auth status|list|check <provider>|print-bearer-token|login|logout`, plus `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_OAUTH_TOKEN` env fallbacks.
+- **JS Extension API**: `pi.registerTool(...)`, `pi.registerCommand(...)`, and `pi.on("before_turn"|"tool_call"|"tool_result"|"assistant_done", fn)` with block/inject support inside lazy-loaded QuickJS-ng.
+- **Syntax Highlighting & Follow-up Queue**: fenced code blocks color keywords, strings, numbers, and comments; `edit` cards highlight red/green diffs; typing while streaming queues follow-up prompts automatically.
+- **Auto-retry & Vision**: exponential-backoff retry on HTTP 429/5xx/529/network failures before first token, plus multimodal `PI_BLOCK_IMAGE` support across Anthropic, OpenAI, and Google.
 - **9 built-in tools**: `read`, `write`, `edit` (single replacement or `"edits": [...]` batch), `bash` (concurrent `poll()` multiplexing for parallel batches, process-group timeout + kill), `grep`, `find`, `ls`, `codemode` (sandboxed QuickJS-ng async JS with `tools.<name>()`, `store()`/`load()`, `console.log()`, timeout guard), and `subagent` (isolated single or up to 8 parallel forked child agents with depth guard).
 - **MCP client**: stdio JSON-RPC 2.0 and Streamable HTTP (`pi-c mcp add/remove/list`, `--no-mcp`, `/mcp`), exposing tools as `mcp__<server>__<tool>` in both direct tool calls and `codemode`.
 - **Built-in Goals**: `--goal "<objective>"` and `/goal`, persisted in `.pi/goal.json`; `goal_update` and `goal_complete` are only injected into the model's tool schema while a goal is active.

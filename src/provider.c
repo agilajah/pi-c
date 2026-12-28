@@ -131,22 +131,26 @@ const PiModelInfo *pi_provider_list_all(size_t *out_count) {
     static off_t cached_size = -1;
     static bool cache_valid = false;
 
-    const char *mpaths[] = { ".pi/agent/models.json", ".pi/models.json", NULL };
+    char *adir = pi_settings_agent_dir();
+    char *adir_models = pi_path_join(adir, "models.json");
+    free(adir);
     char *home = pi_home_dir();
+    char *home_models = pi_path_join(home, ".pi/models.json");
+    free(home);
+    char *cands[2] = { adir_models, home_models };
     char *found_path = NULL;
     struct stat st;
     memset(&st, 0, sizeof(st));
     bool found = false;
-    for (int mp = 0; mpaths[mp]; mp++) {
-        char *cand = pi_path_join(home, mpaths[mp]);
-        if (stat(cand, &st) == 0) {
-            found_path = cand;
+    for (int mp = 0; mp < 2; mp++) {
+        if (stat(cands[mp], &st) == 0) {
+            found_path = pi_strdup(cands[mp]);
             found = true;
             break;
         }
-        free(cand);
     }
-    free(home);
+    free(adir_models);
+    free(home_models);
 
     if (cache_valid && g_all_models != NULL) {
         bool same = (!found && cached_path[0] == '\0') ||
@@ -313,9 +317,11 @@ void pi_msg_add_image(PiMessage *m, const char *mime_type, const char *base64_da
 const char *pi_thinking_name(PiThinkingLevel level) {
     switch (level) {
         case PI_THINK_OFF: return "off";
+        case PI_THINK_MINIMAL: return "minimal";
         case PI_THINK_LOW: return "low";
         case PI_THINK_MEDIUM: return "medium";
         case PI_THINK_HIGH: return "high";
+        case PI_THINK_XHIGH: return "xhigh";
     }
     return "off";
 }
@@ -323,9 +329,11 @@ const char *pi_thinking_name(PiThinkingLevel level) {
 bool pi_parse_thinking(const char *s, PiThinkingLevel *out) {
     if (!s || !out) return false;
     if (pi_strcasecmp(s, "off") == 0 || pi_strcasecmp(s, "none") == 0) { *out = PI_THINK_OFF; return true; }
-    if (pi_strcasecmp(s, "low") == 0 || pi_strcasecmp(s, "minimal") == 0) { *out = PI_THINK_LOW; return true; }
+    if (pi_strcasecmp(s, "minimal") == 0 || pi_strcasecmp(s, "min") == 0) { *out = PI_THINK_MINIMAL; return true; }
+    if (pi_strcasecmp(s, "low") == 0) { *out = PI_THINK_LOW; return true; }
     if (pi_strcasecmp(s, "medium") == 0 || pi_strcasecmp(s, "med") == 0) { *out = PI_THINK_MEDIUM; return true; }
-    if (pi_strcasecmp(s, "high") == 0 || pi_strcasecmp(s, "xhigh") == 0 || pi_strcasecmp(s, "max") == 0) { *out = PI_THINK_HIGH; return true; }
+    if (pi_strcasecmp(s, "high") == 0) { *out = PI_THINK_HIGH; return true; }
+    if (pi_strcasecmp(s, "xhigh") == 0 || pi_strcasecmp(s, "max") == 0) { *out = PI_THINK_XHIGH; return true; }
     return false;
 }
 
@@ -523,9 +531,11 @@ const PiModelInfo *pi_resolve_model(
 
 static int thinking_budget(PiThinkingLevel level) {
     switch (level) {
+        case PI_THINK_MINIMAL: return 1024;
         case PI_THINK_LOW: return 2048;
         case PI_THINK_MEDIUM: return 8192;
         case PI_THINK_HIGH: return 16384;
+        case PI_THINK_XHIGH: return 32768;
         default: return 0;
     }
 }
@@ -638,8 +648,11 @@ static void build_openai_request(
     sb_puts(out, ",\"stream_options\":{\"include_usage\":true}");
 
     if (model->supports_thinking && thinking != PI_THINK_OFF) {
+        const char *effort = pi_thinking_name(thinking);
+        if (thinking == PI_THINK_MINIMAL) effort = "low";
+        else if (thinking == PI_THINK_XHIGH && strcmp(model->provider, "openai") != 0 && strcmp(model->provider, "openai-codex") != 0) effort = "high";
         sb_puts(out, ",\"reasoning_effort\":");
-        json_write_escaped(out, pi_thinking_name(thinking));
+        json_write_escaped(out, effort);
     }
 
     sb_puts(out, ",\"messages\":[");
@@ -846,8 +859,11 @@ static void build_google_request(
                 const char *min_lvl = pi_icontains(model->id, "flash-lite") ? "minimal" : "low";
                 sb_printf(out, ",\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"%s\"}}", min_lvl);
             } else {
-                const char *lvl = (thinking == PI_THINK_LOW) ? "low" :
-                                  (thinking == PI_THINK_MEDIUM) ? "medium" : "high";
+                const char *lvl = (thinking == PI_THINK_MINIMAL)
+                    ? (pi_icontains(model->id, "flash-lite") ? "minimal" : "low")
+                    : (thinking == PI_THINK_LOW) ? "low"
+                    : (thinking == PI_THINK_MEDIUM) ? "medium"
+                    : "high";
                 sb_printf(out, ",\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":\"%s\",\"includeThoughts\":true}}", lvl);
             }
         } else {
@@ -1264,6 +1280,18 @@ bool pi_provider_stream(
     if (strcmp(model->provider, "github-copilot") == 0 && eff_key) {
         copilot_url = pi_oauth_extract_copilot_base_url(eff_key);
         if (copilot_url) eff_base = copilot_url;
+    }
+
+    if (pi_settings_is_offline()) {
+        bool is_local = eff_base && (pi_starts_with(eff_base, "http://127.0.0.1") ||
+                                     pi_starts_with(eff_base, "http://localhost") ||
+                                     pi_starts_with(eff_base, "http://[::1]"));
+        if (!is_local) {
+            if (err_buf) sb_printf(err_buf, "offline mode enabled (--offline / PI_OFFLINE); refusing request to '%s'", eff_base ? eff_base : model->provider);
+            free(copilot_url);
+            pi_cred_free(&cred);
+            return false;
+        }
     }
 
     StrBuf url;

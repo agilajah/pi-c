@@ -206,6 +206,84 @@ int pi_run_rpc(PiAgent *ag) {
             sb_putc(&sb, '}');
             json_emit_line(sb.data);
             sb_free(&sb);
+        } else if (strcmp(type, "set_thinking") == 0) {
+            const char *lvl = json_get_str(cmd, "level", "off");
+            PiThinkingLevel tl = ag->thinking;
+            bool ok = pi_parse_thinking(lvl, &tl);
+            if (ok) ag->thinking = tl;
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_thinking\",\"id\":");
+            json_write_escaped(&sb, id);
+            sb_printf(&sb, ",\"success\":%s,\"level\":\"%s\"}", ok ? "true" : "false", pi_thinking_name(ag->thinking));
+            json_emit_line(sb.data);
+            sb_free(&sb);
+        } else if (strcmp(type, "set_mode") == 0) {
+            const char *mn = json_get_str(cmd, "mode", "default");
+            bool ok = pi_agent_set_mode(ag, mn);
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_mode\",\"id\":");
+            json_write_escaped(&sb, id);
+            sb_printf(&sb, ",\"success\":%s,\"mode\":", ok ? "true" : "false");
+            json_write_escaped(&sb, ag->mode_name);
+            sb_putc(&sb, '}');
+            json_emit_line(sb.data);
+            sb_free(&sb);
+        } else if (strcmp(type, "list_tools") == 0) {
+            size_t tc = 0;
+            PiToolDef *td = pi_agent_build_tools(ag, &tc);
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"list_tools\",\"id\":");
+            json_write_escaped(&sb, id);
+            sb_puts(&sb, ",\"success\":true,\"tools\":[");
+            for (size_t i = 0; i < tc; i++) {
+                if (i > 0) sb_putc(&sb, ',');
+                json_write_escaped(&sb, td[i].name);
+            }
+            sb_puts(&sb, "]}");
+            pi_tools_free_defs(td);
+            json_emit_line(sb.data);
+            sb_free(&sb);
+        } else if (strcmp(type, "compact") == 0) {
+            StrBuf sum; sb_init(&sum);
+            bool ok = pi_agent_compact(ag, &sum);
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"compact\",\"id\":");
+            json_write_escaped(&sb, id);
+            sb_printf(&sb, ",\"success\":%s,\"summary\":", ok ? "true" : "false");
+            json_write_escaped(&sb, sum.data ? sum.data : "");
+            sb_putc(&sb, '}');
+            json_emit_line(sb.data);
+            sb_free(&sb);
+            sb_free(&sum);
+        } else if (strcmp(type, "fork") == 0) {
+            char ferr[128];
+            bool ok = pi_session_fork(&ag->session, ag->model ? ag->model->id : "", ferr, sizeof(ferr));
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"fork\",\"id\":");
+            json_write_escaped(&sb, id);
+            sb_printf(&sb, ",\"success\":%s,\"session_id\":", ok ? "true" : "false");
+            json_write_escaped(&sb, ag->session.session_id ? ag->session.session_id : "");
+            sb_putc(&sb, '}');
+            json_emit_line(sb.data);
+            sb_free(&sb);
+        } else if (strcmp(type, "set_name") == 0) {
+            const char *nm = json_get_str(cmd, "name", "");
+            bool ok = pi_session_set_name(&ag->session, nm);
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_name\",\"id\":");
+            json_write_escaped(&sb, id);
+            sb_printf(&sb, ",\"success\":%s,\"name\":", ok ? "true" : "false");
+            json_write_escaped(&sb, ag->session.name ? ag->session.name : "");
+            sb_putc(&sb, '}');
+            json_emit_line(sb.data);
+            sb_free(&sb);
+        } else if (strcmp(type, "get_messages") == 0) {
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"type\":\"response\",\"command\":\"get_messages\",\"id\":");
+            json_write_escaped(&sb, id);
+            sb_printf(&sb, ",\"success\":true,\"count\":%zu}", ag->session.msg_count);
+            json_emit_line(sb.data);
+            sb_free(&sb);
         } else if (strcmp(type, "new_session") == 0) {
             pi_session_clear_messages(&ag->session);
             StrBuf sb; sb_init(&sb);
@@ -248,6 +326,99 @@ int pi_run_rpc(PiAgent *ag) {
             sb_free(&sb);
         }
         json_free(cmd);
+    }
+    free(line);
+    return 0;
+}
+
+/* ---------- Regular (non-fullscreen inline) REPL mode ---------- */
+int pi_run_regular_repl(PiAgent *ag, const char *initial_prompt) {
+    printf("pi-c regular REPL (%s/%s · thinking=%s · mode=%s). Type /help or /quit.\n",
+        ag->model ? ag->model->provider : "-",
+        ag->model ? ag->model->id : "-",
+        pi_thinking_name(ag->thinking),
+        ag->mode_name[0] ? ag->mode_name : "default");
+    fflush(stdout);
+
+    if (initial_prompt && initial_prompt[0]) {
+        pi_run_print(ag, initial_prompt);
+    }
+
+    char *line = NULL;
+    size_t cap = 0;
+    for (;;) {
+        printf("\npi> ");
+        fflush(stdout);
+        ssize_t n = getline(&line, &cap, stdin);
+        if (n < 0) break;
+        char *tr = pi_trim_inplace(line);
+        if (!tr[0]) continue;
+        if (tr[0] == '/') {
+            char *sp = strchr(tr + 1, ' ');
+            char *cmd = sp ? pi_strndup(tr + 1, (size_t)(sp - (tr + 1))) : pi_strdup(tr + 1);
+            char *args = sp ? pi_trim_inplace(sp + 1) : (char *)"";
+            if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "exit") == 0) {
+                free(cmd);
+                break;
+            } else if (strcmp(cmd, "help") == 0) {
+                puts("Commands: /model <id>, /thinking <off|minimal|low|medium|high|xhigh>, /mode <default|plan|review|fast>, /compact, /fork, /name <title>, /templates, /quit");
+            } else if (strcmp(cmd, "model") == 0 && args[0]) {
+                char merr[256];
+                if (pi_agent_set_model(ag, NULL, args, NULL, merr, sizeof(merr))) {
+                    printf("Switched to %s/%s\n", ag->model->provider, ag->model->id);
+                } else {
+                    fprintf(stderr, "error: %s\n", merr);
+                }
+            } else if (strcmp(cmd, "thinking") == 0 && args[0]) {
+                PiThinkingLevel tl;
+                if (pi_parse_thinking(args, &tl)) {
+                    ag->thinking = tl;
+                    printf("Thinking: %s\n", pi_thinking_name(tl));
+                } else {
+                    fprintf(stderr, "error: valid levels: off, minimal, low, medium, high, xhigh\n");
+                }
+            } else if (strcmp(cmd, "mode") == 0) {
+                if (!args[0]) printf("Mode: %s\n", ag->mode_name);
+                else if (pi_agent_set_mode(ag, args)) printf("Mode: %s\n", ag->mode_name);
+                else fprintf(stderr, "error: valid modes: default, plan, review, fast\n");
+            } else if (strcmp(cmd, "compact") == 0) {
+                StrBuf sum; sb_init(&sum);
+                pi_agent_compact(ag, &sum);
+                puts(sum.data ? sum.data : "");
+                sb_free(&sum);
+            } else if (strcmp(cmd, "fork") == 0) {
+                char ferr[128];
+                if (pi_session_fork(&ag->session, ag->model ? ag->model->id : "", ferr, sizeof(ferr))) {
+                    printf("Forked session -> %s\n", ag->session.session_id ? ag->session.session_id : "");
+                } else {
+                    fprintf(stderr, "error: %s\n", ferr);
+                }
+            } else if (strcmp(cmd, "name") == 0) {
+                if (args[0]) {
+                    pi_session_set_name(&ag->session, args);
+                    printf("Session named: %s\n", args);
+                } else {
+                    printf("Session name: %s\n", ag->session.name ? ag->session.name : "(unnamed)");
+                }
+            } else if (strcmp(cmd, "templates") == 0) {
+                StrBuf out; sb_init(&out);
+                pi_templates_list(&ag->templates, &out);
+                fputs(out.data, stdout);
+                sb_free(&out);
+            } else {
+                const PiPromptTemplate *tpl = pi_templates_find(&ag->templates, cmd);
+                if (tpl) {
+                    char *exp = pi_templates_expand(tpl, args);
+                    pi_run_print(ag, exp);
+                    free(exp);
+                } else {
+                    fprintf(stderr, "Unknown command '/%s'. Type /help.\n", cmd);
+                }
+            }
+            free(cmd);
+            continue;
+        }
+        pi_run_print(ag, tr);
     }
     free(line);
     return 0;

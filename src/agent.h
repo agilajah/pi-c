@@ -7,6 +7,7 @@
 #include "provider.h"
 #include "session.h"
 #include "subagent.h"
+#include "templates.h"
 #include "tools.h"
 #include <stdbool.h>
 #include <signal.h>
@@ -37,6 +38,26 @@ typedef struct PiAgent {
     PiGoalState goal;
     PiSubagentLog subagent_log;
     char *system_prompt;
+    char *system_prompt_override;
+    char **append_system_prompts;
+    size_t append_system_prompt_count;
+    char **extra_skills;
+    size_t extra_skill_count;
+    bool no_skills;
+    bool no_context_files;
+    bool no_extensions;
+    bool no_tools;
+    bool no_builtin_tools;
+    bool verbose;
+    bool require_approve;
+    char **tool_allow;
+    size_t tool_allow_count;
+    char **tool_exclude;
+    size_t tool_exclude_count;
+    char mode_name[32];
+    char **model_cycle_patterns;
+    size_t model_cycle_pattern_count;
+    PiTemplateSet templates;
     int max_turns;
     int depth;
     bool no_mcp;
@@ -56,6 +77,13 @@ void pi_agent_free(PiAgent *ag);
 void pi_agent_refresh_system(PiAgent *ag);
 void pi_agent_load_mcp(PiAgent *ag, bool disabled);
 void pi_agent_load_js_ext(PiAgent *ag, const char *const *extra_files, size_t extra_count);
+void pi_agent_load_templates(PiAgent *ag, const char *const *extra_paths, size_t extra_count, bool disabled);
+bool pi_agent_configure_tools(PiAgent *ag, const char *tools_spec, const char *exclude_spec, bool no_tools, bool no_builtin_tools);
+bool pi_agent_set_mode(PiAgent *ag, const char *mode_name);
+void pi_agent_set_model_cycle(PiAgent *ag, const char *patterns_csv);
+void pi_agent_add_append_prompt(PiAgent *ag, const char *text);
+void pi_agent_add_extra_skill(PiAgent *ag, const char *path);
+bool pi_agent_tool_allowed(const PiAgent *ag, const char *name);
 bool pi_agent_set_model(PiAgent *ag, const char *provider_opt, const char *model_opt, const char *api_key_override, char *err_buf, size_t err_cap);
 
 /* Build complete tool list (built-ins + C ext + JS ext + MCP + active goal tools) */

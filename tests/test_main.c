@@ -2,11 +2,14 @@
 #include "context.h"
 #include "json.h"
 #include "oauth.h"
+#include "packages.h"
 #include "provider.h"
 #include "screen.h"
 #include "session.h"
 #include "settings.h"
 #include "str.h"
+#include "templates.h"
+#include "theme.h"
 #include "tools.h"
 
 #include <stdio.h>
@@ -853,6 +856,239 @@ static void test_daily_driver_upgrades(void) {
     }
 }
 
+static void test_wave1_parity(void) {
+    /* 1) Extended thinking levels (minimal, xhigh, max) */
+    {
+        PiThinkingLevel tl = PI_THINK_OFF;
+        ASSERT_TRUE(pi_parse_thinking("minimal", &tl) && tl == PI_THINK_MINIMAL, "parse minimal thinking");
+        ASSERT_STREQ(pi_thinking_name(PI_THINK_MINIMAL), "minimal", "thinking name minimal");
+        ASSERT_TRUE(pi_parse_thinking("xhigh", &tl) && tl == PI_THINK_XHIGH, "parse xhigh thinking");
+        ASSERT_TRUE(pi_parse_thinking("max", &tl) && tl == PI_THINK_XHIGH, "parse max -> xhigh thinking");
+        ASSERT_STREQ(pi_thinking_name(PI_THINK_XHIGH), "xhigh", "thinking name xhigh");
+
+        PiModelInfo ant = { "anthropic", "claude-sonnet-4-5", NULL, PI_WIRE_ANTHROPIC, 200000, 16384, true, 0, 0, "https://api.anthropic.com" };
+        PiMessage um; pi_msg_init(&um, PI_ROLE_USER); pi_msg_add_text(&um, "hi");
+        StrBuf j; sb_init(&j);
+        pi_build_request_json(&ant, NULL, &um, 1, NULL, 0, PI_THINK_MINIMAL, &j);
+        ASSERT_TRUE(strstr(j.data, "\"budget_tokens\":1024") != NULL, "anthropic minimal budget 1024");
+        sb_reset(&j);
+        pi_build_request_json(&ant, NULL, &um, 1, NULL, 0, PI_THINK_XHIGH, &j);
+        ASSERT_TRUE(strstr(j.data, "\"budget_tokens\":32768") != NULL, "anthropic xhigh budget 32768");
+        sb_free(&j);
+        pi_msg_free(&um);
+    }
+
+    /* Isolated temp dirs for agent/session/workspace */
+    char tmp[] = "/tmp/pi_w1_XXXXXX";
+    char *dir = mkdtemp(tmp);
+    char *adir = pi_path_join(dir, "agent");
+    char *sdir = pi_path_join(dir, "sessions");
+    pi_mkdir_p(adir);
+    pi_mkdir_p(sdir);
+    pi_settings_set_agent_dir(adir);
+    pi_settings_set_session_dir(sdir);
+
+    /* 2) Tool filtering & modes (plan, fast, default) */
+    {
+        PiModelInfo m = { "openai", "gpt-4o", NULL, PI_WIRE_OPENAI, 128000, 16384, true, 0, 0, "https://api.openai.com/v1" };
+        PiAgent ag;
+        pi_agent_init(&ag, dir, &m, "test", PI_THINK_HIGH, false, false);
+        pi_agent_configure_tools(&ag, "read,grep,bash,-bash", NULL, false, false);
+        size_t tc = 0;
+        PiToolDef *td = pi_agent_build_tools(&ag, &tc);
+        ASSERT_TRUE(tc == 2, "tools allow read,grep minus bash leaves 2");
+        ASSERT_TRUE(pi_agent_tool_allowed(&ag, "read") && pi_agent_tool_allowed(&ag, "grep") && !pi_agent_tool_allowed(&ag, "bash"),
+            "tool allow/exclude filter enforced");
+        pi_tools_free_defs(td);
+
+        ASSERT_TRUE(pi_agent_set_mode(&ag, "plan"), "set mode plan");
+        ASSERT_TRUE(!pi_agent_tool_allowed(&ag, "write") && !pi_agent_tool_allowed(&ag, "edit"), "plan mode blocks mutating tools");
+        ASSERT_TRUE(pi_agent_set_mode(&ag, "fast"), "set mode fast");
+        ASSERT_TRUE(ag.thinking == PI_THINK_OFF, "fast mode sets thinking off");
+
+        ag.no_tools = true;
+        td = pi_agent_build_tools(&ag, &tc);
+        ASSERT_TRUE(tc == 0, "--no-tools disables all tools");
+        pi_tools_free_defs(td);
+        ag.no_tools = false;
+        ag.no_builtin_tools = true;
+        td = pi_agent_build_tools(&ag, &tc);
+        ASSERT_TRUE(!pi_agent_tool_allowed(&ag, "read") && !pi_agent_tool_allowed(&ag, "bash"), "--no-builtin-tools hides builtins");
+        pi_tools_free_defs(td);
+
+        pi_agent_free(&ag);
+    }
+
+    /* 3) Prompt templates loading & expansion */
+    {
+        char *pdir = pi_path_join(dir, ".pi/prompts");
+        pi_mkdir_p(pdir);
+        char *tfile = pi_path_join(pdir, "fix.md");
+        const char *tcontent =
+            "---\n"
+            "description: \"Fix a bug in file\"\n"
+            "---\n"
+            "Fix $1 in $2. Extra: ${@:3} (all: $ARGUMENTS)\n";
+        pi_write_file(tfile, tcontent, strlen(tcontent));
+
+        PiTemplateSet tset;
+        pi_templates_init(&tset);
+        pi_templates_load(&tset, dir, NULL, 0, NULL, 0, false);
+        const PiPromptTemplate *tpl = pi_templates_find(&tset, "fix");
+        ASSERT_TRUE(tpl != NULL, "template 'fix' discovered");
+        ASSERT_STREQ(tpl->description, "Fix a bug in file", "template frontmatter description parsed");
+        char *exp = pi_templates_expand(tpl, "crash app.c urgent now");
+        ASSERT_TRUE(exp && strstr(exp, "Fix crash in app.c. Extra: urgent now (all: crash app.c urgent now)"),
+            "template $1/$2/${@:3}/$ARGUMENTS expanded");
+        free(exp);
+        pi_templates_free(&tset);
+        free(tfile);
+        free(pdir);
+    }
+
+    /* 4) Themes: built-ins + custom JSON hex file */
+    {
+        PiTheme th;
+        pi_theme_builtin("orbital", &th);
+        ASSERT_STREQ(th.name, "orbital", "orbital builtin theme name");
+        ASSERT_TRUE(strstr(th.fg_cyan, "\x1b[38;2;") != NULL, "orbital theme fg_cyan ANSI truecolor");
+
+        char *tf = pi_path_join(dir, "custom_theme.json");
+        const char *tj = "{\"name\":\"mint\",\"colors\":{\"fg_cyan\":\"#11aa99\",\"bg_user\":\"#010203\"}}";
+        pi_write_file(tf, tj, strlen(tj));
+        ASSERT_TRUE(pi_theme_load_file(tf, &th), "load custom JSON theme");
+        ASSERT_STREQ(th.name, "mint", "custom theme name");
+        ASSERT_STREQ(th.fg_cyan, "\x1b[38;2;17;170;153m", "hex fg_cyan converted to ANSI");
+        ASSERT_STREQ(th.bg_user, "\x1b[48;2;1;2;3m", "hex bg_user converted to ANSI");
+        free(tf);
+    }
+
+    /* 5) Session name, fork, rewind, partial ID lookup, Markdown export */
+    {
+        PiSession s;
+        pi_session_init(&s, dir, true);
+        ASSERT_TRUE(pi_session_create(&s, "mock-model"), "session create");
+        ASSERT_TRUE(pi_session_set_name(&s, "Refactor auth"), "session set_name");
+        char *orig_path = pi_strdup(s.path);
+        char *orig_id = pi_strdup(s.session_id);
+
+        PiMessage m1, m2, m3;
+        pi_msg_init(&m1, PI_ROLE_USER); pi_msg_add_text(&m1, "first");
+        pi_msg_init(&m2, PI_ROLE_ASSISTANT); pi_msg_add_text(&m2, "reply one");
+        pi_msg_init(&m3, PI_ROLE_USER); pi_msg_add_text(&m3, "second");
+        pi_session_append_msg(&s, &m1, NULL);
+        pi_session_append_msg(&s, &m2, NULL);
+        pi_session_append_msg(&s, &m3, NULL);
+        pi_msg_free(&m1); pi_msg_free(&m2); pi_msg_free(&m3);
+
+        /* Partial ID resolve */
+        char prefix[9];
+        snprintf(prefix, sizeof(prefix), "%.6s", orig_id);
+        char *resolved = pi_session_resolve_path(dir, prefix);
+        ASSERT_STREQ(resolved, orig_path, "partial session ID resolves to file");
+        free(resolved);
+
+        /* Fork */
+        char ferr[128];
+        ASSERT_TRUE(pi_session_fork(&s, "mock-model", ferr, sizeof(ferr)), "session fork succeeds");
+        ASSERT_TRUE(strcmp(s.path, orig_path) != 0 && s.msg_count == 3, "fork creates new file keeping 3 msgs");
+        ASSERT_STREQ(s.name, "Refactor auth", "fork preserves session name");
+
+        /* Rewind + reload */
+        ASSERT_TRUE(pi_session_rewind(&s, 2), "session rewind to 2 msgs");
+        ASSERT_TRUE(s.msg_count == 2, "in-memory rewind msg_count == 2");
+        char *fork_path = pi_strdup(s.path);
+        pi_session_free(&s);
+
+        PiSession s2;
+        pi_session_init(&s2, dir, false);
+        ASSERT_TRUE(pi_session_load(&s2, fork_path), "reload rewound fork");
+        ASSERT_TRUE(s2.msg_count == 2, "reloaded session honors branch rewind");
+        ASSERT_STREQ(s2.name, "Refactor auth", "reloaded session honors session_info name");
+        pi_session_free(&s2);
+
+        /* Markdown export */
+        char *md_path = pi_path_join(dir, "export.md");
+        char merr[128];
+        ASSERT_TRUE(pi_session_export_md(fork_path, md_path, merr, sizeof(merr)), "export session to markdown");
+        char *md = pi_read_file(md_path, NULL);
+        ASSERT_TRUE(md && strstr(md, "# Refactor auth") && strstr(md, "reply one") && !strstr(md, "second"),
+            "markdown export contains rewound transcript only");
+        free(md);
+        free(md_path);
+        free(fork_path);
+        free(orig_path);
+        free(orig_id);
+    }
+
+    /* 6) JS Extension hooks (before_turn, tool_call block/inject) & registerCommand */
+    {
+        char *jfile = pi_path_join(dir, "hooks.js");
+        const char *js =
+            "pi.on('before_turn', (ev) => ({ inject: 'CTX:' + ev.prompt }));\n"
+            "pi.on('tool_call', (ev) => ev.toolName === 'bash' ? { block: true, reason: 'NO_BASH' } : { inject: 'OK_INJ' });\n"
+            "pi.registerCommand({ name: 'greet', description: 'Greet', execute: (a) => 'HI:' + a });\n";
+        pi_write_file(jfile, js, strlen(js));
+
+        PiJsExtRuntime jrt;
+        pi_js_ext_init(&jrt);
+        const char *extras[1] = { jfile };
+        pi_js_ext_load_dirs_ex(&jrt, dir, extras, 1, true);
+        ASSERT_TRUE(jrt.hook_count == 2 && jrt.cmd_count == 1, "JS hooks & command registered");
+
+        StrBuf inj; sb_init(&inj);
+        char *blk = NULL;
+        ASSERT_TRUE(pi_js_ext_fire_before_turn(&jrt, "hello", &blk, &inj), "before_turn allows turn");
+        ASSERT_STREQ(inj.data, "CTX:hello", "before_turn injects context");
+
+        sb_reset(&inj);
+        ASSERT_TRUE(!pi_js_ext_fire_tool_call(&jrt, "bash", "{}", &blk, &inj), "tool_call blocks bash");
+        ASSERT_STREQ(blk, "NO_BASH", "tool_call block reason");
+        free(blk); blk = NULL;
+
+        sb_reset(&inj);
+        ASSERT_TRUE(pi_js_ext_fire_tool_call(&jrt, "read", "{}", &blk, &inj), "tool_call allows read");
+        ASSERT_STREQ(inj.data, "OK_INJ", "tool_call injects note");
+        sb_free(&inj);
+
+        bool found = false, jerr = false;
+        char *cres = pi_js_ext_run_command(&jrt, "greet", "pi", &found, &jerr);
+        ASSERT_TRUE(found && !jerr && strcmp(cres, "HI:pi") == 0, "JS registerCommand executes");
+        free(cres);
+
+        pi_js_ext_free(&jrt);
+        free(jfile);
+    }
+
+    /* 7) Local package manager install -> dirs -> remove */
+    {
+        char *pkg_src = pi_path_join(dir, "my-pack");
+        char *pkg_sk = pi_path_join(pkg_src, "skills");
+        pi_mkdir_p(pkg_sk);
+        char *av_install[] = { (char *)"pi", (char *)"install", pkg_src };
+        ASSERT_TRUE(pi_packages_cli(3, av_install, dir) == 0, "pi install local package");
+
+        size_t pn = 0;
+        char **pdirs = pi_packages_dirs(dir, &pn);
+        ASSERT_TRUE(pn == 1 && strcmp(pdirs[0], pkg_src) == 0, "pi_packages_dirs returns installed local package");
+        pi_packages_free_dirs(pdirs, pn);
+
+        char *av_remove[] = { (char *)"pi", (char *)"remove", (char *)"my-pack" };
+        ASSERT_TRUE(pi_packages_cli(3, av_remove, dir) == 0, "pi remove local package");
+        ASSERT_TRUE(pi_is_dir(pkg_src), "removing external local package does not delete user dir");
+        free(pkg_sk);
+        free(pkg_src);
+    }
+
+    pi_settings_set_agent_dir(NULL);
+    pi_settings_set_session_dir(NULL);
+    free(adir);
+    free(sdir);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    (void)system(cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -865,6 +1101,7 @@ int main(void) {
     test_perf_and_compat();
     test_parity_features();
     test_daily_driver_upgrades();
+    test_wave1_parity();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
