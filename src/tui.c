@@ -52,7 +52,11 @@ typedef enum KeyKind {
     KEY_CTRL_S,
     KEY_CTRL_T,
     KEY_CTRL_U,
-    KEY_CTRL_W
+    KEY_CTRL_W,
+    KEY_PASTE_START,
+    KEY_PASTE_END,
+    KEY_MOUSE_UP,
+    KEY_MOUSE_DOWN
 } KeyKind;
 
 typedef struct KeyEvent {
@@ -108,6 +112,22 @@ static KeyEvent poll_key(int timeout_ms) {
             if (s2 == 'H') { ev.kind = KEY_HOME; return ev; }
             if (s2 == 'F') { ev.kind = KEY_END; return ev; }
             if (s2 == 'Z') { ev.kind = KEY_SHIFT_TAB; return ev; }
+            if (s2 == '<') {
+                /* SGR mouse event: ESC[<btn;x;yM or m */
+                char mseq[48];
+                int mlen = 0;
+                while (mlen < 46) {
+                    unsigned char nx = 0;
+                    if (!read_byte_timeout(&nx, 15)) break;
+                    mseq[mlen++] = (char)nx;
+                    if (nx == 'M' || nx == 'm') break;
+                }
+                mseq[mlen] = '\0';
+                int btn = atoi(mseq);
+                if (btn == 64) { ev.kind = KEY_MOUSE_UP; return ev; }
+                if (btn == 65) { ev.kind = KEY_MOUSE_DOWN; return ev; }
+                return ev;
+            }
             /* Extended CSI sequences: e.g. 3~, 5~, 6~, 1;3C, 13;2u, 200~ */
             char seq[32];
             int len = 0;
@@ -126,11 +146,8 @@ static KeyEvent poll_key(int timeout_ms) {
             if (strcmp(seq, "1;3D") == 0 || strcmp(seq, "1;5D") == 0) { ev.kind = KEY_ALT_LEFT; return ev; }
             if (strcmp(seq, "1;3C") == 0 || strcmp(seq, "1;5C") == 0) { ev.kind = KEY_ALT_RIGHT; return ev; }
             if (strcmp(seq, "13;2u") == 0 || strcmp(seq, "27;2;13~") == 0) { ev.kind = KEY_NEWLINE; return ev; }
-            if (strcmp(seq, "200~") == 0) {
-                /* Bracketed paste end is handled naturally as chars until ESC[201~ */
-                return ev;
-            }
-            if (strcmp(seq, "201~") == 0) return ev;
+            if (strcmp(seq, "200~") == 0) { ev.kind = KEY_PASTE_START; return ev; }
+            if (strcmp(seq, "201~") == 0) { ev.kind = KEY_PASTE_END; return ev; }
             return ev;
         }
         ev.kind = KEY_ESC;
@@ -184,6 +201,7 @@ static const SlashEntry kBuiltinSlash[] = {
     { "compact",  "Summarize older messages to shrink context" },
     { "settings", "Toggle UI preferences and save defaults" },
     { "hotkeys",  "Show keyboard shortcuts" },
+    { "paste",    "Attach image from clipboard (macOS) for vision models" },
     { "mcp",      "Show configured MCP servers and connected tools" },
     { "goal",     "Manage active goal (/goal [status|add|done|cancel|<text>])" },
     { "subagents","Show recent subagent runs in this session" },
@@ -229,6 +247,7 @@ typedef struct TuiState {
     /* Editor state */
     StrBuf editor;
     size_t cursor;
+    bool in_paste;
     char *history[200];
     int hist_count;
     int hist_idx;
@@ -511,29 +530,43 @@ static void style_markdown_line(const char *line, StrBuf *out, bool *in_code) {
         sb_puts(out, PI_RST);
         return;
     }
+    if (pi_starts_with(line, "> ")) {
+        sb_puts(out, PI_FG_DIM);
+        sb_puts(out, "\x1b[3m");
+        sb_puts(out, line);
+        sb_puts(out, PI_RST);
+        return;
+    }
+    const char *body = line;
+    if ((pi_starts_with(line, "- ") || pi_starts_with(line, "* ")) && !pi_starts_with(line, "**")) {
+        sb_puts(out, PI_FG_AMBER);
+        sb_putn(out, line, 2);
+        sb_puts(out, PI_RST);
+        body = line + 2;
+    }
     /* Inline `code` and **bold** */
-    for (size_t i = 0; line[i]; i++) {
-        if (line[i] == '`') {
-            const char *end = strchr(line + i + 1, '`');
+    for (size_t i = 0; body[i]; i++) {
+        if (body[i] == '`') {
+            const char *end = strchr(body + i + 1, '`');
             if (end) {
                 sb_puts(out, PI_FG_CYAN);
-                sb_putn(out, line + i + 1, (size_t)(end - (line + i + 1)));
+                sb_putn(out, body + i + 1, (size_t)(end - (body + i + 1)));
                 sb_puts(out, PI_RST);
-                i = (size_t)(end - line);
+                i = (size_t)(end - body);
                 continue;
             }
         }
-        if (line[i] == '*' && line[i + 1] == '*') {
-            const char *end = strstr(line + i + 2, "**");
+        if (body[i] == '*' && body[i + 1] == '*') {
+            const char *end = strstr(body + i + 2, "**");
             if (end) {
                 sb_puts(out, "\x1b[1m");
-                sb_putn(out, line + i + 2, (size_t)(end - (line + i + 2)));
+                sb_putn(out, body + i + 2, (size_t)(end - (body + i + 2)));
                 sb_puts(out, "\x1b[0m");
-                i = (size_t)(end - line + 1);
+                i = (size_t)(end - body + 1);
                 continue;
             }
         }
-        sb_putc(out, line[i]);
+        sb_putc(out, body[i]);
     }
 }
 
@@ -682,8 +715,15 @@ static char **build_transcript_lines(const TuiState *ts, int cols, size_t *out_c
                     push_buf_line(&lines, &cnt, &cap, tmp.data);
                 }
                 for (size_t k = 0; k < show; k++) {
+                    const char *dl = wl[start + k];
+                    const char *fg = it->tool_error ? PI_FG_RED : PI_FG_DIM;
+                    if (!it->tool_error && strcmp(it->tool_name, "edit") == 0) {
+                        if (pi_starts_with(dl, "--- ") || pi_starts_with(dl, "- ")) fg = PI_FG_RED;
+                        else if (pi_starts_with(dl, "+++ ") || pi_starts_with(dl, "+ ")) fg = PI_FG_GREEN;
+                        else if (pi_starts_with(dl, "Edited ") || pi_starts_with(dl, "Applied ")) fg = PI_FG_CYAN;
+                    }
                     StrBuf bl; sb_init(&bl);
-                    sb_printf(&bl, "%s%s%s", it->tool_error ? PI_FG_RED : PI_FG_DIM, wl[start + k], bg);
+                    sb_printf(&bl, "%s%s%s", fg, dl, bg);
                     sb_reset(&tmp); pi_append_padded_line(&tmp, bl.data, bg, cols, 1);
                     sb_free(&bl);
                     push_buf_line(&lines, &cnt, &cap, tmp.data);
@@ -1974,6 +2014,40 @@ static void run_slash_command(TuiState *ts, const char *line) {
         pi_agent_compact(ts->ag, &sum);
         add_item(ts, ITEM_NOTICE, sum.data);
         sb_free(&sum);
+    } else if (strcmp(copy, "paste") == 0) {
+#ifdef __APPLE__
+        char path[] = "/tmp/pi_clip_XXXXXX";
+        int fd = mkstemp(path);
+        if (fd >= 0) {
+            close(fd);
+            char png_path[128];
+            snprintf(png_path, sizeof(png_path), "%s.png", path);
+            unlink(path);
+            StrBuf cmd; sb_init(&cmd);
+            sb_printf(&cmd,
+                "osascript -e 'try' -e 'set d to the clipboard as «class PNGf»' "
+                "-e 'set f to open for access POSIX file \"%s\" with write permission' "
+                "-e 'write d to f' -e 'close access f' -e 'end try' >/dev/null 2>&1",
+                png_path);
+            int sr = system(cmd.data);
+            sb_free(&cmd);
+            struct stat st;
+            if (sr == 0 && stat(png_path, &st) == 0 && st.st_size > 0) {
+                StrBuf tag; sb_init(&tag);
+                sb_printf(&tag, "@%s ", png_path);
+                if (ts->editor.len > 0 && ts->editor.data[ts->editor.len - 1] != ' ') sb_putc(&ts->editor, ' ');
+                sb_puts(&ts->editor, tag.data);
+                ts->cursor = ts->editor.len;
+                sb_free(&tag);
+                set_toast(ts, "Attached clipboard image");
+            } else {
+                unlink(png_path);
+                add_item(ts, ITEM_NOTICE, "No image in clipboard (or use @path/to/image.png).");
+            }
+        }
+#else
+        add_item(ts, ITEM_NOTICE, "Clipboard image paste is macOS-only; attach with @path/to/image.png.");
+#endif
     } else if (strcmp(copy, "mcp") == 0) {
         char *st = pi_mcp_format_status(&ts->ag->mcp);
         add_item(ts, ITEM_NOTICE, st);
@@ -2250,6 +2324,21 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
             continue;
         }
 
+        /* Bracketed paste handling */
+        if (ev.kind == KEY_PASTE_START) { ts.in_paste = true; continue; }
+        if (ev.kind == KEY_PASTE_END) { ts.in_paste = false; continue; }
+        if (ts.in_paste) {
+            if (ev.kind == KEY_ENTER || ev.kind == KEY_NEWLINE || ev.kind == KEY_CTRL_J) {
+                insert_char(&ts, '\n');
+            } else if (ev.kind == KEY_TAB) {
+                insert_char(&ts, ' ');
+                insert_char(&ts, ' ');
+            } else if (ev.kind == KEY_CHAR) {
+                insert_char(&ts, ev.ch);
+            }
+            continue;
+        }
+
         /* Global shortcuts */
         if (ev.kind == KEY_CTRL_L) { open_model_modal(&ts); continue; }
         if (ev.kind == KEY_CTRL_P) { cycle_model(&ts); continue; }
@@ -2267,7 +2356,17 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
             continue;
         }
         if (ev.kind == KEY_PGUP) { ts.scroll_from_bottom += 8; continue; }
-        if (ev.kind == KEY_PGDN) { ts.scroll_from_bottom -= 8; continue; }
+        if (ev.kind == KEY_PGDN) {
+            ts.scroll_from_bottom -= 8;
+            if (ts.scroll_from_bottom < 0) ts.scroll_from_bottom = 0;
+            continue;
+        }
+        if (ev.kind == KEY_MOUSE_UP) { ts.scroll_from_bottom += 3; continue; }
+        if (ev.kind == KEY_MOUSE_DOWN) {
+            ts.scroll_from_bottom -= 3;
+            if (ts.scroll_from_bottom < 0) ts.scroll_from_bottom = 0;
+            continue;
+        }
 
         /* Autocomplete navigation */
         if (ts.ac_active) {

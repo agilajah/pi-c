@@ -61,6 +61,7 @@ static bool clone_msg_into_session(PiSession *s, const PiMessage *src) {
             case PI_BLOCK_THINKING: pi_msg_add_thinking(dst, b->text); break;
             case PI_BLOCK_TOOL_CALL: pi_msg_add_tool_call(dst, b->id, b->name, b->args_json); break;
             case PI_BLOCK_TOOL_RESULT: pi_msg_add_tool_result(dst, b->id, b->name, b->text, b->is_error); break;
+            case PI_BLOCK_IMAGE: pi_msg_add_image(dst, b->mime_type, b->text, b->name); break;
         }
     }
     return true;
@@ -153,6 +154,11 @@ bool pi_session_append_msg(PiSession *s, const PiMessage *msg, const PiUsage *us
             sb_puts(&line, ",\"text\":");
             json_write_escaped(&line, b->text);
             if (b->is_error) sb_puts(&line, ",\"is_error\":true");
+        } else if (b->type == PI_BLOCK_IMAGE) {
+            sb_puts(&line, "\"type\":\"image\",\"mime\":");
+            json_write_escaped(&line, b->mime_type ? b->mime_type : "image/png");
+            sb_puts(&line, ",\"name\":");
+            json_write_escaped(&line, b->name ? b->name : "");
         }
         sb_putc(&line, '}');
     }

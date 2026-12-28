@@ -4,6 +4,7 @@
 #include "oauth.h"
 #include "settings.h"
 
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -251,6 +252,7 @@ void pi_msg_free(PiMessage *m) {
         free(m->blocks[i].id);
         free(m->blocks[i].name);
         free(m->blocks[i].args_json);
+        free(m->blocks[i].mime_type);
     }
     free(m->blocks);
     memset(m, 0, sizeof(*m));
@@ -296,6 +298,15 @@ void pi_msg_add_tool_result(PiMessage *m, const char *tool_call_id, const char *
         b->name = pi_strdup(name ? name : "");
         b->text = pi_strdup(content ? content : "");
         b->is_error = is_error;
+    }
+}
+
+void pi_msg_add_image(PiMessage *m, const char *mime_type, const char *base64_data, const char *label) {
+    PiContentBlock *b = msg_push_block(m, PI_BLOCK_IMAGE);
+    if (b) {
+        b->mime_type = pi_strdup(mime_type ? mime_type : "image/png");
+        b->text = pi_strdup(base64_data ? base64_data : "");
+        b->name = label ? pi_strdup(label) : NULL;
     }
 }
 
@@ -598,6 +609,12 @@ static void build_anthropic_request(
                 json_write_escaped(out, b->text);
                 if (b->is_error) sb_puts(out, ",\"is_error\":true");
                 sb_putc(out, '}');
+            } else if (b->type == PI_BLOCK_IMAGE) {
+                sb_puts(out, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
+                json_write_escaped(out, b->mime_type ? b->mime_type : "image/png");
+                sb_puts(out, ",\"data\":");
+                json_write_escaped(out, b->text ? b->text : "");
+                sb_puts(out, "}}");
             }
         }
         sb_puts(out, "]}");
@@ -660,6 +677,7 @@ static void build_openai_request(
         sb_init(&text);
         bool has_text = false;
         bool has_tools = false;
+        bool has_images = false;
         for (size_t j = 0; j < m->block_count; j++) {
             if (m->blocks[j].type == PI_BLOCK_TEXT) {
                 if (has_text) sb_putc(&text, '\n');
@@ -667,10 +685,36 @@ static void build_openai_request(
                 has_text = true;
             } else if (m->blocks[j].type == PI_BLOCK_TOOL_CALL) {
                 has_tools = true;
+            } else if (m->blocks[j].type == PI_BLOCK_IMAGE) {
+                has_images = true;
             }
         }
-        if (has_text || !has_tools) json_write_escaped(out, text.data ? text.data : "");
-        else sb_puts(out, "null");
+        if (has_images && m->role == PI_ROLE_USER) {
+            sb_putc(out, '[');
+            bool first_part = true;
+            if (has_text) {
+                sb_puts(out, "{\"type\":\"text\",\"text\":");
+                json_write_escaped(out, text.data ? text.data : "");
+                sb_putc(out, '}');
+                first_part = false;
+            }
+            for (size_t j = 0; j < m->block_count; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type != PI_BLOCK_IMAGE) continue;
+                if (!first_part) sb_putc(out, ',');
+                first_part = false;
+                sb_puts(out, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+                sb_puts(out, b->mime_type ? b->mime_type : "image/png");
+                sb_puts(out, ";base64,");
+                sb_puts(out, b->text ? b->text : "");
+                sb_puts(out, "\"}}");
+            }
+            sb_putc(out, ']');
+        } else if (has_text || !has_tools) {
+            json_write_escaped(out, text.data ? text.data : "");
+        } else {
+            sb_puts(out, "null");
+        }
         sb_free(&text);
 
         if (m->role == PI_ROLE_ASSISTANT && has_tools) {
@@ -763,6 +807,12 @@ static void build_google_request(
                 json_write_escaped(out, b->text);
                 if (b->is_error) sb_puts(out, ",\"isError\":true");
                 sb_puts(out, "}}}");
+            } else if (b->type == PI_BLOCK_IMAGE) {
+                sb_puts(out, "{\"inlineData\":{\"mimeType\":");
+                json_write_escaped(out, b->mime_type ? b->mime_type : "image/png");
+                sb_puts(out, ",\"data\":");
+                json_write_escaped(out, b->text ? b->text : "");
+                sb_puts(out, "}}");
             }
         }
         sb_puts(out, "]}");
@@ -1270,16 +1320,56 @@ bool pi_provider_stream(
     sb_init(&body);
     pi_build_request_json(model, system_prompt, messages, msg_count, tools, tool_count, thinking, &body);
 
-    PiStreamAccumulator acc;
-    pi_stream_acc_init(&acc, model->wire, cbs);
+    /* Auto-retry transient failures (429/5xx/529/network) before any tokens stream. */
+    const int max_retries = 3;
+    const int backoff_ms[3] = { 500, 1500, 3500 };
 
-    int status = 0;
-    bool ok = http_post_sse(url.data, headers, body.data, sse_bridge, &acc, abort_flag, &status, err_buf);
-    if (ok && acc.err_msg[0]) {
-        ok = false;
-        if (err_buf) sb_puts(err_buf, acc.err_msg);
+    PiStreamAccumulator acc;
+    memset(&acc, 0, sizeof(acc));
+    bool ok = false;
+
+    for (int attempt = 0; attempt <= max_retries; attempt++) {
+        pi_stream_acc_init(&acc, model->wire, cbs);
+        StrBuf attempt_err;
+        sb_init(&attempt_err);
+        int status = 0;
+        ok = http_post_sse(url.data, headers, body.data, sse_bridge, &acc, abort_flag, &status, &attempt_err);
+        if (ok && acc.err_msg[0]) {
+            ok = false;
+            sb_puts(&attempt_err, acc.err_msg);
+        }
+
+        bool streamed_any = (acc.text_buf.len > 0 || acc.think_buf.len > 0 || acc.tool_count > 0);
+        bool aborted = (abort_flag && *abort_flag);
+        bool retryable = (!ok && !aborted && !streamed_any &&
+                          (status == 0 || status == 429 || status == 500 ||
+                           status == 502 || status == 503 || status == 504 || status == 529));
+
+        if (retryable && attempt < max_retries) {
+            pi_stream_acc_free(&acc);
+            sb_free(&attempt_err);
+            int wait_ms = backoff_ms[attempt];
+            int waited = 0;
+            while (waited < wait_ms) {
+                if (abort_flag && *abort_flag) {
+                    if (err_buf) sb_puts(err_buf, "request aborted");
+                    pi_stream_acc_init(&acc, model->wire, cbs);
+                    goto stream_done;
+                }
+                int step = (wait_ms - waited < 50) ? (wait_ms - waited) : 50;
+                poll(NULL, 0, step);
+                pi_fire_poll_tick();
+                waited += step;
+            }
+            continue;
+        }
+
+        if (!ok && err_buf && attempt_err.len > 0) sb_puts(err_buf, attempt_err.data);
+        sb_free(&attempt_err);
+        break;
     }
 
+stream_done:
     pi_stream_acc_finalize(&acc, model);
 
     if (assistant_out) {

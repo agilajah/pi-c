@@ -47,8 +47,8 @@ bool pi_screen_enter(PiScreen *sc) {
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return false;
     sc->raw_active = true;
 
-    /* Alternate screen + bracketed paste + hide cursor during draw */
-    const char *seq = "\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J\x1b[H";
+    /* Alternate screen + bracketed paste + SGR mouse wheel + hide cursor during draw */
+    const char *seq = "\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?25l\x1b[2J\x1b[H";
     write_all(seq, strlen(seq));
     sc->alt_active = true;
     return true;
@@ -63,7 +63,7 @@ void pi_screen_leave(PiScreen *sc) {
     sc->line_cap = 0;
 
     if (sc->alt_active) {
-        const char *seq = "\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1049l";
+        const char *seq = "\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l";
         write_all(seq, strlen(seq));
         sc->alt_active = false;
     }

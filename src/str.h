@@ -48,4 +48,6 @@ typedef void (*PiPollTickFn)(void *userdata);
 void pi_set_poll_tick(PiPollTickFn fn, void *userdata);
 void pi_fire_poll_tick(void);
 
+char *pi_base64_encode(const uint8_t *data, size_t len);
+
 #endif /* PI_STR_H */

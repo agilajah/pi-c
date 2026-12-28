@@ -776,6 +776,83 @@ static void test_parity_features(void) {
     }
 }
 
+static void test_daily_driver_upgrades(void) {
+    /* 1) Standard base64 encoding RFC 4648 vectors */
+    {
+        char *b0 = pi_base64_encode((const uint8_t *)"", 0);
+        char *b1 = pi_base64_encode((const uint8_t *)"f", 1);
+        char *b2 = pi_base64_encode((const uint8_t *)"fo", 2);
+        char *b3 = pi_base64_encode((const uint8_t *)"foo", 3);
+        char *b6 = pi_base64_encode((const uint8_t *)"foobar", 6);
+        ASSERT_STREQ(b0, "", "base64 empty");
+        ASSERT_STREQ(b1, "Zg==", "base64 f");
+        ASSERT_STREQ(b2, "Zm8=", "base64 fo");
+        ASSERT_STREQ(b3, "Zm9v", "base64 foo");
+        ASSERT_STREQ(b6, "Zm9vYmFy", "base64 foobar");
+        free(b0); free(b1); free(b2); free(b3); free(b6);
+    }
+
+    /* 2) Multimodal PI_BLOCK_IMAGE serialization across Anthropic, OpenAI, Google */
+    {
+        PiMessage um;
+        pi_msg_init(&um, PI_ROLE_USER);
+        pi_msg_add_text(&um, "What is this?");
+        pi_msg_add_image(&um, "image/png", "Zm9v", "shot.png");
+
+        PiModelInfo ant = { "anthropic", "claude-sonnet-4-5", NULL, PI_WIRE_ANTHROPIC, 200000, 16384, false, 0, 0, "https://api.anthropic.com" };
+        PiModelInfo oai = { "openai", "gpt-4o", NULL, PI_WIRE_OPENAI, 128000, 16384, false, 0, 0, "https://api.openai.com/v1" };
+        PiModelInfo gem = { "google", "gemini-2.5-flash", NULL, PI_WIRE_GOOGLE, 1000000, 65536, false, 0, 0, "https://generativelanguage.googleapis.com" };
+
+        StrBuf j; sb_init(&j);
+        pi_build_request_json(&ant, NULL, &um, 1, NULL, 0, PI_THINK_OFF, &j);
+        ASSERT_TRUE(strstr(j.data, "\"type\":\"image\"") && strstr(j.data, "\"media_type\":\"image/png\"") && strstr(j.data, "\"data\":\"Zm9v\""),
+            "anthropic encodes PI_BLOCK_IMAGE");
+
+        sb_reset(&j);
+        pi_build_request_json(&oai, NULL, &um, 1, NULL, 0, PI_THINK_OFF, &j);
+        ASSERT_TRUE(strstr(j.data, "\"type\":\"image_url\"") && strstr(j.data, "data:image/png;base64,Zm9v"),
+            "openai encodes PI_BLOCK_IMAGE as data URL");
+
+        sb_reset(&j);
+        pi_build_request_json(&gem, NULL, &um, 1, NULL, 0, PI_THINK_OFF, &j);
+        ASSERT_TRUE(strstr(j.data, "\"inlineData\"") && strstr(j.data, "\"mimeType\":\"image/png\"") && strstr(j.data, "\"data\":\"Zm9v\""),
+            "google encodes PI_BLOCK_IMAGE as inlineData");
+
+        sb_free(&j);
+        pi_msg_free(&um);
+    }
+
+    /* 3) @image.png expansion & base64 attachment */
+    {
+        char tmp[] = "/tmp/pi_img_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        char *img = pi_path_join(dir, "shot.png");
+        const char fake_png[] = { '\x89', 'P', 'N', 'G', '\r', '\n', '\x1a', '\n' };
+        pi_write_file(img, fake_png, sizeof(fake_png));
+
+        char *exp = pi_context_expand_at_files(dir, "check @shot.png", NULL, 0);
+        ASSERT_TRUE(exp && strstr(exp, "[attached image: shot.png]"), "expand_at_files marks image without raw bytes");
+        free(exp);
+
+        PiMessage um;
+        pi_msg_init(&um, PI_ROLE_USER);
+        size_t added = pi_context_attach_images(dir, "check @shot.png", NULL, 0, &um);
+        ASSERT_TRUE(added == 1 && um.block_count == 1 && um.blocks[0].type == PI_BLOCK_IMAGE &&
+                    strcmp(um.blocks[0].mime_type, "image/png") == 0 &&
+                    strcmp(um.blocks[0].text, "iVBORw0KGgo=") == 0,
+            "pi_context_attach_images encodes @shot.png to base64");
+        pi_msg_free(&um);
+
+        ASSERT_STREQ(pi_image_mime_for_path("pic.JPEG"), "image/jpeg", "mime detection case-insensitive jpeg");
+        ASSERT_TRUE(pi_image_mime_for_path("notes.txt") == NULL, "non-image returns NULL mime");
+
+        free(img);
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+        (void)system(cmd);
+    }
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -787,6 +864,7 @@ int main(void) {
     test_latency_fixes();
     test_perf_and_compat();
     test_parity_features();
+    test_daily_driver_upgrades();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

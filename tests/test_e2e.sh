@@ -244,4 +244,43 @@ echo "$AUTH_OUT" | grep -q "github-copilot"
 echo "$AUTH_OUT" | grep -q "kimi-coding"
 echo "$AUTH_OUT" | grep -q "supports OAuth"
 
+echo "7) E2E auto-retry on HTTP 429 transient errors..."
+RETRY_PORT_FILE="$TMP/retry_port"
+python3 - "$RETRY_PORT_FILE" <<'PY' &
+import http.server, json, sys
+port_file = sys.argv[1]
+attempts = {"n": 0}
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_POST(self):
+        l = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(l)
+        attempts["n"] += 1
+        if attempts["n"] <= 2:
+            raw = b'{"error":{"message":"rate limited"}}'
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        else:
+            raw = b'data: {"choices":[{"delta":{"content":"RETRY_OK_3"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(port_file, "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+RETRY_PID=$!
+for _ in $(seq 1 50); do [ -s "$RETRY_PORT_FILE" ] && break; sleep 0.05; done
+RETRY_PORT="$(cat "$RETRY_PORT_FILE")"
+RETRY_OUT="$(cd "$TMP" && PI_BASE_URL="http://127.0.0.1:$RETRY_PORT/v1" "$PI" --no-session --no-mcp --provider openai-compat --model mock-model --api-key test --print "retry test")"
+kill "$RETRY_PID" 2>/dev/null || true
+echo "   got: $RETRY_OUT"
+echo "$RETRY_OUT" | grep -q "RETRY_OK_3"
+
 echo "ALL E2E TESTS PASSED!"

@@ -16,15 +16,17 @@ typedef enum PiBlockType {
     PI_BLOCK_TEXT = 0,
     PI_BLOCK_THINKING,
     PI_BLOCK_TOOL_CALL,
-    PI_BLOCK_TOOL_RESULT
+    PI_BLOCK_TOOL_RESULT,
+    PI_BLOCK_IMAGE
 } PiBlockType;
 
 typedef struct PiContentBlock {
     PiBlockType type;
-    char *text;          /* TEXT, THINKING, or TOOL_RESULT content */
+    char *text;          /* TEXT, THINKING, TOOL_RESULT content, or base64 data for IMAGE */
     char *id;            /* TOOL_CALL id, or TOOL_RESULT tool_call_id */
-    char *name;          /* TOOL_CALL name, or TOOL_RESULT tool name */
+    char *name;          /* TOOL_CALL name, TOOL_RESULT tool name, or IMAGE label */
     char *args_json;     /* TOOL_CALL JSON arguments string */
+    char *mime_type;     /* IMAGE MIME type (e.g. "image/png") */
     bool is_error;       /* TOOL_RESULT error flag */
 } PiContentBlock;
 
@@ -91,6 +93,7 @@ void pi_msg_add_text(PiMessage *m, const char *text);
 void pi_msg_add_thinking(PiMessage *m, const char *text);
 void pi_msg_add_tool_call(PiMessage *m, const char *id, const char *name, const char *args_json);
 void pi_msg_add_tool_result(PiMessage *m, const char *tool_call_id, const char *name, const char *content, bool is_error);
+void pi_msg_add_image(PiMessage *m, const char *mime_type, const char *base64_data, const char *label);
 const char *pi_role_name(PiRole role);
 
 /* Model catalog & resolution */

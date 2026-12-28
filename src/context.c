@@ -161,7 +161,26 @@ char *pi_context_build_system_prompt(const char *cwd, const PiExtRuntime *rt) {
     return sb_take(&sb);
 }
 
+const char *pi_image_mime_for_path(const char *path) {
+    if (!path) return NULL;
+    const char *dot = strrchr(path, '.');
+    if (!dot) return NULL;
+    if (pi_strcasecmp(dot, ".png") == 0) return "image/png";
+    if (pi_strcasecmp(dot, ".jpg") == 0 || pi_strcasecmp(dot, ".jpeg") == 0) return "image/jpeg";
+    if (pi_strcasecmp(dot, ".webp") == 0) return "image/webp";
+    if (pi_strcasecmp(dot, ".gif") == 0) return "image/gif";
+    return NULL;
+}
+
 static void attach_file(const char *cwd, const char *ref, StrBuf *out) {
+    if (pi_image_mime_for_path(ref)) {
+        char *full = pi_path_resolve(cwd, ref);
+        if (pi_file_exists(full) && !pi_is_dir(full)) {
+            sb_printf(out, "\n[attached image: %s]\n", ref);
+        }
+        free(full);
+        return;
+    }
     char *full = pi_path_resolve(cwd, ref);
     size_t len = 0;
     char *content = pi_read_file(full, &len);
@@ -174,6 +193,61 @@ static void attach_file(const char *cwd, const char *ref, StrBuf *out) {
         free(content);
     }
     free(full);
+}
+
+static bool attach_single_image(const char *cwd, const char *ref, PiMessage *msg) {
+    const char *mime = pi_image_mime_for_path(ref);
+    if (!mime) return false;
+    char *full = pi_path_resolve(cwd, ref);
+    if (!pi_file_exists(full) || pi_is_dir(full)) {
+        free(full);
+        return false;
+    }
+    size_t len = 0;
+    char *raw = pi_read_file(full, &len);
+    free(full);
+    if (!raw || len == 0 || len > 10 * 1024 * 1024) {
+        free(raw);
+        return false;
+    }
+    char *b64 = pi_base64_encode((const uint8_t *)raw, len);
+    free(raw);
+    if (!b64) return false;
+    pi_msg_add_image(msg, mime, b64, ref);
+    free(b64);
+    return true;
+}
+
+size_t pi_context_attach_images(
+    const char *cwd,
+    const char *prompt,
+    const char *const *extra_files,
+    size_t extra_count,
+    PiMessage *msg
+) {
+    if (!msg) return 0;
+    size_t added = 0;
+    for (size_t i = 0; i < extra_count; i++) {
+        if (attach_single_image(cwd, extra_files[i], msg)) added++;
+    }
+    if (!prompt) return added;
+    const char *p = prompt;
+    while (*p) {
+        if (*p == '@' && (p == prompt || p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t')) {
+            const char *start = p + 1;
+            const char *end = start;
+            while (*end && *end != ' ' && *end != '\n' && *end != '\t' && *end != ',' && *end != ')') end++;
+            if (end > start) {
+                char *ref = pi_strndup(start, (size_t)(end - start));
+                if (attach_single_image(cwd, ref, msg)) added++;
+                free(ref);
+            }
+            p = end;
+            continue;
+        }
+        p++;
+    }
+    return added;
 }
 
 char *pi_context_expand_at_files(const char *cwd, const char *prompt, const char *const *extra_files, size_t extra_count) {

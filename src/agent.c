@@ -284,6 +284,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     PiMessage umsg;
     pi_msg_init(&umsg, PI_ROLE_USER);
     pi_msg_add_text(&umsg, full_prompt.data);
+    pi_context_attach_images(ag->cwd, full_prompt.data, NULL, 0, &umsg);
     pi_session_append_msg(&ag->session, &umsg, NULL);
     pi_msg_free(&umsg);
     sb_free(&full_prompt);
@@ -509,25 +510,109 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
     size_t dropped = ag->session.msg_count;
     StrBuf sum;
     sb_init(&sum);
-    sb_printf(&sum, "Compacted %zu messages:\n", dropped);
-    for (size_t i = 0; i < ag->session.msg_count; i++) {
-        const PiMessage *m = &ag->session.messages[i];
-        sb_printf(&sum, "- %s: ", pi_role_name(m->role));
-        for (size_t j = 0; j < m->block_count; j++) {
-            const PiContentBlock *b = &m->blocks[j];
-            if (b->type == PI_BLOCK_TEXT && b->text) {
-                size_t l = strlen(b->text);
-                if (l > 120) l = 120;
-                for (size_t k = 0; k < l; k++) sb_putc(&sum, b->text[k] == '\n' ? ' ' : b->text[k]);
-                if (strlen(b->text) > 120) sb_puts(&sum, "...");
-                break;
-            } else if (b->type == PI_BLOCK_TOOL_CALL) {
-                sb_printf(&sum, "[call %s] ", b->name);
-            } else if (b->type == PI_BLOCK_TOOL_RESULT) {
-                sb_printf(&sum, "[result %s] ", b->name);
+
+    /* Attempt AI-powered compaction first when credentials are available. */
+    bool used_ai = false;
+    if (ag->model && ((ag->api_key && ag->api_key[0]) || ag->model->wire == PI_WIRE_OPENAI)) {
+        StrBuf transcript;
+        sb_init(&transcript);
+        for (size_t i = 0; i < ag->session.msg_count && transcript.len < 24576; i++) {
+            const PiMessage *m = &ag->session.messages[i];
+            sb_printf(&transcript, "\n[%s]\n", pi_role_name(m->role));
+            for (size_t j = 0; j < m->block_count && transcript.len < 24576; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type == PI_BLOCK_TEXT && b->text) {
+                    size_t l = strlen(b->text);
+                    if (l > 1200) l = 1200;
+                    sb_putn(&transcript, b->text, l);
+                    sb_putc(&transcript, '\n');
+                } else if (b->type == PI_BLOCK_TOOL_CALL) {
+                    sb_printf(&transcript, "[tool_call %s] %s\n", b->name ? b->name : "", b->args_json ? b->args_json : "{}");
+                } else if (b->type == PI_BLOCK_TOOL_RESULT && b->text) {
+                    size_t l = strlen(b->text);
+                    if (l > 400) l = 400;
+                    sb_printf(&transcript, "[tool_result %s%s] ", b->name ? b->name : "", b->is_error ? " ERR" : "");
+                    sb_putn(&transcript, b->text, l);
+                    sb_putc(&transcript, '\n');
+                } else if (b->type == PI_BLOCK_IMAGE) {
+                    sb_printf(&transcript, "[image %s]\n", b->name ? b->name : "");
+                }
             }
         }
-        sb_putc(&sum, '\n');
+
+        PiMessage req_msg;
+        pi_msg_init(&req_msg, PI_ROLE_USER);
+        pi_msg_add_text(&req_msg, transcript.data ? transcript.data : "");
+        sb_free(&transcript);
+
+        PiMessage resp_msg;
+        PiUsage usage = {0};
+        char *stop_reason = NULL;
+        StrBuf cerr;
+        sb_init(&cerr);
+        const char *sys_prompt =
+            "Summarize this coding session so work can continue seamlessly. Include: "
+            "1) Goal, 2) Files modified & key decisions, 3) Errors resolved, 4) Next steps. "
+            "Use concise markdown bullets under 300 words.";
+        bool ok = pi_provider_stream(
+            ag->model,
+            ag->api_key,
+            ag->base_url,
+            sys_prompt,
+            &req_msg,
+            1,
+            NULL,
+            0,
+            PI_THINK_OFF,
+            NULL,
+            &resp_msg,
+            &usage,
+            &stop_reason,
+            &ag->abort_flag,
+            &cerr
+        );
+        pi_msg_free(&req_msg);
+        free(stop_reason);
+        sb_free(&cerr);
+
+        if (ok) {
+            StrBuf ai_text;
+            sb_init(&ai_text);
+            for (size_t j = 0; j < resp_msg.block_count; j++) {
+                if (resp_msg.blocks[j].type == PI_BLOCK_TEXT && resp_msg.blocks[j].text) {
+                    sb_puts(&ai_text, resp_msg.blocks[j].text);
+                }
+            }
+            if (ai_text.len > 0) {
+                sb_printf(&sum, "Compacted %zu messages (AI summary):\n\n%s", dropped, ai_text.data);
+                used_ai = true;
+            }
+            sb_free(&ai_text);
+        }
+        pi_msg_free(&resp_msg);
+    }
+
+    if (!used_ai) {
+        sb_printf(&sum, "Compacted %zu messages:\n", dropped);
+        for (size_t i = 0; i < ag->session.msg_count; i++) {
+            const PiMessage *m = &ag->session.messages[i];
+            sb_printf(&sum, "- %s: ", pi_role_name(m->role));
+            for (size_t j = 0; j < m->block_count; j++) {
+                const PiContentBlock *b = &m->blocks[j];
+                if (b->type == PI_BLOCK_TEXT && b->text) {
+                    size_t l = strlen(b->text);
+                    if (l > 120) l = 120;
+                    for (size_t k = 0; k < l; k++) sb_putc(&sum, b->text[k] == '\n' ? ' ' : b->text[k]);
+                    if (strlen(b->text) > 120) sb_puts(&sum, "...");
+                    break;
+                } else if (b->type == PI_BLOCK_TOOL_CALL) {
+                    sb_printf(&sum, "[call %s] ", b->name);
+                } else if (b->type == PI_BLOCK_TOOL_RESULT) {
+                    sb_printf(&sum, "[result %s] ", b->name);
+                }
+            }
+            sb_putc(&sum, '\n');
+        }
     }
 
     pi_session_append_compaction(&ag->session, sum.data, dropped);

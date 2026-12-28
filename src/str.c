@@ -360,3 +360,24 @@ void pi_set_poll_tick(PiPollTickFn fn, void *userdata) {
 void pi_fire_poll_tick(void) {
     if (g_poll_tick_fn) g_poll_tick_fn(g_poll_tick_ud);
 }
+
+static const char kStdB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+char *pi_base64_encode(const uint8_t *data, size_t len) {
+    if (!data && len > 0) return pi_strdup("");
+    size_t out_cap = ((len + 2) / 3) * 4 + 1;
+    char *out = (char *)malloc(out_cap);
+    if (!out) return NULL;
+    size_t oi = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t)data[i] << 16;
+        if (i + 1 < len) v |= (uint32_t)data[i + 1] << 8;
+        if (i + 2 < len) v |= (uint32_t)data[i + 2];
+        out[oi++] = kStdB64[(v >> 18) & 63];
+        out[oi++] = kStdB64[(v >> 12) & 63];
+        out[oi++] = (i + 1 < len) ? kStdB64[(v >> 6) & 63] : '=';
+        out[oi++] = (i + 2 < len) ? kStdB64[v & 63] : '=';
+    }
+    out[oi] = '\0';
+    return out;
+}
