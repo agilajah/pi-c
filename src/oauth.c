@@ -949,14 +949,27 @@ static char *extract_header_value(const char *raw_headers, const char *name) {
 
 static int64_t parse_http_date_unix(const char *hdr_date) {
     if (!hdr_date || !hdr_date[0]) return 0;
+    /* Portable RFC 7231 IMF-fixdate parser: "Day, DD Mon YYYY HH:MM:SS GMT" */
+    const char *p = strchr(hdr_date, ',');
+    p = p ? p + 1 : hdr_date;
+    int day = 0, year = 0, hour = 0, min = 0, sec = 0;
+    char mon_s[8] = {0};
+    if (sscanf(p, " %d %3s %d %d:%d:%d", &day, mon_s, &year, &hour, &min, &sec) != 6) return 0;
+    static const char *const kMons[12] = { "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec" };
+    int mon = -1;
+    for (int i = 0; i < 12; i++) {
+        if (pi_strcasecmp(mon_s, kMons[i]) == 0) { mon = i; break; }
+    }
+    if (mon < 0 || year < 1970 || day < 1 || day > 31) return 0;
     struct tm tm_v;
     memset(&tm_v, 0, sizeof(tm_v));
-    if (!strptime(hdr_date, "%a, %d %b %Y %H:%M:%S", &tm_v)) return 0;
-#ifdef __APPLE__
+    tm_v.tm_year = year - 1900;
+    tm_v.tm_mon = mon;
+    tm_v.tm_mday = day;
+    tm_v.tm_hour = hour;
+    tm_v.tm_min = min;
+    tm_v.tm_sec = sec;
     return (int64_t)timegm(&tm_v);
-#else
-    return (int64_t)timegm(&tm_v);
-#endif
 }
 
 static bool validate_google_id_token(const char *id_token, const char *expected_nonce, const char *client_id) {
@@ -1112,7 +1125,8 @@ static bool login_google_ai_ultra(const PiOAuthCallbacks *cbs, StrBuf *err_buf) 
                     const char *ok_http =
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
                         "<html><body><h2>Google AI Ultra sign-in received.</h2><p>You can close this tab and return to pi-c.</p></body></html>";
-                    (void)write(cfd, ok_http, strlen(ok_http));
+                    ssize_t wr = write(cfd, ok_http, strlen(ok_http));
+                    (void)wr;
                     close(cfd);
                     break;
                 }
