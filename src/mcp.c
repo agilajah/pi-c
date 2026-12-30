@@ -21,9 +21,19 @@ static void free_server(PiMcpServer *s) {
     if (s->stdin_fd >= 0) close(s->stdin_fd);
     if (s->stdout_fd >= 0) close(s->stdout_fd);
     if (s->pid > 0) {
-        kill(s->pid, SIGTERM);
         int st = 0;
-        waitpid(s->pid, &st, 0);
+        if (waitpid(s->pid, &st, WNOHANG) == 0) {
+            kill(s->pid, SIGTERM);
+            for (int i = 0; i < 15; i++) {
+                if (waitpid(s->pid, &st, WNOHANG) != 0) break;
+                struct pollfd p = { .fd = -1, .events = 0, .revents = 0 };
+                (void)poll(&p, 0, 20);
+            }
+            if (waitpid(s->pid, &st, WNOHANG) == 0) {
+                kill(s->pid, SIGKILL);
+                (void)waitpid(s->pid, &st, 0);
+            }
+        }
     }
     free(s->name);
     free(s->command);
@@ -155,19 +165,39 @@ static char *extract_config_path(const char *cwd, bool local) {
 
 /* ---------- Stdio JSON-RPC Transport ---------- */
 
-static bool stdio_write_line(int fd, const char *line, size_t len) {
+#define MCP_MAX_LINE_BYTES (8 * 1024 * 1024)
+#define MCP_WRITE_TIMEOUT_MS 5000
+
+static bool stdio_write_all_nonblock(int fd, const char *data, size_t len, int64_t deadline) {
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = write(fd, line + sent, len - sent);
-        if (n > 0) sent += (size_t)n;
-        else if (n < 0 && errno == EINTR) continue;
-        else return false;
-    }
-    char nl = '\n';
-    while (write(fd, &nl, 1) < 0) {
-        if (errno != EINTR) return false;
+        ssize_t n = write(fd, data + sent, len - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int64_t now = pi_now_ms();
+            if (now >= deadline) return false;
+            int wait_ms = (int)(deadline - now);
+            if (wait_ms > 50) wait_ms = 50;
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, wait_ms);
+            pi_fire_poll_tick();
+            if (pr < 0 && errno != EINTR) return false;
+            if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+            continue;
+        }
+        return false;
     }
     return true;
+}
+
+static bool stdio_write_line(int fd, const char *line, size_t len) {
+    int64_t deadline = pi_now_ms() + MCP_WRITE_TIMEOUT_MS;
+    if (len > 0 && !stdio_write_all_nonblock(fd, line, len, deadline)) return false;
+    return stdio_write_all_nonblock(fd, "\n", 1, deadline);
 }
 
 static char *stdio_read_response_for_id(int fd, int want_id, int timeout_ms) {
@@ -179,9 +209,10 @@ static char *stdio_read_response_for_id(int fd, int want_id, int timeout_ms) {
     while (pi_now_ms() < deadline) {
         int remain = (int)(deadline - pi_now_ms());
         if (remain <= 0) break;
-        if (remain > 200) remain = 200;
+        if (remain > 100) remain = 100;
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, remain);
+        pi_fire_poll_tick();
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
@@ -189,6 +220,7 @@ static char *stdio_read_response_for_id(int fd, int want_id, int timeout_ms) {
         if (pr == 0) continue;
         if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = read(fd, buf, sizeof(buf));
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             if (n <= 0) break;
             for (ssize_t i = 0; i < n; i++) {
                 if (buf[i] == '\n') {
@@ -206,6 +238,10 @@ static char *stdio_read_response_for_id(int fd, int want_id, int timeout_ms) {
                         sb_reset(&line);
                     }
                 } else if (buf[i] != '\r') {
+                    if (line.len >= MCP_MAX_LINE_BYTES) {
+                        sb_free(&line);
+                        return NULL;
+                    }
                     sb_putc(&line, buf[i]);
                 }
             }
@@ -253,6 +289,8 @@ static bool stdio_spawn(PiMcpServer *s) {
     s->pid = pid;
     s->stdin_fd = in_p[1];
     s->stdout_fd = out_p[0];
+    fcntl(s->stdin_fd, F_SETFL, O_NONBLOCK);
+    fcntl(s->stdout_fd, F_SETFL, O_NONBLOCK);
     return true;
 }
 

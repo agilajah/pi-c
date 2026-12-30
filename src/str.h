@@ -35,6 +35,7 @@ bool pi_mkdir_p(const char *path);
 bool pi_file_exists(const char *path);
 bool pi_is_dir(const char *path);
 char *pi_read_file(const char *path, size_t *out_len);
+bool pi_write_file_atomic(const char *path, const char *data, size_t len, int mode);
 bool pi_write_file(const char *path, const char *data, size_t len);
 char *pi_get_cwd(void);
 char *pi_home_dir(void);

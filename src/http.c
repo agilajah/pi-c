@@ -41,42 +41,70 @@ static bool ascii_contains_ci(const char *hay, const char *needle) {
     return false;
 }
 
-static void write_curl_cfg_escaped(FILE *f, const char *s) {
-    for (const char *p = s; *p; p++) {
+static void sb_put_curl_cfg_escaped(StrBuf *sb, const char *s) {
+    for (const char *p = s; p && *p; p++) {
         if (*p == '\\' || *p == '"') {
-            fputc('\\', f);
-            fputc(*p, f);
+            sb_putc(sb, '\\');
+            sb_putc(sb, *p);
         } else if (*p == '\n' || *p == '\r') {
             continue;
         } else {
-            fputc(*p, f);
+            sb_putc(sb, *p);
         }
     }
 }
 
-static bool make_curl_config(const char *url, const char **headers, char *path_out, size_t path_cap) {
-    snprintf(path_out, path_cap, "/tmp/pi_curl_XXXXXX");
-    int fd = mkstemp(path_out);
-    if (fd < 0) return false;
-    fchmod(fd, 0600);
-    FILE *f = fdopen(fd, "wb");
-    if (!f) {
-        close(fd);
-        unlink(path_out);
-        return false;
-    }
-    fprintf(f, "url = \"");
-    write_curl_cfg_escaped(f, url);
-    fprintf(f, "\"\n");
+static void build_curl_config_buf(const char *url, const char **headers, StrBuf *out) {
+    sb_init(out);
+    sb_puts(out, "url = \"");
+    sb_put_curl_cfg_escaped(out, url ? url : "");
+    sb_puts(out, "\"\n");
     if (headers) {
         for (int i = 0; headers[i]; i++) {
-            fprintf(f, "header = \"");
-            write_curl_cfg_escaped(f, headers[i]);
-            fprintf(f, "\"\n");
+            sb_puts(out, "header = \"");
+            sb_put_curl_cfg_escaped(out, headers[i]);
+            sb_puts(out, "\"\n");
         }
     }
-    fclose(f);
-    return true;
+}
+
+static char g_curl_tmp_paths[16][64];
+static bool g_curl_atexit_registered = false;
+
+static void curl_tmp_atexit_cleanup(void) {
+    for (int i = 0; i < 16; i++) {
+        if (g_curl_tmp_paths[i][0]) {
+            unlink(g_curl_tmp_paths[i]);
+            g_curl_tmp_paths[i][0] = '\0';
+        }
+    }
+}
+
+static int curl_tmp_register(const char *path) {
+    if (!g_curl_atexit_registered) {
+        g_curl_atexit_registered = true;
+        atexit(curl_tmp_atexit_cleanup);
+    }
+    for (int i = 0; i < 16; i++) {
+        if (!g_curl_tmp_paths[i][0]) {
+            snprintf(g_curl_tmp_paths[i], sizeof(g_curl_tmp_paths[i]), "%s", path);
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void curl_tmp_unregister(int slot) {
+    if (slot >= 0 && slot < 16) g_curl_tmp_paths[slot][0] = '\0';
+}
+
+static int64_t http_idle_timeout_ms(void) {
+    const char *v = getenv("PI_HTTP_IDLE_TIMEOUT_MS");
+    if (!v || !v[0]) return 120000;
+    char *ep = NULL;
+    long ms = strtol(v, &ep, 10);
+    if (ep == v || ms <= 0) return 120000;
+    return (int64_t)ms;
 }
 
 static int parse_http_status_from_headers(const char *hdr_path) {
@@ -348,8 +376,10 @@ static int connect_tcp(const char *host, const char *port, StrBuf *err_buf) {
     return fd;
 }
 
-static bool send_all_http(int fd, const char *data, size_t len, volatile sig_atomic_t *abort_flag, bool *aborted_out) {
+static bool send_all_http(int fd, const char *data, size_t len, volatile sig_atomic_t *abort_flag, bool *aborted_out, bool *timed_out_out) {
     size_t sent = 0;
+    int64_t idle_ms = http_idle_timeout_ms();
+    int64_t last_io = pi_now_ms();
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
@@ -359,9 +389,14 @@ static bool send_all_http(int fd, const char *data, size_t len, volatile sig_ato
             if (aborted_out) *aborted_out = true;
             return false;
         }
+        if (pi_now_ms() - last_io >= idle_ms) {
+            if (timed_out_out) *timed_out_out = true;
+            return false;
+        }
         ssize_t n = send(fd, data + sent, len - sent, flags);
         if (n > 0) {
             sent += (size_t)n;
+            last_io = pi_now_ms();
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
@@ -377,11 +412,17 @@ static bool send_all_http(int fd, const char *data, size_t len, volatile sig_ato
     return true;
 }
 
-static ssize_t recv_http(int fd, char *buf, size_t cap, volatile sig_atomic_t *abort_flag, bool *aborted_out) {
+static ssize_t recv_http(int fd, char *buf, size_t cap, volatile sig_atomic_t *abort_flag, bool *aborted_out, bool *timed_out_out) {
+    int64_t idle_ms = http_idle_timeout_ms();
+    int64_t last_io = pi_now_ms();
     for (;;) {
         if (abort_flag && *abort_flag) {
             if (aborted_out) *aborted_out = true;
             return -2;
+        }
+        if (pi_now_ms() - last_io >= idle_ms) {
+            if (timed_out_out) *timed_out_out = true;
+            return -3;
         }
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, 50);
@@ -590,6 +631,7 @@ static bool run_native_http_request(
     int fd = -1;
     bool reused = false;
     bool aborted = false;
+    bool timed_out = false;
     StrBuf hdr_buf;
     sb_init(&hdr_buf);
     size_t hdr_end = 0;
@@ -611,13 +653,14 @@ static bool run_native_http_request(
             }
         }
 
-        if (!send_all_http(fd, req.data, req.len, abort_flag, &aborted)) {
+        if (!send_all_http(fd, req.data, req.len, abort_flag, &aborted, &timed_out)) {
             close(fd);
             fd = -1;
-            if (reused && !aborted) continue;
+            if (reused && !aborted && !timed_out) continue;
             sb_free(&req);
             sb_free(&hdr_buf);
-            if (err_buf) sb_puts(err_buf, aborted ? "request aborted" : "socket write failed");
+            if (timed_out && out_status) *out_status = 408;
+            if (err_buf) sb_puts(err_buf, aborted ? "request aborted" : timed_out ? "HTTP idle timeout" : "socket write failed");
             return false;
         }
 
@@ -627,7 +670,7 @@ static bool run_native_http_request(
         bool recv_failed = false;
 
         for (;;) {
-            ssize_t n = recv_http(fd, buf, sizeof(buf), abort_flag, &aborted);
+            ssize_t n = recv_http(fd, buf, sizeof(buf), abort_flag, &aborted, &timed_out);
             if (n <= 0) {
                 recv_failed = true;
                 break;
@@ -649,11 +692,15 @@ static bool run_native_http_request(
 
         close(fd);
         fd = -1;
-        if (reused && !aborted && hdr_buf.len == 0) continue;
+        if (reused && !aborted && !timed_out && hdr_buf.len == 0) continue;
         sb_free(&req);
         sb_free(&hdr_buf);
         if (err_buf) {
             if (aborted) sb_puts(err_buf, "request aborted");
+            else if (timed_out) {
+                if (out_status) *out_status = 408;
+                sb_puts(err_buf, "HTTP idle timeout");
+            }
             else if (recv_failed) sb_puts(err_buf, "connection closed before response headers");
             else sb_puts(err_buf, "failed to read HTTP response headers");
         }
@@ -748,7 +795,7 @@ static bool run_native_http_request(
             body_complete = chunk_dec_feed(&cd, left_ptr, left_len, http_status, sse_mode, sse_cb, &sse, resp_buf, &raw_err, &chunk_err);
         }
         while (!body_complete && !chunk_err) {
-            ssize_t n = recv_http(fd, buf, sizeof(buf), abort_flag, &aborted);
+            ssize_t n = recv_http(fd, buf, sizeof(buf), abort_flag, &aborted, &timed_out);
             if (n <= 0) break;
             body_complete = chunk_dec_feed(&cd, buf, (size_t)n, http_status, sse_mode, sse_cb, &sse, resp_buf, &raw_err, &chunk_err);
         }
@@ -761,7 +808,7 @@ static bool run_native_http_request(
         }
         while (remaining > 0) {
             size_t want = (remaining < sizeof(buf)) ? remaining : sizeof(buf);
-            ssize_t n = recv_http(fd, buf, want, abort_flag, &aborted);
+            ssize_t n = recv_http(fd, buf, want, abort_flag, &aborted, &timed_out);
             if (n <= 0) break;
             emit_body_slice(buf, (size_t)n, http_status, sse_mode, sse_cb, &sse, resp_buf, &raw_err);
             remaining -= (size_t)n;
@@ -773,7 +820,7 @@ static bool run_native_http_request(
             emit_body_slice(left_ptr, left_len, http_status, sse_mode, sse_cb, &sse, resp_buf, &raw_err);
         }
         for (;;) {
-            ssize_t n = recv_http(fd, buf, sizeof(buf), abort_flag, &aborted);
+            ssize_t n = recv_http(fd, buf, sizeof(buf), abort_flag, &aborted, &timed_out);
             if (n == 0) {
                 body_complete = true;
                 break;
@@ -794,16 +841,19 @@ static bool run_native_http_request(
         sse_flush_event(&sse);
     }
 
-    if (!aborted && keep_alive && body_complete && !chunk_err) {
+    if (!aborted && !timed_out && keep_alive && body_complete && !chunk_err) {
         ka_store(fd, host, port);
     } else {
         close(fd);
     }
 
-    bool ok = !aborted && !chunk_err && body_complete && http_status >= 200 && http_status < 300;
+    if (timed_out && out_status) *out_status = 408;
+    bool ok = !aborted && !timed_out && !chunk_err && body_complete && http_status >= 200 && http_status < 300;
     if (!ok && err_buf) {
         if (aborted) {
             sb_puts(err_buf, "request aborted");
+        } else if (timed_out) {
+            sb_puts(err_buf, "HTTP idle timeout");
         } else if (http_status >= 400) {
             sb_printf(err_buf, "HTTP %d", http_status);
             if (raw_err.len > 0) {
@@ -841,79 +891,89 @@ static bool run_curl_request(
 ) {
     if (out_status) *out_status = 0;
 
-    char cfg_path[64];
-    if (!make_curl_config(url, headers, cfg_path, sizeof(cfg_path))) {
-        if (err_buf) sb_puts(err_buf, "failed to create temporary curl config");
-        return false;
-    }
+    /* Keep credentials off disk by streaming curl config via stdin pipe (-K -). */
+    StrBuf cfg_sb;
+    build_curl_config_buf(url, headers, &cfg_sb);
+
     char hdr_path[64];
     snprintf(hdr_path, sizeof(hdr_path), "/tmp/pi_hdr_XXXXXX");
     int hfd = mkstemp(hdr_path);
     if (hfd < 0) {
-        unlink(cfg_path);
+        sb_free(&cfg_sb);
         if (err_buf) sb_puts(err_buf, "failed to create temporary header dump file");
         return false;
     }
     fchmod(hfd, 0600);
     close(hfd);
+    int hdr_slot = curl_tmp_register(hdr_path);
 
     char body_path[64];
     snprintf(body_path, sizeof(body_path), "/tmp/pi_body_XXXXXX");
     int bfd = mkstemp(body_path);
     if (bfd < 0) {
-        unlink(cfg_path);
+        sb_free(&cfg_sb);
         unlink(hdr_path);
+        curl_tmp_unregister(hdr_slot);
         if (err_buf) sb_puts(err_buf, "failed to create temporary request body file");
         return false;
     }
     fchmod(bfd, 0600);
+    int body_slot = curl_tmp_register(body_path);
     size_t blen = body ? strlen(body) : 0;
     size_t off = 0;
     while (off < blen) {
         ssize_t w = write(bfd, body + off, blen - off);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) break;
         off += (size_t)w;
     }
     close(bfd);
 
+    int in_pipe[2];
     int out_pipe[2];
     int err_pipe[2];
-    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
-        unlink(cfg_path);
-        unlink(hdr_path);
-        unlink(body_path);
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        sb_free(&cfg_sb);
+        unlink(hdr_path); curl_tmp_unregister(hdr_slot);
+        unlink(body_path); curl_tmp_unregister(body_slot);
         if (err_buf) sb_puts(err_buf, "pipe() failed");
         return false;
     }
+    fcntl(in_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(out_pipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
 
     pid_t pid = fork();
     if (pid < 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
-        unlink(cfg_path); unlink(hdr_path); unlink(body_path);
+        sb_free(&cfg_sb);
+        unlink(hdr_path); curl_tmp_unregister(hdr_slot);
+        unlink(body_path); curl_tmp_unregister(body_slot);
         if (err_buf) sb_puts(err_buf, "fork() failed");
         return false;
     }
 
     if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
         dup2(out_pipe[1], STDOUT_FILENO);
         dup2(err_pipe[1], STDERR_FILENO);
+        close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
-
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            close(devnull);
-        }
 
         char data_arg[128];
         snprintf(data_arg, sizeof(data_arg), "@%s", body_path);
 
-        char *argv[20];
+        char *argv[28];
         int argc = 0;
         argv[argc++] = (char *)"curl";
         argv[argc++] = (char *)"-sS";
+        argv[argc++] = (char *)"-L";
         argv[argc++] = (char *)"--http2";
         argv[argc++] = (char *)"--happy-eyeballs-timeout-ms";
         argv[argc++] = (char *)"150";
@@ -921,12 +981,20 @@ static bool run_curl_request(
         if (sse_mode) argv[argc++] = (char *)"-N";
         argv[argc++] = (char *)"--connect-timeout";
         argv[argc++] = (char *)"20";
-        argv[argc++] = (char *)"--max-time";
-        argv[argc++] = (char *)"300";
+        if (sse_mode) {
+            /* Rely on idle speed-limit instead of hard 300s ceiling so long streams complete. */
+            argv[argc++] = (char *)"--speed-limit";
+            argv[argc++] = (char *)"1";
+            argv[argc++] = (char *)"--speed-time";
+            argv[argc++] = (char *)"180";
+        } else {
+            argv[argc++] = (char *)"--max-time";
+            argv[argc++] = (char *)"300";
+        }
         argv[argc++] = (char *)"-X";
         argv[argc++] = (char *)(method && method[0] ? method : "POST");
         argv[argc++] = (char *)"-K";
-        argv[argc++] = cfg_path;
+        argv[argc++] = (char *)"-";
         argv[argc++] = (char *)"-D";
         argv[argc++] = hdr_path;
         if (method && strcmp(method, "GET") != 0) {
@@ -939,9 +1007,11 @@ static bool run_curl_request(
         _exit(127);
     }
 
+    close(in_pipe[0]);
     close(out_pipe[1]);
     close(err_pipe[1]);
 
+    fcntl(in_pipe[1], F_SETFL, O_NONBLOCK);
     fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
 
@@ -958,19 +1028,29 @@ static bool run_curl_request(
     StrBuf curl_err;
     sb_init(&curl_err);
 
+    bool in_open = true;
+    size_t cfg_off = 0;
     bool out_open = true, err_open = true;
     bool aborted = false;
     int cached_http_status = 0;
     char buf[8192];
 
-    while (out_open || err_open) {
+    while (in_open || out_open || err_open) {
         if (abort_flag && *abort_flag && !aborted) {
             kill(pid, SIGTERM);
             aborted = true;
+            if (in_open) { close(in_pipe[1]); in_open = false; }
         }
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         int nfds = 0;
-        int out_idx = -1, err_idx = -1;
+        int in_idx = -1, out_idx = -1, err_idx = -1;
+        if (in_open) {
+            in_idx = nfds;
+            pfds[nfds].fd = in_pipe[1];
+            pfds[nfds].events = POLLOUT;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
         if (out_open) {
             out_idx = nfds;
             pfds[nfds].fd = out_pipe[0];
@@ -991,13 +1071,30 @@ static bool run_curl_request(
             if (errno == EINTR) continue;
             break;
         }
+        if (in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            while (cfg_off < cfg_sb.len) {
+                ssize_t w = write(in_pipe[1], cfg_sb.data + cfg_off, cfg_sb.len - cfg_off);
+                if (w > 0) cfg_off += (size_t)w;
+                else if (w < 0 && errno == EINTR) continue;
+                else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                else { cfg_off = cfg_sb.len; break; }
+            }
+            if (cfg_off >= cfg_sb.len || (pfds[in_idx].revents & (POLLERR | POLLHUP))) {
+                close(in_pipe[1]);
+                in_open = false;
+            }
+        }
         if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n;
             while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0) {
                 if (resp_buf) sb_putn(resp_buf, buf, (size_t)n);
-                sb_putn(&raw_out, buf, (size_t)n);
+                /* Cap error excerpt buffer instead of double-buffering full multi-MB SSE stream. */
+                if (raw_out.len < 4096) {
+                    size_t take = 4096 - raw_out.len;
+                    if (take > (size_t)n) take = (size_t)n;
+                    sb_putn(&raw_out, buf, take);
+                }
                 if (sse_mode && sse_cb) {
-                    /* Cache HTTP status once headers arrive instead of re-reading hdr_path per chunk. */
                     if (cached_http_status == 0) {
                         cached_http_status = parse_http_status_from_headers(hdr_path);
                     }
@@ -1013,13 +1110,20 @@ static bool run_curl_request(
         if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n;
             while ((n = read(err_pipe[0], buf, sizeof(buf))) > 0) {
-                sb_putn(&curl_err, buf, (size_t)n);
+                if (curl_err.len < 4096) {
+                    size_t take = 4096 - curl_err.len;
+                    if (take > (size_t)n) take = (size_t)n;
+                    sb_putn(&curl_err, buf, take);
+                }
             }
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                 err_open = false;
             }
         }
     }
+
+    if (in_open) close(in_pipe[1]);
+    sb_free(&cfg_sb);
 
     if (sse_mode && sse_cb && sse.line.len > 0) {
         sb_putc(&sse.line, '\0');
@@ -1036,9 +1140,8 @@ static bool run_curl_request(
     int http_status = parse_http_status_from_headers(hdr_path);
     if (out_status) *out_status = http_status;
 
-    unlink(cfg_path);
-    unlink(hdr_path);
-    unlink(body_path);
+    unlink(hdr_path); curl_tmp_unregister(hdr_slot);
+    unlink(body_path); curl_tmp_unregister(body_slot);
 
     bool ok = !aborted && exit_code == 0 && http_status >= 200 && http_status < 300;
     if (!ok && err_buf) {

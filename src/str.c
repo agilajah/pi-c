@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -257,8 +258,8 @@ char *pi_read_file(const char *path, size_t *out_len) {
     return sb_take(&sb);
 }
 
-bool pi_write_file(const char *path, const char *data, size_t len) {
-    if (!path) return false;
+bool pi_write_file_atomic(const char *path, const char *data, size_t len, int mode) {
+    if (!path || !path[0]) return false;
     char *slash = strrchr(path, '/');
     if (slash && slash != path) {
         char *dir = pi_strndup(path, (size_t)(slash - path));
@@ -267,11 +268,48 @@ bool pi_write_file(const char *path, const char *data, size_t len) {
             free(dir);
         }
     }
-    FILE *f = fopen(path, "wb");
-    if (!f) return false;
-    size_t written = len > 0 ? fwrite(data, 1, len, f) : 0;
-    bool ok = (written == len) && (fclose(f) == 0);
+    StrBuf tmp_sb;
+    sb_init(&tmp_sb);
+    if (!sb_printf(&tmp_sb, "%s.tmp.XXXXXX", path)) {
+        sb_free(&tmp_sb);
+        return false;
+    }
+    int fd = mkstemp(tmp_sb.data);
+    if (fd < 0) {
+        sb_free(&tmp_sb);
+        return false;
+    }
+    (void)fchmod(fd, (mode_t)(mode & 0777));
+
+    size_t off = 0;
+    bool ok = true;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w > 0) {
+            off += (size_t)w;
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else {
+            ok = false;
+            break;
+        }
+    }
+    if (ok && fsync(fd) != 0) ok = false;
+    if (close(fd) != 0) ok = false;
+    if (ok && rename(tmp_sb.data, path) != 0) ok = false;
+    if (!ok) unlink(tmp_sb.data);
+    sb_free(&tmp_sb);
     return ok;
+}
+
+bool pi_write_file(const char *path, const char *data, size_t len) {
+    if (!path) return false;
+    int mode = 0644;
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        mode = (int)(st.st_mode & 0777);
+    }
+    return pi_write_file_atomic(path, data, len, mode);
 }
 
 char *pi_get_cwd(void) {
@@ -315,12 +353,23 @@ char *pi_iso_timestamp(void) {
     return pi_strdup(buf);
 }
 
+static uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
 char *pi_rand_id(void) {
     static uint64_t counter = 0;
     counter++;
-    uint64_t v = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 24) ^ ((uint64_t)pi_now_ms() << 12) ^ (counter * 0x9e3779b97f4a7c15ULL);
+    uint64_t seed = ((uint64_t)time(NULL) << 20) ^
+                    ((uint64_t)getpid() << 32) ^
+                    (uint64_t)pi_now_ms() ^
+                    (counter * 0x9e3779b97f4a7c15ULL);
+    uint64_t v = splitmix64(seed);
     char buf[32];
-    snprintf(buf, sizeof(buf), "%08x", (unsigned int)(v & 0xffffffffU));
+    snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)v);
     return pi_strdup(buf);
 }
 

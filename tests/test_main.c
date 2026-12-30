@@ -2015,6 +2015,153 @@ static void test_dogfood_bugfixes_and_rpc(void) {
     }
 }
 
+static void test_audit_hardening(void) {
+    /* P0-2: --approve blocks non-builtin tools (MCP, JS ext, subagent, codemode) while allowing read-only tools */
+    {
+        PiAgent ag;
+        PiModelInfo m = { "openai-compat", "mock", NULL, PI_WIRE_OPENAI, 128000, 4096, false, 0, 0, "http://127.0.0.1:9/v1" };
+        pi_agent_init(&ag, ".", &m, "k", PI_THINK_OFF, false, false);
+        ag.require_approve = true;
+        ag.ext.ctx.confirm = mock_confirm_fn;
+        g_mock_confirm_calls = 0;
+        g_mock_confirm_allow = false;
+
+        bool is_err = false;
+        char *r_sub = pi_agent_exec_tool(&ag, "subagent", "{\"task\":\"hi\"}", &is_err);
+        ASSERT_TRUE(is_err && g_mock_confirm_calls == 1 && strstr(r_sub, "denied") != NULL,
+            "P0-2: subagent requires approval");
+        free(r_sub);
+
+        char *r_cm = pi_agent_exec_tool(&ag, "codemode", "{\"code\":\"1+1\"}", &is_err);
+        ASSERT_TRUE(is_err && g_mock_confirm_calls == 2 && strstr(r_cm, "denied") != NULL,
+            "P0-2: codemode requires approval");
+        free(r_cm);
+
+        char *r_mcp = pi_agent_exec_tool(&ag, "mcp__srv__exec", "{\"cmd\":\"ls\"}", &is_err);
+        ASSERT_TRUE(is_err && g_mock_confirm_calls == 3 && strstr(r_mcp, "denied") != NULL,
+            "P0-2: unknown/MCP/ext tool requires approval by default");
+        free(r_mcp);
+
+        char *r_ls = pi_agent_exec_tool(&ag, "ls", "{\"path\":\".\"}", &is_err);
+        ASSERT_TRUE(!is_err && g_mock_confirm_calls == 3,
+            "P0-2: read-only ls bypasses approval prompt");
+        free(r_ls);
+
+        /* P0-3: subagent inherits abort_ptr */
+        volatile sig_atomic_t ab = 1;
+        ag.abort_ptr = &ab;
+        g_mock_confirm_allow = true;
+        char *r_sa = pi_subagent_exec(&ag, "{\"tasks\":[{\"task\":\"x\"},{\"task\":\"y\"}]}", &is_err);
+        ASSERT_TRUE(is_err && strstr(r_sa, "aborted") != NULL,
+            "P0-3: subagent respects parent abort_ptr");
+        free(r_sa);
+
+        pi_agent_free(&ag);
+    }
+
+    /* P1-8 & P2-3: invalid truncated tool-call args wrapped; thinking-only message emits non-empty content */
+    {
+        PiStreamAccumulator acc;
+        pi_stream_acc_init(&acc, PI_WIRE_ANTHROPIC, NULL);
+        pi_stream_acc_feed_sse(&acc, "content_block_start",
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"write\"}}");
+        pi_stream_acc_feed_sse(&acc, "content_block_delta",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"trunc\"}}");
+        PiModelInfo m = { "anthropic", "claude-sonnet-4-5", NULL, PI_WIRE_ANTHROPIC, 200000, 8192, true, 0, 0, "https://api.anthropic.com" };
+        pi_stream_acc_finalize(&acc, &m);
+        ASSERT_TRUE(acc.assistant_msg.block_count == 1 && acc.assistant_msg.blocks[0].type == PI_BLOCK_TOOL_CALL,
+            "P1-8: truncated tool call finalized");
+        char jerr[128];
+        JsonVal *parsed = json_parse(acc.assistant_msg.blocks[0].args_json, jerr, sizeof(jerr));
+        ASSERT_TRUE(parsed != NULL && parsed->type == JSON_OBJ && json_get_str(parsed, "_invalid_args", NULL) != NULL,
+            "P1-8: truncated args wrapped as valid JSON object");
+        json_free(parsed);
+        pi_stream_acc_free(&acc);
+
+        PiMessage th;
+        pi_msg_init(&th, PI_ROLE_ASSISTANT);
+        pi_msg_add_thinking(&th, "internal reasoning only");
+        StrBuf req;
+        sb_init(&req);
+        pi_build_request_json(&m, NULL, &th, 1, NULL, 0, PI_THINK_OFF, &req);
+        ASSERT_TRUE(strstr(req.data, "\"content\":[]") == NULL && strstr(req.data, "\"type\":\"text\"") != NULL,
+            "P2-3: thinking-only assistant message does not serialize empty content:[]");
+        sb_free(&req);
+        pi_msg_free(&th);
+    }
+
+    /* P1-12: pi_session_load rejects arbitrary non-session file without clobbering state */
+    {
+        char tmp[] = "/tmp/pi_audit_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        char victim[512];
+        snprintf(victim, sizeof(victim), "%s/important.txt", dir);
+        const char *orig = "do not corrupt me\n";
+        ASSERT_TRUE(pi_write_file_atomic(victim, orig, strlen(orig), 0600), "P1-13: pi_write_file_atomic succeeds");
+        struct stat st;
+        ASSERT_TRUE(stat(victim, &st) == 0 && (st.st_mode & 0777) == 0600, "P1-13: atomic file created with 0600");
+
+        PiSession s;
+        pi_session_init(&s, dir, false);
+        PiMessage m; pi_msg_init(&m, PI_ROLE_USER); pi_msg_add_text(&m, "keep me");
+        pi_session_append_msg(&s, &m, NULL);
+        pi_msg_free(&m);
+
+        bool loaded = pi_session_load(&s, victim);
+        ASSERT_TRUE(!loaded && s.msg_count == 1, "P1-12: non-session file rejected and existing messages preserved");
+        pi_session_free(&s);
+        char rmcmd[512]; snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir); (void)system(rmcmd);
+    }
+
+    /* P1-1: pi_session_rewind writes branch record so disk reload matches memory */
+    {
+        char tmp[] = "/tmp/pi_rew_XXXXXX";
+        char *dir = mkdtemp(tmp);
+        pi_settings_set_session_dir(dir);
+        PiSession s;
+        pi_session_init(&s, dir, true);
+        ASSERT_TRUE(pi_session_create(&s, "mock"), "P1-1: session create");
+        PiMessage m1; pi_msg_init(&m1, PI_ROLE_USER); pi_msg_add_text(&m1, "failed prompt");
+        pi_session_append_msg(&s, &m1, NULL);
+        pi_msg_free(&m1);
+        ASSERT_TRUE(pi_session_rewind(&s, 0), "P1-1: session rewind writes branch");
+        char *spath = pi_strdup(s.path);
+        pi_session_free(&s);
+
+        PiSession s2;
+        pi_session_init(&s2, dir, true);
+        ASSERT_TRUE(pi_session_load(&s2, spath) && s2.msg_count == 0,
+            "P1-1: reloaded session matches rewound empty state");
+        free(spath);
+        pi_session_free(&s2);
+        pi_settings_set_session_dir(NULL);
+        char rmcmd[512]; snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir); (void)system(rmcmd);
+    }
+
+    /* P1-3: streaming bash output cap handles large output cleanly */
+    {
+        bool is_err = false;
+        char *out = pi_tool_bash(".", "{\"command\":\"head -c 500000 /dev/zero | tr '\\\\0' 'A'\"}", NULL, &is_err);
+        ASSERT_TRUE(!is_err && out != NULL && strstr(out, "truncated") != NULL && strlen(out) < 40000,
+            "P1-3: bash output capped during capture and reports truncation");
+        free(out);
+    }
+
+    /* P2-1 & P2-2: 64-bit token counters & 64-bit hex IDs */
+    {
+        PiUsage u = {0};
+        u.input_tokens = (int64_t)3000000000LL;
+        u.output_tokens = (int64_t)2500000000LL;
+        ASSERT_TRUE(u.input_tokens > 2147483647LL && u.output_tokens > 2147483647LL,
+            "P2-1: PiUsage holds > 2^31 tokens without overflow");
+        char *id1 = pi_rand_id();
+        char *id2 = pi_rand_id();
+        ASSERT_TRUE(id1 && id2 && strlen(id1) == 16 && strcmp(id1, id2) != 0,
+            "P2-2: pi_rand_id returns distinct 64-bit 16-hex IDs");
+        free(id1); free(id2);
+    }
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -2033,6 +2180,7 @@ int main(void) {
     test_google_vertex_adc();
     test_multiprovider_upstream_parity();
     test_dogfood_bugfixes_and_rpc();
+    test_audit_hardening();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

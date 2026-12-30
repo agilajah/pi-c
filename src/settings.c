@@ -132,8 +132,7 @@ bool pi_settings_save(const PiSettings *st) {
     sb_printf(&sb, ",\n  \"expand_tools\": %s", st->expand_tools ? "true" : "false");
     sb_printf(&sb, ",\n  \"show_thinking\": %s\n}\n", st->show_thinking ? "true" : "false");
 
-    bool ok = pi_write_file(path, sb.data, sb.len);
-    if (ok) chmod(path, 0600);
+    bool ok = pi_write_file_atomic(path, sb.data, sb.len, 0600);
     sb_free(&sb);
     free(path);
     return ok;
@@ -235,8 +234,7 @@ static bool write_auth_object(const JsonVal *root, const char *skip_key, const c
     }
     sb_puts(&sb, "\n}\n");
 
-    bool ok = pi_write_file(path, sb.data, sb.len);
-    if (ok) chmod(path, 0600);
+    bool ok = pi_write_file_atomic(path, sb.data, sb.len, 0600);
     sb_free(&sb);
     free(path);
     return ok;

@@ -7,11 +7,16 @@
 #include "settings.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#define RPC_MAX_LINE_BYTES (16 * 1024 * 1024)
+#define RPC_MAX_QUEUE_LEN 2048
+#define RPC_WRITE_TIMEOUT_MS 5000
 
 /* ---------- Print mode ---------- */
 static void print_text_delta(const char *delta, void *ud) {
@@ -55,12 +60,14 @@ typedef struct RpcQueueNode {
 typedef struct RpcQueue {
     RpcQueueNode *head;
     RpcQueueNode *tail;
+    size_t len;
 } RpcQueue;
 
-static void rpc_q_push_req(RpcQueue *q, const char *req_id, const char *text) {
-    if (!q || !text) return;
+static bool rpc_q_push_req(RpcQueue *q, const char *req_id, const char *text) {
+    if (!q || !text) return false;
+    if (q->len >= RPC_MAX_QUEUE_LEN) return false;
     RpcQueueNode *n = (RpcQueueNode *)calloc(1, sizeof(RpcQueueNode));
-    if (!n) return;
+    if (!n) return false;
     n->req_id = (req_id && req_id[0]) ? pi_strdup(req_id) : NULL;
     n->text = pi_strdup(text);
     if (!q->tail) {
@@ -69,10 +76,12 @@ static void rpc_q_push_req(RpcQueue *q, const char *req_id, const char *text) {
         q->tail->next = n;
         q->tail = n;
     }
+    q->len++;
+    return true;
 }
 
-static void rpc_q_push(RpcQueue *q, const char *text) {
-    rpc_q_push_req(q, NULL, text);
+static bool rpc_q_push(RpcQueue *q, const char *text) {
+    return rpc_q_push_req(q, NULL, text);
 }
 
 static char *rpc_q_pop_req(RpcQueue *q, char **req_id_out) {
@@ -81,6 +90,7 @@ static char *rpc_q_pop_req(RpcQueue *q, char **req_id_out) {
     RpcQueueNode *n = q->head;
     q->head = n->next;
     if (!q->head) q->tail = NULL;
+    if (q->len > 0) q->len--;
     char *t = n->text;
     if (req_id_out) *req_id_out = n->req_id;
     else free(n->req_id);
@@ -101,6 +111,9 @@ typedef struct RpcState {
     PiAgent *ag;
     StrBuf rx_buf;
     bool stdin_eof;
+    bool stdout_broken;
+    int stdout_orig_flags;
+    bool stdout_flags_saved;
     bool running;
     bool quit;
     bool error_emitted;
@@ -114,6 +127,61 @@ typedef struct RpcState {
     RpcQueue steer_queue;
     RpcQueue follow_up_queue;
 } RpcState;
+
+static void rpc_mark_stdout_broken(RpcState *rpc) {
+    if (!rpc) return;
+    rpc->stdout_broken = true;
+    rpc->quit = true;
+    if (rpc->ag) rpc->ag->abort_flag = 1;
+}
+
+static bool rpc_write_all_nonblock(RpcState *rpc, const char *data, size_t len) {
+    size_t off = 0;
+    int64_t last_progress = pi_now_ms();
+    while (off < len) {
+        ssize_t n = write(STDOUT_FILENO, data + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            last_progress = pi_now_ms();
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int64_t elapsed = pi_now_ms() - last_progress;
+            if (elapsed >= RPC_WRITE_TIMEOUT_MS) {
+                rpc_mark_stdout_broken(rpc);
+                return false;
+            }
+            int wait_ms = (int)(RPC_WRITE_TIMEOUT_MS - elapsed);
+            if (wait_ms > 50) wait_ms = 50;
+            struct pollfd pfd = { .fd = STDOUT_FILENO, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, wait_ms);
+            if (pr < 0 && errno != EINTR) {
+                rpc_mark_stdout_broken(rpc);
+                return false;
+            }
+            if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                rpc_mark_stdout_broken(rpc);
+                return false;
+            }
+            continue;
+        }
+        rpc_mark_stdout_broken(rpc);
+        return false;
+    }
+    return true;
+}
+
+static void rpc_emit_line(RpcState *rpc, const char *line) {
+    if (!rpc) {
+        json_emit_line(line);
+        return;
+    }
+    if (rpc->stdout_broken) return;
+    size_t len = line ? strlen(line) : 0;
+    if (len > 0 && !rpc_write_all_nonblock(rpc, line, len)) return;
+    (void)rpc_write_all_nonblock(rpc, "\n", 1);
+}
 
 static void append_req_id(StrBuf *sb, const RpcState *rpc) {
     if (rpc && rpc->current_req_id[0]) {
@@ -142,7 +210,7 @@ static void j_turn_start(int turn, void *ud) {
     sb_printf(&sb, "{\"type\":\"turn_start\",\"turn\":%d", turn);
     append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
@@ -153,7 +221,7 @@ static void j_text_delta(const char *delta, void *ud) {
     json_write_escaped(&sb, delta);
     append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
@@ -164,7 +232,7 @@ static void j_think_delta(const char *delta, void *ud) {
     json_write_escaped(&sb, delta);
     append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
@@ -179,7 +247,7 @@ static void j_tool_start(const char *id, const char *name, const char *args_json
     write_json_args_obj(&sb, args_json);
     append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
@@ -195,7 +263,7 @@ static void j_tool_end(const char *id, const char *name, const char *result, boo
     json_write_escaped(&sb, result ? result : "");
     append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
@@ -205,14 +273,14 @@ static void j_turn_end(const PiUsage *usage, const char *stop_reason, void *ud) 
     sb_puts(&sb, "{\"type\":\"turn_end\",\"stop_reason\":");
     json_write_escaped(&sb, stop_reason ? stop_reason : "stop");
     if (usage) {
-        sb_printf(&sb, ",\"usage\":{\"input\":%d,\"output\":%d,\"cache_read\":%d,\"cache_write\":%d,\"cost\":%.6f}",
-            usage->input_tokens, usage->output_tokens,
-            usage->cache_read_tokens, usage->cache_write_tokens,
+        sb_printf(&sb, ",\"usage\":{\"input\":%lld,\"output\":%lld,\"cache_read\":%lld,\"cache_write\":%lld,\"cost\":%.6f}",
+            (long long)usage->input_tokens, (long long)usage->output_tokens,
+            (long long)usage->cache_read_tokens, (long long)usage->cache_write_tokens,
             usage->cost_usd);
     }
     append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
@@ -224,11 +292,11 @@ static void j_error(const char *msg, void *ud) {
     json_write_escaped(&sb, msg ? msg : "unknown error");
     append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
-static void emit_session_event(const PiAgent *ag) {
+static void emit_session_event(RpcState *rpc, const PiAgent *ag) {
     StrBuf hdr; sb_init(&hdr);
     sb_puts(&hdr, "{\"type\":\"session\",\"id\":");
     json_write_escaped(&hdr, ag->session.session_id ? ag->session.session_id : "");
@@ -239,12 +307,12 @@ static void emit_session_event(const PiAgent *ag) {
     sb_puts(&hdr, ",\"model\":");
     json_write_escaped(&hdr, ag->model ? ag->model->id : "");
     sb_putc(&hdr, '}');
-    json_emit_line(hdr.data);
+    rpc_emit_line(rpc, hdr.data);
     sb_free(&hdr);
 }
 
 int pi_run_json(PiAgent *ag, const char *prompt) {
-    emit_session_event(ag);
+    emit_session_event(NULL, ag);
     json_emit_line("{\"type\":\"agent_start\"}");
 
     PiAgentEvents ev = {
@@ -273,6 +341,8 @@ int pi_run_json(PiAgent *ag, const char *prompt) {
 static void emit_get_state_response(RpcState *rpc, const char *id) {
     PiAgent *ag = rpc->ag;
     const PiUsage *tu = &ag->session.total_usage;
+    int ctx_win = ag->model ? ag->model->context_window : 0;
+    size_t est_tok = pi_agent_estimate_tokens(ag);
     StrBuf sb; sb_init(&sb);
     sb_puts(&sb, "{\"type\":\"response\",\"command\":\"get_state\",\"id\":");
     json_write_escaped(&sb, id);
@@ -294,16 +364,18 @@ static void emit_get_state_response(RpcState *rpc, const char *id) {
     json_write_escaped(&sb, ag->session.name ? ag->session.name : "");
     sb_printf(&sb,
         ",\"messages\":%zu,\"extensions\":%zu,\"running\":%s,\"tools_enabled\":%s,\"require_approve\":%s"
-        ",\"total_usage\":{\"input\":%d,\"output\":%d,\"cache_read\":%d,\"cache_write\":%d,\"cost\":%.6f}}}",
+        ",\"context_window\":%d,\"estimated_tokens\":%zu"
+        ",\"total_usage\":{\"input\":%lld,\"output\":%lld,\"cache_read\":%lld,\"cache_write\":%lld,\"cost\":%.6f}}}",
         ag->session.msg_count,
         ag->ext.ext_count,
         rpc->running ? "true" : "false",
         ag->no_tools ? "false" : "true",
         ag->require_approve ? "true" : "false",
-        tu->input_tokens, tu->output_tokens,
-        tu->cache_read_tokens, tu->cache_write_tokens,
+        ctx_win, est_tok,
+        (long long)tu->input_tokens, (long long)tu->output_tokens,
+        (long long)tu->cache_read_tokens, (long long)tu->cache_write_tokens,
         tu->cost_usd);
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
@@ -355,11 +427,11 @@ static void emit_get_messages_response(RpcState *rpc, const char *id) {
         sb_puts(&sb, "]}");
     }
     sb_puts(&sb, "]}");
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
-static void emit_simple_ack(const char *cmd, const char *id, bool ok, const char *err_msg) {
+static void emit_simple_ack(RpcState *rpc, const char *cmd, const char *id, bool ok, const char *err_msg) {
     StrBuf sb; sb_init(&sb);
     sb_puts(&sb, "{\"type\":\"response\",\"command\":");
     json_write_escaped(&sb, cmd);
@@ -371,11 +443,11 @@ static void emit_simple_ack(const char *cmd, const char *id, bool ok, const char
         json_write_escaped(&sb, err_msg);
     }
     sb_putc(&sb, '}');
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
-static void emit_list_models_response(const char *id, const JsonVal *cmd) {
+static void emit_list_models_response(RpcState *rpc, const char *id, const JsonVal *cmd) {
     const char *prov_f = json_get_str(cmd, "provider", NULL);
     const char *q_f = json_get_str(cmd, "query", NULL);
     bool only_authed = json_get_bool(cmd, "only_authed", false);
@@ -410,12 +482,12 @@ static void emit_list_models_response(const char *id, const JsonVal *cmd) {
     sb_puts(&sb, "{\"type\":\"response\",\"command\":\"list_models\",\"id\":");
     json_write_escaped(&sb, id);
     sb_printf(&sb, ",\"success\":true,\"count\":%zu,\"models\":[%s]}", matched, items.data ? items.data : "");
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&items);
     sb_free(&sb);
 }
 
-static void emit_list_providers_response(const char *cmd_name, const char *id) {
+static void emit_list_providers_response(RpcState *rpc, const char *cmd_name, const char *id) {
     size_t n = 0;
     const char *const *provs = pi_provider_names(&n);
     StrBuf sb; sb_init(&sb);
@@ -453,13 +525,13 @@ static void emit_list_providers_response(const char *cmd_name, const char *id) {
             is_acp ? "true" : "false");
     }
     sb_puts(&sb, "]}");
-    json_emit_line(sb.data);
+    rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
 
 /* ---------- Non-blocking stdin reader & mid-turn control ---------- */
 static void rpc_read_stdin_nonblock(RpcState *rpc, int timeout_ms) {
-    if (rpc->stdin_eof) return;
+    if (rpc->stdin_eof || rpc->stdout_broken) return;
     struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
     int pr = poll(&pfd, 1, timeout_ms);
     if (pr <= 0) return;
@@ -467,7 +539,21 @@ static void rpc_read_stdin_nonblock(RpcState *rpc, int timeout_ms) {
         char buf[4096];
         ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
         if (n > 0) {
-            sb_putn(&rpc->rx_buf, buf, (size_t)n);
+            if (!sb_putn(&rpc->rx_buf, buf, (size_t)n)) {
+                j_error("RPC input buffer allocation failed", rpc);
+                sb_reset(&rpc->rx_buf);
+                rpc->stdin_eof = true;
+                rpc->quit = true;
+                return;
+            }
+            if (rpc->rx_buf.len > RPC_MAX_LINE_BYTES &&
+                memchr(rpc->rx_buf.data, '\n', rpc->rx_buf.len) == NULL) {
+                j_error("RPC input line exceeds 16 MiB limit", rpc);
+                sb_reset(&rpc->rx_buf);
+                rpc->stdin_eof = true;
+                rpc->quit = true;
+                if (rpc->ag) rpc->ag->abort_flag = 1;
+            }
         } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
             rpc->stdin_eof = true;
         }
@@ -506,7 +592,7 @@ static void rpc_handle_midturn_line(RpcState *rpc, const char *raw_line) {
     char jerr[128];
     JsonVal *cmd = json_parse(t, jerr, sizeof(jerr));
     if (!cmd) {
-        rpc_q_push(&rpc->pending_cmds, t);
+        (void)rpc_q_push(&rpc->pending_cmds, t);
         return;
     }
     const char *id = json_get_str(cmd, "id", "");
@@ -514,24 +600,38 @@ static void rpc_handle_midturn_line(RpcState *rpc, const char *raw_line) {
 
     if (strcmp(type, "abort") == 0 || strcmp(type, "cancel") == 0) {
         rpc->ag->abort_flag = 1;
-        emit_simple_ack(type, id, true, NULL);
+        emit_simple_ack(rpc, type, id, true, NULL);
     } else if (strcmp(type, "get_state") == 0) {
         emit_get_state_response(rpc, id);
     } else if (strcmp(type, "steer") == 0) {
         const char *msg = json_get_str(cmd, "message", "");
-        if (msg[0]) rpc_q_push(&rpc->steer_queue, msg);
-        emit_simple_ack("steer", id, msg[0] != '\0', msg[0] ? NULL : "empty message");
+        if (!msg[0]) {
+            emit_simple_ack(rpc, "steer", id, false, "empty message");
+        } else if (!rpc_q_push(&rpc->steer_queue, msg)) {
+            emit_simple_ack(rpc, "steer", id, false, "queue full");
+        } else {
+            emit_simple_ack(rpc, "steer", id, true, NULL);
+        }
     } else if (strcmp(type, "follow_up") == 0) {
         const char *msg = json_get_str(cmd, "message", "");
-        if (msg[0]) rpc_q_push_req(&rpc->follow_up_queue, id, msg);
-        emit_simple_ack("follow_up", id, msg[0] != '\0', msg[0] ? NULL : "empty message");
+        if (!msg[0]) {
+            emit_simple_ack(rpc, "follow_up", id, false, "empty message");
+        } else if (!rpc_q_push_req(&rpc->follow_up_queue, id, msg)) {
+            emit_simple_ack(rpc, "follow_up", id, false, "queue full");
+        } else {
+            emit_simple_ack(rpc, "follow_up", id, true, NULL);
+        }
     } else if (strcmp(type, "tool_approval_response") == 0) {
         const char *aid = json_get_str(cmd, "approval_id", "");
-        if (rpc->waiting_approval && (!aid[0] || strcmp(aid, rpc->waiting_approval_id) == 0)) {
+        if (!rpc->waiting_approval) {
+            emit_simple_ack(rpc, "tool_approval_response", id, false, "no pending approval");
+        } else if (aid[0] && strcmp(aid, rpc->waiting_approval_id) != 0) {
+            emit_simple_ack(rpc, "tool_approval_response", id, false, "approval_id mismatch");
+        } else {
             rpc->approval_allow = json_get_bool(cmd, "allow", false);
             rpc->approval_resolved = true;
+            emit_simple_ack(rpc, "tool_approval_response", id, true, NULL);
         }
-        emit_simple_ack("tool_approval_response", id, true, NULL);
     } else if (strcmp(type, "set_thinking") == 0) {
         const char *lvl = json_get_str(cmd, "level", "off");
         PiThinkingLevel tl = rpc->ag->thinking;
@@ -541,7 +641,7 @@ static void rpc_handle_midturn_line(RpcState *rpc, const char *raw_line) {
         sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_thinking\",\"id\":");
         json_write_escaped(&sb, id);
         sb_printf(&sb, ",\"success\":%s,\"level\":\"%s\"}", ok ? "true" : "false", pi_thinking_name(rpc->ag->thinking));
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "set_mode") == 0) {
         const char *mn = json_get_str(cmd, "mode", "default");
@@ -552,22 +652,25 @@ static void rpc_handle_midturn_line(RpcState *rpc, const char *raw_line) {
         sb_printf(&sb, ",\"success\":%s,\"mode\":", ok ? "true" : "false");
         json_write_escaped(&sb, rpc->ag->mode_name);
         sb_printf(&sb, ",\"thinking\":\"%s\"}", pi_thinking_name(rpc->ag->thinking));
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else {
-        rpc_q_push(&rpc->pending_cmds, t);
+        if (!rpc_q_push(&rpc->pending_cmds, t)) {
+            emit_simple_ack(rpc, type, id, false, "queue full");
+        }
     }
     json_free(cmd);
 }
 
 static void rpc_poll_tick(void *ud) {
     RpcState *rpc = (RpcState *)ud;
-    if (!rpc || !rpc->running) return;
+    if (!rpc || !rpc->running || rpc->stdout_broken) return;
     rpc_read_stdin_nonblock(rpc, 0);
     char *line;
     while ((line = rpc_pop_line(rpc)) != NULL) {
         rpc_handle_midturn_line(rpc, line);
         free(line);
+        if (rpc->stdout_broken) break;
     }
 }
 
@@ -578,7 +681,7 @@ static char *rpc_drain_steer(void *ud) {
 
 static bool rpc_ext_confirm(const char *title, const char *question, void *host_ctx) {
     RpcState *rpc = (RpcState *)host_ctx;
-    if (!rpc) return false;
+    if (!rpc || rpc->stdout_broken) return false;
     rpc->approval_seq++;
     snprintf(rpc->waiting_approval_id, sizeof(rpc->waiting_approval_id), "appr_%d", rpc->approval_seq);
     rpc->waiting_approval = true;
@@ -600,28 +703,25 @@ static bool rpc_ext_confirm(const char *title, const char *question, void *host_
     }
     append_req_id(&ev, rpc);
     sb_putc(&ev, '}');
-    json_emit_line(ev.data);
+    rpc_emit_line(rpc, ev.data);
     sb_free(&ev);
 
-    while (!rpc->approval_resolved && !rpc->ag->abort_flag && !rpc->stdin_eof) {
+    while (!rpc->approval_resolved && !rpc->ag->abort_flag && !rpc->stdin_eof && !rpc->stdout_broken) {
         rpc_read_stdin_nonblock(rpc, 50);
         char *line;
         while ((line = rpc_pop_line(rpc)) != NULL) {
             rpc_handle_midturn_line(rpc, line);
             free(line);
+            if (rpc->stdout_broken) break;
         }
     }
-    bool allow = rpc->approval_resolved && rpc->approval_allow && !rpc->ag->abort_flag;
+    bool allow = rpc->approval_resolved && rpc->approval_allow && !rpc->ag->abort_flag && !rpc->stdout_broken;
     rpc->waiting_approval = false;
     return allow;
 }
 
-static void rpc_run_prompt(RpcState *rpc, const char *req_id, const char *msg, bool emit_ack) {
+static void rpc_exec_single_prompt(RpcState *rpc, const char *req_id, const char *msg) {
     PiAgent *ag = rpc->ag;
-    if (emit_ack) {
-        emit_simple_ack("prompt", req_id ? req_id : "", true, NULL);
-    }
-
     snprintf(rpc->current_req_id, sizeof(rpc->current_req_id), "%s", req_id ? req_id : "");
     rpc->running = true;
     rpc->error_emitted = false;
@@ -631,7 +731,7 @@ static void rpc_run_prompt(RpcState *rpc, const char *req_id, const char *msg, b
     sb_puts(&start, "{\"type\":\"agent_start\"");
     append_req_id(&start, rpc);
     sb_putc(&start, '}');
-    json_emit_line(start.data);
+    rpc_emit_line(rpc, start.data);
     sb_free(&start);
 
     PiAgentEvents ev = {
@@ -656,27 +756,51 @@ static void rpc_run_prompt(RpcState *rpc, const char *req_id, const char *msg, b
         ok ? "true" : "false", ag->abort_flag ? "true" : "false");
     append_req_id(&end, rpc);
     sb_putc(&end, '}');
-    json_emit_line(end.data);
+    rpc_emit_line(rpc, end.data);
     sb_free(&end);
 
     rpc->running = false;
     rpc->current_req_id[0] = '\0';
+}
 
-    /* Automatically drain follow_up prompts unless aborted */
-    if (!ag->abort_flag) {
-        char *fu_rid = NULL;
-        char *fu;
-        while ((fu = rpc_q_pop_req(&rpc->follow_up_queue, &fu_rid)) != NULL) {
-            const char *use_rid = (fu_rid && fu_rid[0]) ? fu_rid : req_id;
-            rpc_run_prompt(rpc, use_rid, fu, false);
-            free(fu_rid);
-            free(fu);
-            if (ag->abort_flag) break;
-        }
-    } else {
-        rpc_q_free(&rpc->follow_up_queue);
-        rpc_q_free(&rpc->steer_queue);
+/* Iterative follow-up drain (prevents unbounded C stack recursion). */
+static void rpc_run_prompt(RpcState *rpc, const char *req_id, const char *msg, bool emit_ack) {
+    PiAgent *ag = rpc->ag;
+    if (emit_ack) {
+        emit_simple_ack(rpc, "prompt", req_id ? req_id : "", true, NULL);
     }
+    char *cur_rid = pi_strdup(req_id ? req_id : "");
+    char *cur_msg = pi_strdup(msg ? msg : "");
+
+    for (;;) {
+        rpc_exec_single_prompt(rpc, cur_rid, cur_msg);
+        free(cur_msg);
+        cur_msg = NULL;
+
+        /* Discard any leftover steers so they cannot leak into unrelated future prompts. */
+        rpc_q_free(&rpc->steer_queue);
+
+        if (ag->abort_flag || rpc->stdout_broken || rpc->quit) {
+            rpc_q_free(&rpc->follow_up_queue);
+            break;
+        }
+        char *fu_rid = NULL;
+        char *fu = rpc_q_pop_req(&rpc->follow_up_queue, &fu_rid);
+        if (!fu) {
+            free(fu_rid);
+            break;
+        }
+        if (fu_rid && fu_rid[0]) {
+            free(cur_rid);
+            cur_rid = fu_rid;
+        } else {
+            free(fu_rid);
+        }
+        cur_msg = fu;
+    }
+
+    free(cur_rid);
+    free(cur_msg);
 }
 
 static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
@@ -718,7 +842,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
             json_write_escaped(&sb, merr[0] ? merr : "failed to set model");
         }
         sb_putc(&sb, '}');
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "set_thinking") == 0) {
         const char *lvl = json_get_str(cmd, "level", "off");
@@ -729,7 +853,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_puts(&sb, "{\"type\":\"response\",\"command\":\"set_thinking\",\"id\":");
         json_write_escaped(&sb, id);
         sb_printf(&sb, ",\"success\":%s,\"level\":\"%s\"}", ok ? "true" : "false", pi_thinking_name(ag->thinking));
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "set_mode") == 0) {
         const char *mn = json_get_str(cmd, "mode", "default");
@@ -740,7 +864,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_printf(&sb, ",\"success\":%s,\"mode\":", ok ? "true" : "false");
         json_write_escaped(&sb, ag->mode_name);
         sb_printf(&sb, ",\"thinking\":\"%s\"}", pi_thinking_name(ag->thinking));
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "set_cwd") == 0) {
         const char *ncwd = json_get_str(cmd, "cwd", "");
@@ -758,7 +882,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
             json_write_escaped(&sb, cerr);
         }
         sb_putc(&sb, '}');
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "set_tools") == 0) {
         const char *tools_spec = json_get_str(cmd, "tools", NULL);
@@ -786,7 +910,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_printf(&sb, ",\"success\":true,\"tools_enabled\":%s,\"require_approve\":%s}",
             ag->no_tools ? "false" : "true",
             ag->require_approve ? "true" : "false");
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "set_system_prompt") == 0) {
         const char *ovr = json_obj_get(cmd, "system_prompt") ? json_get_str(cmd, "system_prompt", "") : NULL;
@@ -797,7 +921,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         json_write_escaped(&sb, id);
         sb_printf(&sb, ",\"success\":true,\"length\":%zu}",
             ag->system_prompt ? strlen(ag->system_prompt) : 0);
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "list_tools") == 0) {
         size_t tc = 0;
@@ -812,12 +936,12 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         }
         sb_puts(&sb, "]}");
         pi_tools_free_defs(td);
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "list_models") == 0) {
-        emit_list_models_response(id, cmd);
+        emit_list_models_response(rpc, id, cmd);
     } else if (strcmp(type, "list_providers") == 0 || strcmp(type, "auth_status") == 0) {
-        emit_list_providers_response(type, id);
+        emit_list_providers_response(rpc, type, id);
     } else if (strcmp(type, "list_sessions") == 0) {
         size_t sc = 0;
         char **list = pi_session_list(ag->cwd, &sc);
@@ -837,7 +961,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         }
         sb_puts(&sb, "]}");
         pi_session_free_list(list, sc);
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "load_session") == 0) {
         const char *spec = json_get_str(cmd, "session", NULL);
@@ -857,11 +981,12 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
             json_write_escaped(&sb, ag->session.name ? ag->session.name : "");
             sb_printf(&sb, ",\"count\":%zu", ag->session.msg_count);
         } else {
-            sb_puts(&sb, ",\"error\":\"session not found\"");
+            sb_puts(&sb, ",\"error\":");
+            json_write_escaped(&sb, resolved ? "invalid session file" : "session not found");
         }
         sb_putc(&sb, '}');
         free(resolved);
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "compact") == 0) {
         StrBuf sum; sb_init(&sum);
@@ -872,7 +997,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_printf(&sb, ",\"success\":%s,\"summary\":", ok ? "true" : "false");
         json_write_escaped(&sb, sum.data ? sum.data : "");
         sb_putc(&sb, '}');
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
         sb_free(&sum);
     } else if (strcmp(type, "fork") == 0) {
@@ -886,7 +1011,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_puts(&sb, ",\"path\":");
         json_write_escaped(&sb, ag->session.path ? ag->session.path : "");
         sb_putc(&sb, '}');
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "set_name") == 0) {
         const char *nm = json_get_str(cmd, "name", "");
@@ -897,7 +1022,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_printf(&sb, ",\"success\":%s,\"name\":", ok ? "true" : "false");
         json_write_escaped(&sb, ag->session.name ? ag->session.name : "");
         sb_putc(&sb, '}');
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "get_messages") == 0) {
         emit_get_messages_response(rpc, id);
@@ -910,47 +1035,55 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_puts(&sb, ",\"success\":true,\"session_id\":");
         json_write_escaped(&sb, ag->session.session_id ? ag->session.session_id : "");
         sb_putc(&sb, '}');
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "abort") == 0 || strcmp(type, "cancel") == 0) {
         ag->abort_flag = 1;
-        emit_simple_ack(type, id, true, NULL);
+        emit_simple_ack(rpc, type, id, true, NULL);
     } else if (strcmp(type, "steer") == 0) {
-        emit_simple_ack("steer", id, false, "not running");
+        emit_simple_ack(rpc, "steer", id, false, "not running");
     } else if (strcmp(type, "follow_up") == 0) {
         const char *msg = json_get_str(cmd, "message", "");
         if (!msg[0]) {
-            emit_simple_ack("follow_up", id, false, "empty message");
+            emit_simple_ack(rpc, "follow_up", id, false, "empty message");
         } else {
-            emit_simple_ack("follow_up", id, true, NULL);
+            emit_simple_ack(rpc, "follow_up", id, true, NULL);
             rpc_run_prompt(rpc, id, msg, false);
         }
     } else if (strcmp(type, "tool_approval_response") == 0) {
-        emit_simple_ack("tool_approval_response", id, true, NULL);
+        emit_simple_ack(rpc, "tool_approval_response", id, false, "no pending approval");
     } else if (strcmp(type, "prompt") == 0) {
         const char *msg = json_get_str(cmd, "message", "");
         rpc_run_prompt(rpc, id, msg, true);
     } else if (strcmp(type, "shutdown") == 0) {
-        emit_simple_ack("shutdown", id, true, NULL);
+        emit_simple_ack(rpc, "shutdown", id, true, NULL);
         rpc->quit = true;
     } else {
         StrBuf sb; sb_init(&sb);
         sb_puts(&sb, "{\"type\":\"response\",\"id\":");
         json_write_escaped(&sb, id);
         sb_puts(&sb, ",\"success\":false,\"error\":\"unknown command\"}");
-        json_emit_line(sb.data);
+        rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     }
 
     json_free(cmd);
 }
 
-/* ---------- RPC mode (non-blocking JSONL stdin -> JSONL stdout) ---------- */
+/* ---------- RPC mode (non-blocking JSONL stdin -> non-blocking JSONL stdout) ---------- */
 int pi_run_rpc(PiAgent *ag) {
     RpcState rpc;
     memset(&rpc, 0, sizeof(rpc));
     rpc.ag = ag;
     sb_init(&rpc.rx_buf);
+
+    fflush(stdout);
+    int fl = fcntl(STDOUT_FILENO, F_GETFL);
+    if (fl >= 0) {
+        rpc.stdout_orig_flags = fl;
+        rpc.stdout_flags_saved = true;
+        (void)fcntl(STDOUT_FILENO, F_SETFL, fl | O_NONBLOCK);
+    }
 
     bool (*old_confirm)(const char *, const char *, void *) = ag->ext.ctx.confirm;
     void *old_host = ag->ext.ctx.host_ctx;
@@ -963,9 +1096,9 @@ int pi_run_rpc(PiAgent *ag) {
     ag->steer_userdata = &rpc;
     pi_set_poll_tick(rpc_poll_tick, &rpc);
 
-    emit_session_event(ag);
+    emit_session_event(&rpc, ag);
 
-    while (!rpc.quit) {
+    while (!rpc.quit && !rpc.stdout_broken) {
         char *queued = rpc_q_pop(&rpc.pending_cmds);
         if (queued) {
             rpc_dispatch_command(&rpc, queued);
@@ -987,6 +1120,10 @@ int pi_run_rpc(PiAgent *ag) {
     ag->ext.ctx.host_ctx = old_host;
     ag->drain_steer = old_steer;
     ag->steer_userdata = old_steer_ud;
+
+    if (rpc.stdout_flags_saved) {
+        (void)fcntl(STDOUT_FILENO, F_SETFL, rpc.stdout_orig_flags);
+    }
 
     rpc_q_free(&rpc.pending_cmds);
     rpc_q_free(&rpc.steer_queue);

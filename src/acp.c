@@ -13,7 +13,19 @@
 #define ACP_STDERR_CAP 4096
 #define ACP_HANDSHAKE_TIMEOUT_MS 20000
 #define ACP_MODEL_TIMEOUT_MS 8000
+#define ACP_WRITE_TIMEOUT_MS 15000
 #define ACP_CANCEL_WAIT_MS 1500
+#define ACP_DEFAULT_IDLE_TIMEOUT_MS 300000
+#define ACP_DEFAULT_MAX_TIMEOUT_MS 1800000
+
+static int64_t acp_env_timeout_ms(const char *name, int64_t fallback) {
+    const char *v = getenv(name);
+    if (!v || !v[0]) return fallback;
+    char *ep = NULL;
+    long ms = strtol(v, &ep, 10);
+    if (ep == v || ms <= 0) return fallback;
+    return (int64_t)ms;
+}
 
 void pi_acp_init(PiAcpClient *c) {
     if (!c) return;
@@ -166,20 +178,38 @@ static void drain_stderr_nonblock(PiAcpClient *c) {
     }
 }
 
-static bool write_json_line(int fd, const char *line, size_t len) {
-    if (fd < 0) return false;
+static bool write_all_nonblock(int fd, const char *data, size_t len, int64_t deadline, volatile sig_atomic_t *abort_flag) {
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = write(fd, line + sent, len - sent);
-        if (n > 0) sent += (size_t)n;
-        else if (n < 0 && errno == EINTR) continue;
-        else return false;
-    }
-    char nl = '\n';
-    while (write(fd, &nl, 1) < 0) {
-        if (errno != EINTR) return false;
+        if (abort_flag && *abort_flag) return false;
+        ssize_t n = write(fd, data + sent, len - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int64_t now = pi_now_ms();
+            if (now >= deadline) return false;
+            int wait_ms = (int)(deadline - now);
+            if (wait_ms > 50) wait_ms = 50;
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, wait_ms);
+            pi_fire_poll_tick();
+            if (pr < 0 && errno != EINTR) return false;
+            if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+            continue;
+        }
+        return false;
     }
     return true;
+}
+
+static bool write_json_line(int fd, const char *line, size_t len, int timeout_ms, volatile sig_atomic_t *abort_flag) {
+    if (fd < 0) return false;
+    int64_t deadline = pi_now_ms() + (timeout_ms > 0 ? timeout_ms : ACP_WRITE_TIMEOUT_MS);
+    if (len > 0 && !write_all_nonblock(fd, line, len, deadline, abort_flag)) return false;
+    return write_all_nonblock(fd, "\n", 1, deadline, abort_flag);
 }
 
 static void write_id_field(StrBuf *sb, const JsonVal *idv) {
@@ -538,7 +568,7 @@ static void handle_server_request(
         sb_puts(&reply, ",\"error\":{\"code\":-32601,\"message\":\"Method not supported by pi-c ACP client\"}}");
     }
 
-    (void)write_json_line(c->stdin_fd, reply.data, reply.len);
+    (void)write_json_line(c->stdin_fd, reply.data, reply.len, ACP_WRITE_TIMEOUT_MS, NULL);
     sb_free(&reply);
 }
 
@@ -693,6 +723,7 @@ bool pi_acp_connect(
     c->stdin_fd = in_pipe[1];
     c->stdout_fd = out_pipe[0];
     c->stderr_fd = err_pipe[0];
+    fcntl(c->stdin_fd, F_SETFL, O_NONBLOCK);
     fcntl(c->stdout_fd, F_SETFL, O_NONBLOCK);
     fcntl(c->stderr_fd, F_SETFL, O_NONBLOCK);
     c->provider = pi_strdup(provider);
@@ -709,7 +740,7 @@ bool pi_acp_connect(
         "\"clientInfo\":{\"name\":\"pi-c\",\"version\":\"0.1.0\"},"
         "\"clientCapabilities\":{}}}",
         init_id);
-    if (!write_json_line(c->stdin_fd, req.data, req.len)) {
+    if (!write_json_line(c->stdin_fd, req.data, req.len, ACP_WRITE_TIMEOUT_MS, NULL)) {
         sb_free(&req);
         if (err_buf) sb_puts(err_buf, "failed to write ACP initialize request");
         pi_acp_close(c);
@@ -746,7 +777,7 @@ bool pi_acp_connect(
     sb_printf(&req, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"session/new\",\"params\":{\"cwd\":", sess_id);
     json_write_escaped(&req, eff_cwd);
     sb_puts(&req, ",\"mcpServers\":[]}}");
-    if (!write_json_line(c->stdin_fd, req.data, req.len)) {
+    if (!write_json_line(c->stdin_fd, req.data, req.len, ACP_WRITE_TIMEOUT_MS, NULL)) {
         sb_free(&req);
         if (err_buf) sb_puts(err_buf, "failed to write ACP session/new request");
         pi_acp_close(c);
@@ -802,7 +833,7 @@ bool pi_acp_set_model(PiAcpClient *c, const char *model_id, StrBuf *err_buf) {
     sb_puts(&req, ",\"modelId\":");
     json_write_escaped(&req, model_id);
     sb_puts(&req, "}}");
-    if (!write_json_line(c->stdin_fd, req.data, req.len)) {
+    if (!write_json_line(c->stdin_fd, req.data, req.len, ACP_WRITE_TIMEOUT_MS, NULL)) {
         sb_free(&req);
         return false;
     }
@@ -835,10 +866,10 @@ static void extract_usage(const JsonVal *res, PiUsage *usage_out) {
         }
     }
     if (!u || u->type != JSON_OBJ) return;
-    int in_tok = (int)json_get_num(u, "inputTokens", 0);
-    int out_tok = (int)json_get_num(u, "outputTokens", 0);
-    if (in_tok == 0) in_tok = (int)json_get_num(u, "input_tokens", 0);
-    if (out_tok == 0) out_tok = (int)json_get_num(u, "output_tokens", 0);
+    int64_t in_tok = (int64_t)json_get_num(u, "inputTokens", 0);
+    int64_t out_tok = (int64_t)json_get_num(u, "outputTokens", 0);
+    if (in_tok == 0) in_tok = (int64_t)json_get_num(u, "input_tokens", 0);
+    if (out_tok == 0) out_tok = (int64_t)json_get_num(u, "output_tokens", 0);
     usage_out->input_tokens = in_tok;
     usage_out->output_tokens = out_tok;
 }
@@ -869,16 +900,22 @@ bool pi_acp_prompt(
     sb_puts(&req, ",\"prompt\":[{\"type\":\"text\",\"text\":");
     json_write_escaped(&req, prompt_text ? prompt_text : "");
     sb_puts(&req, "}]}}");
-    if (!write_json_line(c->stdin_fd, req.data, req.len)) {
+    if (!write_json_line(c->stdin_fd, req.data, req.len, ACP_WRITE_TIMEOUT_MS, abort_flag)) {
         sb_free(&req);
-        c->connected = false;
-        if (err_buf) sb_puts(err_buf, "failed to write ACP session/prompt request");
+        bool aborted = (abort_flag && *abort_flag);
+        pi_acp_close(c);
+        if (err_buf) sb_puts(err_buf, aborted ? "aborted" : "failed to write ACP session/prompt request");
+        if (!aborted && cbs && cbs->on_error) cbs->on_error("failed to write ACP session/prompt request", cbs->userdata);
         return false;
     }
     sb_free(&req);
 
     bool cancelled = false;
     int64_t cancel_deadline = 0;
+    int64_t idle_timeout_ms = acp_env_timeout_ms("PI_ACP_IDLE_TIMEOUT_MS", ACP_DEFAULT_IDLE_TIMEOUT_MS);
+    int64_t max_timeout_ms = acp_env_timeout_ms("PI_ACP_MAX_TIMEOUT_MS", ACP_DEFAULT_MAX_TIMEOUT_MS);
+    int64_t start_ms = pi_now_ms();
+    int64_t last_activity_ms = start_ms;
     StrBuf line; sb_init(&line);
 
     for (;;) {
@@ -887,14 +924,30 @@ bool pi_acp_prompt(
             sb_puts(&cn, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":");
             json_write_escaped(&cn, c->session_id);
             sb_puts(&cn, "}}");
-            (void)write_json_line(c->stdin_fd, cn.data, cn.len);
+            (void)write_json_line(c->stdin_fd, cn.data, cn.len, 1000, NULL);
             sb_free(&cn);
             cancelled = true;
             cancel_deadline = pi_now_ms() + ACP_CANCEL_WAIT_MS;
         }
-        if (cancelled && pi_now_ms() >= cancel_deadline) {
+        int64_t now = pi_now_ms();
+        if (cancelled && now >= cancel_deadline) {
             sb_free(&line);
+            pi_acp_close(c);
             if (err_buf) sb_puts(err_buf, "aborted");
+            return false;
+        }
+        if (!cancelled && now - last_activity_ms >= idle_timeout_ms) {
+            sb_free(&line);
+            pi_acp_close(c);
+            if (err_buf) sb_printf(err_buf, "ACP prompt idle timeout after %lld ms", (long long)idle_timeout_ms);
+            if (cbs && cbs->on_error) cbs->on_error(err_buf && err_buf->len > 0 ? err_buf->data : "ACP idle timeout", cbs->userdata);
+            return false;
+        }
+        if (!cancelled && now - start_ms >= max_timeout_ms) {
+            sb_free(&line);
+            pi_acp_close(c);
+            if (err_buf) sb_printf(err_buf, "ACP prompt exceeded max timeout of %lld ms", (long long)max_timeout_ms);
+            if (cbs && cbs->on_error) cbs->on_error(err_buf && err_buf->len > 0 ? err_buf->data : "ACP max timeout", cbs->userdata);
             return false;
         }
 
@@ -915,6 +968,7 @@ bool pi_acp_prompt(
             }
             continue;
         }
+        last_activity_ms = pi_now_ms();
         if (line.len == 0) continue;
 
         char jerr[128];
@@ -927,6 +981,7 @@ bool pi_acp_prompt(
         /* Case A: Server-to-client request */
         if (method && idv) {
             handle_server_request(c, v, method, mode_name, require_approve, cbs);
+            last_activity_ms = pi_now_ms();
             json_free(v);
             continue;
         }

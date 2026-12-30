@@ -68,6 +68,8 @@ typedef struct PiAgent {
     void *steer_userdata;
     const char *pending_approval_tool;
     const char *pending_approval_args;
+    volatile sig_atomic_t *abort_ptr;
+    struct PiAgent *root_ag;
     volatile sig_atomic_t abort_flag;
 } PiAgent;
 
@@ -107,5 +109,8 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
 
 /* Compact older session messages into a summary. */
 bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out);
+
+/* Estimate total tokens currently in ag->session.messages. */
+size_t pi_agent_estimate_tokens(const PiAgent *ag);
 
 #endif /* PI_AGENT_H */

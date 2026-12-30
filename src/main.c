@@ -13,6 +13,7 @@
 #include "theme.h"
 #include "tui.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -272,6 +273,7 @@ static int run_auth_cmd(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     const char *argv0 = argv[0];
     char *cwd = pi_get_cwd();
 

@@ -30,17 +30,20 @@ static bool is_builtin_tool_name(const char *name) {
            strcmp(name, "subagent") == 0;
 }
 
+static inline volatile sig_atomic_t *agent_abort_ptr(PiAgent *ag) {
+    return (ag && ag->abort_ptr) ? ag->abort_ptr : &ag->abort_flag;
+}
+
+static inline bool agent_is_aborted(const PiAgent *ag) {
+    return ag && (ag->abort_flag || (ag->abort_ptr && *ag->abort_ptr));
+}
+
 static bool is_readonly_tool_name(const char *name) {
     if (!name) return false;
     return strcmp(name, "read") == 0 || strcmp(name, "grep") == 0 ||
            strcmp(name, "find") == 0 || strcmp(name, "ls") == 0 ||
-           strcmp(name, "goal_update") == 0 || strcmp(name, "goal_complete") == 0;
-}
-
-static bool is_mutating_tool_name(const char *name) {
-    if (!name) return false;
-    return strcmp(name, "bash") == 0 || strcmp(name, "write") == 0 ||
-           strcmp(name, "edit") == 0 || strcmp(name, "codemode") == 0;
+           strcmp(name, "goal_update") == 0 || strcmp(name, "goal_complete") == 0 ||
+           strcmp(name, "mcp_list_resources") == 0 || strcmp(name, "mcp_read_resource") == 0;
 }
 
 static const char *mode_prompt_note(const char *mode_name) {
@@ -390,17 +393,24 @@ bool pi_agent_set_cwd(PiAgent *ag, const char *new_cwd, char *err_buf, size_t er
 }
 
 static bool agent_confirm_tool(PiAgent *ag, const char *name, const char *args_json) {
-    if (!ag || !ag->require_approve || !is_mutating_tool_name(name) || !ag->ext.ctx.confirm) {
+    if (!ag || !ag->require_approve || is_readonly_tool_name(name) || !ag->ext.ctx.confirm) {
         return true;
     }
     StrBuf q; sb_init(&q);
     sb_printf(&q, "Allow %s with %s?", name, args_json ? args_json : "{}");
-    if (q.len > 400) { q.data[400] = '\0'; q.len = 400; sb_puts(&q, "..."); }
-    ag->pending_approval_tool = name;
-    ag->pending_approval_args = args_json;
+    if (q.len > 400) {
+        size_t cut = 400;
+        while (cut > 0 && ((unsigned char)q.data[cut] & 0xC0) == 0x80) cut--;
+        q.data[cut] = '\0';
+        q.len = cut;
+        sb_puts(&q, "...");
+    }
+    PiAgent *target = ag->root_ag ? ag->root_ag : ag;
+    target->pending_approval_tool = name;
+    target->pending_approval_args = args_json;
     bool ok = ag->ext.ctx.confirm("Tool Approval", q.data, ag->ext.ctx.host_ctx);
-    ag->pending_approval_tool = NULL;
-    ag->pending_approval_args = NULL;
+    target->pending_approval_tool = NULL;
+    target->pending_approval_args = NULL;
     sb_free(&q);
     return ok;
 }
@@ -430,7 +440,7 @@ char *pi_agent_exec_tool(PiAgent *ag, const char *name, const char *args_json, b
             .tools = tdefs,
             .tool_count = tcount,
             .store = &ag->cm_store,
-            .abort_flag = &ag->abort_flag
+            .abort_flag = agent_abort_ptr(ag)
         };
         char *res = pi_codemode_exec(args_json, &host, is_error);
         pi_tools_free_defs(tdefs);
@@ -461,7 +471,7 @@ char *pi_agent_exec_tool(PiAgent *ag, const char *name, const char *args_json, b
     if (pi_js_ext_has_tool(&ag->js_ext, name)) {
         return pi_js_ext_exec_tool(&ag->js_ext, name, args_json, is_error);
     }
-    return pi_tools_execute(ag->cwd, &ag->ext, name, args_json, &ag->abort_flag, is_error);
+    return pi_tools_execute(ag->cwd, &ag->ext, name, args_json, agent_abort_ptr(ag), is_error);
 }
 
 void pi_agent_init(
@@ -474,6 +484,7 @@ void pi_agent_init(
     bool interactive
 ) {
     memset(ag, 0, sizeof(*ag));
+    ag->abort_ptr = &ag->abort_flag;
     ag->cwd = pi_strdup(cwd ? cwd : ".");
     ag->model = model;
     ag->thinking = thinking;
@@ -614,15 +625,45 @@ static bool acp_confirm_bridge(const char *title, const char *question, void *ud
     return b->ag->ext.ctx.confirm(title, question, b->ag->ext.ctx.host_ctx);
 }
 
+size_t pi_agent_estimate_tokens(const PiAgent *ag) {
+    if (!ag) return 0;
+    size_t chars = 0;
+    size_t imgs = 0;
+    for (size_t i = 0; i < ag->session.msg_count; i++) {
+        const PiMessage *m = &ag->session.messages[i];
+        for (size_t j = 0; j < m->block_count; j++) {
+            const PiContentBlock *b = &m->blocks[j];
+            if (b->type == PI_BLOCK_IMAGE) {
+                imgs++;
+            } else {
+                if (b->text) chars += strlen(b->text);
+                if (b->args_json) chars += strlen(b->args_json);
+            }
+        }
+    }
+    return (chars / 4) + (imgs * 1000);
+}
+
 bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *events, StrBuf *final_text_out, StrBuf *err_buf) {
     if (!ag || !ag->model) {
         if (err_buf) sb_puts(err_buf, "no model configured");
         return false;
     }
-    ag->abort_flag = 0;
+    if (ag->depth == 0) {
+        *agent_abort_ptr(ag) = 0;
+    }
 
     if (ag->session.persistent && !ag->session.path) {
         pi_session_create(&ag->session, ag->model->id);
+    }
+
+    /* Auto-compact when history exceeds 85% of the model context window. */
+    if (ag->depth == 0 && ag->model->context_window > 0 && ag->session.msg_count > 6) {
+        size_t est = pi_agent_estimate_tokens(ag);
+        size_t limit = (size_t)((int64_t)ag->model->context_window * 85 / 100);
+        if (est > limit) {
+            (void)pi_agent_compact(ag, NULL);
+        }
     }
 
     char *block_reason = NULL;
@@ -659,8 +700,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         sb_init(&call_err);
         if (!pi_acp_connect(&ag->acp, ag->model->provider, ag->cwd, ag->mode_name, !ag->require_approve, &call_err)) {
             if (ag->session.msg_count > msg_count_before) {
-                pi_msg_free(&ag->session.messages[ag->session.msg_count - 1]);
-                ag->session.msg_count--;
+                pi_session_rewind(&ag->session, msg_count_before);
             }
             if (err_buf) sb_puts(err_buf, call_err.data);
             if (events && events->on_error) events->on_error(call_err.data, events->userdata);
@@ -692,7 +732,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             ag->mode_name,
             ag->require_approve,
             &acbs,
-            &ag->abort_flag,
+            agent_abort_ptr(ag),
             &turn_text,
             &usage,
             &stop_reason,
@@ -700,6 +740,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         );
         sb_free(&full_prompt);
         if (!aok) {
+            if (turn_text.len == 0 && ag->session.msg_count > msg_count_before) {
+                pi_session_rewind(&ag->session, msg_count_before);
+            }
             if (err_buf) sb_puts(err_buf, call_err.data);
             sb_free(&call_err);
             sb_free(&turn_text);
@@ -727,7 +770,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     for (int turn = 1; turn <= ag->max_turns; turn++) {
         size_t tool_count = 0;
         PiToolDef *tool_defs = pi_agent_build_tools(ag, &tool_count);
-        if (ag->abort_flag) {
+        if (agent_is_aborted(ag)) {
             if (err_buf) sb_puts(err_buf, "aborted");
             ok = false;
             pi_tools_free_defs(tool_defs);
@@ -767,15 +810,14 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             &amsg,
             &usage,
             &stop_reason,
-            &ag->abort_flag,
+            agent_abort_ptr(ag),
             &call_err
         );
         pi_tools_free_defs(tool_defs);
 
         if (!ok) {
             if (turn == 1 && ag->session.msg_count > msg_count_before) {
-                pi_msg_free(&ag->session.messages[ag->session.msg_count - 1]);
-                ag->session.msg_count--;
+                pi_session_rewind(&ag->session, msg_count_before);
             }
             if (err_buf) sb_puts(err_buf, call_err.data);
             if (events && events->on_error) events->on_error(call_err.data, events->userdata);
@@ -796,6 +838,23 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         }
 
         if (n_calls == 0) {
+            /* Drain any steer message queued during the final streaming turn before exiting. */
+            if (!agent_is_aborted(ag) && ag->drain_steer) {
+                char *steer_msg = ag->drain_steer(ag->steer_userdata);
+                if (steer_msg && steer_msg[0]) {
+                    PiMessage sm;
+                    pi_msg_init(&sm, PI_ROLE_USER);
+                    pi_msg_add_text(&sm, steer_msg);
+                    pi_session_append_msg(&ag->session, &sm, NULL);
+                    pi_msg_free(&sm);
+                    free(steer_msg);
+                    sb_free(&turn_text);
+                    free(stop_reason);
+                    pi_msg_free(&amsg);
+                    continue;
+                }
+                free(steer_msg);
+            }
             if (final_text_out) sb_puts(final_text_out, turn_text.data ? turn_text.data : "");
             pi_ext_fire_assistant_done(&ag->ext, turn_text.data ? turn_text.data : "");
             pi_js_ext_fire_assistant_done(&ag->js_ext, turn_text.data ? turn_text.data : "");
@@ -840,7 +899,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                             events->on_tool_start(bk->id, bk->name, bk->args_json, events->userdata);
                         }
                         char *t_block = NULL;
-                        if (!pi_ext_fire_tool_call(&ag->ext, bk->name, bk->args_json, &t_block, &inj[k]) ||
+                        if (agent_is_aborted(ag)) {
+                            blocked_res[k] = pi_strdup("[aborted]");
+                        } else if (!pi_ext_fire_tool_call(&ag->ext, bk->name, bk->args_json, &t_block, &inj[k]) ||
                             !pi_js_ext_fire_tool_call(&ag->js_ext, bk->name, bk->args_json, &t_block, &inj[k])) {
                             blocked_res[k] = t_block ? t_block : pi_strdup("blocked by extension");
                         } else if (!pi_agent_tool_allowed(ag, bk->name)) {
@@ -858,7 +919,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                     }
 
                     if (runnable > 0) {
-                        pi_tool_bash_batch(ag->cwd, jobs, runnable, &ag->abort_flag);
+                        pi_tool_bash_batch(ag->cwd, jobs, runnable, agent_abort_ptr(ag));
                     }
 
                     for (size_t k = 0; k < run_len; k++) {
@@ -914,7 +975,11 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             bool is_err = false;
             char *res = NULL;
 
-            if (!pi_ext_fire_tool_call(&ag->ext, b->name, b->args_json, &t_block, &t_inj) ||
+            if (agent_is_aborted(ag)) {
+                is_err = true;
+                res = pi_strdup("[aborted]");
+                ok = false;
+            } else if (!pi_ext_fire_tool_call(&ag->ext, b->name, b->args_json, &t_block, &t_inj) ||
                 !pi_js_ext_fire_tool_call(&ag->js_ext, b->name, b->args_json, &t_block, &t_inj)) {
                 is_err = true;
                 res = t_block ? t_block : pi_strdup("blocked by extension");
@@ -1033,7 +1098,7 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
             &resp_msg,
             &usage,
             &stop_reason,
-            &ag->abort_flag,
+            agent_abort_ptr(ag),
             &cerr
         );
         pi_msg_free(&req_msg);

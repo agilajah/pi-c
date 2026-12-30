@@ -40,10 +40,10 @@ typedef struct PiMessage {
 } PiMessage;
 
 typedef struct PiUsage {
-    int input_tokens;
-    int output_tokens;
-    int cache_read_tokens;
-    int cache_write_tokens;
+    int64_t input_tokens;
+    int64_t output_tokens;
+    int64_t cache_read_tokens;
+    int64_t cache_write_tokens;
     double cost_usd;
 } PiUsage;
 

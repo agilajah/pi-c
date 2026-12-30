@@ -1044,6 +1044,23 @@ static int thinking_budget(PiThinkingLevel level) {
 
 /* ---------- Request JSON Serializers ---------- */
 
+static bool is_valid_json_obj_str(const char *s) {
+    if (!s || !s[0]) return false;
+    char jerr[128];
+    JsonVal *v = json_parse(s, jerr, sizeof(jerr));
+    bool ok = (v && v->type == JSON_OBJ);
+    json_free(v);
+    return ok;
+}
+
+static void write_valid_json_obj(StrBuf *out, const char *s) {
+    if (is_valid_json_obj_str(s)) {
+        sb_puts(out, s);
+    } else {
+        sb_puts(out, "{}");
+    }
+}
+
 static void build_anthropic_request(
     const PiModelInfo *model,
     const char *system_prompt,
@@ -1127,7 +1144,7 @@ static void build_anthropic_request(
                 sb_puts(out, ",\"name\":");
                 json_write_escaped(out, b->name);
                 sb_puts(out, ",\"input\":");
-                sb_puts(out, (b->args_json && b->args_json[0]) ? b->args_json : "{}");
+                write_valid_json_obj(out, b->args_json);
                 sb_putc(out, '}');
             } else if (b->type == PI_BLOCK_TOOL_RESULT) {
                 sb_puts(out, "{\"type\":\"tool_result\",\"tool_use_id\":");
@@ -1143,6 +1160,10 @@ static void build_anthropic_request(
                 json_write_escaped(out, b->text ? b->text : "");
                 sb_puts(out, "}}");
             }
+        }
+        if (first_b) {
+            /* Prevent rejected empty content:[] on thinking-only messages. */
+            sb_puts(out, "{\"type\":\"text\",\"text\":\" \"}");
         }
         sb_puts(out, "]}");
     }
@@ -1328,7 +1349,7 @@ static void build_google_request(
                 sb_puts(out, "{\"functionCall\":{\"name\":");
                 json_write_escaped(out, b->name);
                 sb_puts(out, ",\"args\":");
-                sb_puts(out, b->args_json && b->args_json[0] ? b->args_json : "{}");
+                write_valid_json_obj(out, b->args_json);
                 sb_puts(out, "}");
                 if (b->thought_sig && b->thought_sig[0]) {
                     sb_puts(out, ",\"thoughtSignature\":");
@@ -1354,6 +1375,9 @@ static void build_google_request(
                 json_write_escaped(out, b->text ? b->text : "");
                 sb_puts(out, "}}");
             }
+        }
+        if (fp) {
+            sb_puts(out, "{\"text\":\" \"}");
         }
         sb_puts(out, "]}");
     }
@@ -1445,7 +1469,7 @@ static void build_bedrock_request(
                 sb_puts(out, ",\"name\":");
                 json_write_escaped(out, b->name ? b->name : "");
                 sb_puts(out, ",\"input\":");
-                sb_puts(out, (b->args_json && b->args_json[0]) ? b->args_json : "{}");
+                write_valid_json_obj(out, b->args_json);
                 sb_puts(out, "}}");
             } else if (b->type == PI_BLOCK_TOOL_RESULT) {
                 sb_puts(out, "{\"toolResult\":{\"toolUseId\":");
@@ -1461,6 +1485,9 @@ static void build_bedrock_request(
                 json_write_escaped(out, b->text ? b->text : "");
                 sb_puts(out, "}}}");
             }
+        }
+        if (first_c) {
+            sb_puts(out, "{\"text\":\" \"}");
         }
         sb_puts(out, "]}");
     }
@@ -1522,8 +1549,8 @@ bool pi_bedrock_parse_response(
     JsonVal *usage = json_obj_get(root, "usage");
     if (usage && usage_out) {
         memset(usage_out, 0, sizeof(*usage_out));
-        usage_out->input_tokens = (int)json_get_num(usage, "inputTokens", 0);
-        usage_out->output_tokens = (int)json_get_num(usage, "outputTokens", 0);
+        usage_out->input_tokens = (int64_t)json_get_num(usage, "inputTokens", 0);
+        usage_out->output_tokens = (int64_t)json_get_num(usage, "outputTokens", 0);
         if (model) {
             usage_out->cost_usd =
                 ((double)usage_out->input_tokens * model->input_cost_per_m +
@@ -1761,9 +1788,9 @@ static void feed_anthropic_sse(PiStreamAccumulator *acc, const char *event, cons
         JsonVal *msg = json_obj_get(root, "message");
         JsonVal *u = json_obj_get(msg, "usage");
         if (u) {
-            acc->usage.input_tokens = (int)json_get_num(u, "input_tokens", acc->usage.input_tokens);
-            acc->usage.cache_read_tokens = (int)json_get_num(u, "cache_read_input_tokens", acc->usage.cache_read_tokens);
-            acc->usage.cache_write_tokens = (int)json_get_num(u, "cache_creation_input_tokens", acc->usage.cache_write_tokens);
+            acc->usage.input_tokens = (int64_t)json_get_num(u, "input_tokens", (double)acc->usage.input_tokens);
+            acc->usage.cache_read_tokens = (int64_t)json_get_num(u, "cache_read_input_tokens", (double)acc->usage.cache_read_tokens);
+            acc->usage.cache_write_tokens = (int64_t)json_get_num(u, "cache_creation_input_tokens", (double)acc->usage.cache_write_tokens);
         }
     } else if (strcmp(type, "content_block_start") == 0) {
         int idx = (int)json_get_num(root, "index", 0);
@@ -1826,7 +1853,7 @@ static void feed_anthropic_sse(PiStreamAccumulator *acc, const char *event, cons
         }
         JsonVal *u = json_obj_get(root, "usage");
         if (u) {
-            acc->usage.output_tokens = (int)json_get_num(u, "output_tokens", acc->usage.output_tokens);
+            acc->usage.output_tokens = (int64_t)json_get_num(u, "output_tokens", (double)acc->usage.output_tokens);
         }
     }
     json_free(root);
@@ -1849,8 +1876,8 @@ static void feed_openai_sse(PiStreamAccumulator *acc, const char *data) {
 
     JsonVal *u = json_obj_get(root, "usage");
     if (u) {
-        acc->usage.input_tokens = (int)json_get_num(u, "prompt_tokens", acc->usage.input_tokens);
-        acc->usage.output_tokens = (int)json_get_num(u, "completion_tokens", acc->usage.output_tokens);
+        acc->usage.input_tokens = (int64_t)json_get_num(u, "prompt_tokens", (double)acc->usage.input_tokens);
+        acc->usage.output_tokens = (int64_t)json_get_num(u, "completion_tokens", (double)acc->usage.output_tokens);
     }
 
     JsonVal *choices = json_obj_get(root, "choices");
@@ -1919,8 +1946,8 @@ static void feed_google_sse(PiStreamAccumulator *acc, const char *data) {
 
     JsonVal *um = json_obj_get(root, "usageMetadata");
     if (um) {
-        acc->usage.input_tokens = (int)json_get_num(um, "promptTokenCount", acc->usage.input_tokens);
-        acc->usage.output_tokens = (int)json_get_num(um, "candidatesTokenCount", acc->usage.output_tokens);
+        acc->usage.input_tokens = (int64_t)json_get_num(um, "promptTokenCount", (double)acc->usage.input_tokens);
+        acc->usage.output_tokens = (int64_t)json_get_num(um, "candidatesTokenCount", (double)acc->usage.output_tokens);
     }
 
     JsonVal *cands = json_obj_get(root, "candidates");
@@ -2049,10 +2076,10 @@ static void feed_openai_responses_sse(PiStreamAccumulator *acc, const char *data
         JsonVal *r = json_obj_get(root, "response");
         JsonVal *u = r ? json_obj_get(r, "usage") : NULL;
         if (u) {
-            acc->usage.input_tokens = (int)json_get_num(u, "input_tokens", 0);
-            acc->usage.output_tokens = (int)json_get_num(u, "output_tokens", 0);
+            acc->usage.input_tokens = (int64_t)json_get_num(u, "input_tokens", 0);
+            acc->usage.output_tokens = (int64_t)json_get_num(u, "output_tokens", 0);
             JsonVal *det = json_obj_get(u, "input_tokens_details");
-            if (det) acc->usage.cache_read_tokens = (int)json_get_num(det, "cached_tokens", 0);
+            if (det) acc->usage.cache_read_tokens = (int64_t)json_get_num(det, "cached_tokens", 0);
         }
         free(acc->stop_reason);
         acc->stop_reason = pi_strdup(acc->tool_count > 0 ? "tool_use" : "stop");
@@ -2081,7 +2108,18 @@ void pi_stream_acc_finalize(PiStreamAccumulator *acc, const PiModelInfo *model) 
         const char *id = (acc->tools[i].id && acc->tools[i].id[0]) ? acc->tools[i].id : fallback_id;
         const char *name = acc->tools[i].name ? acc->tools[i].name : "";
         const char *args = (acc->tools[i].args.data && acc->tools[i].args.len > 0) ? acc->tools[i].args.data : "{}";
-        pi_msg_add_tool_call(&acc->assistant_msg, id, name, args);
+        StrBuf safe_args;
+        sb_init(&safe_args);
+        if (is_valid_json_obj_str(args)) {
+            pi_msg_add_tool_call(&acc->assistant_msg, id, name, args);
+        } else {
+            /* Wrap truncated/invalid tool-call arguments so sessions are never poisoned. */
+            sb_puts(&safe_args, "{\"_invalid_args\":");
+            json_write_escaped(&safe_args, args);
+            sb_putc(&safe_args, '}');
+            pi_msg_add_tool_call(&acc->assistant_msg, id, name, safe_args.data);
+        }
+        sb_free(&safe_args);
         if (acc->tools[i].thought_sig && acc->assistant_msg.block_count > 0) {
             PiContentBlock *blk = &acc->assistant_msg.blocks[acc->assistant_msg.block_count - 1];
             free(blk->thought_sig);

@@ -131,6 +131,8 @@ bool pi_session_create(PiSession *s, const char *model_id) {
     return ok;
 }
 
+static bool write_msg_jsonl_line(PiSession *s, const PiMessage *msg, const PiUsage *usage);
+
 bool pi_session_append_msg(PiSession *s, const PiMessage *msg, const PiUsage *usage) {
     if (!clone_msg_into_session(s, msg)) return false;
     if (usage) {
@@ -141,67 +143,7 @@ bool pi_session_append_msg(PiSession *s, const PiMessage *msg, const PiUsage *us
         s->total_usage.cost_usd += usage->cost_usd;
     }
     if (!s->persistent || !s->path) return true;
-
-    char *eid = pi_rand_id();
-    StrBuf line;
-    sb_init(&line);
-    sb_puts(&line, "{\"type\":\"message\",\"id\":");
-    json_write_escaped(&line, eid);
-    sb_puts(&line, ",\"parent_id\":");
-    if (s->last_entry_id) json_write_escaped(&line, s->last_entry_id);
-    else sb_puts(&line, "null");
-    sb_puts(&line, ",\"role\":");
-    json_write_escaped(&line, pi_role_name(msg->role));
-    sb_puts(&line, ",\"blocks\":[");
-    for (size_t i = 0; i < msg->block_count; i++) {
-        if (i > 0) sb_putc(&line, ',');
-        const PiContentBlock *b = &msg->blocks[i];
-        sb_putc(&line, '{');
-        if (b->type == PI_BLOCK_TEXT) {
-            sb_puts(&line, "\"type\":\"text\",\"text\":");
-            json_write_escaped(&line, b->text);
-        } else if (b->type == PI_BLOCK_THINKING) {
-            sb_puts(&line, "\"type\":\"thinking\",\"text\":");
-            json_write_escaped(&line, b->text);
-        } else if (b->type == PI_BLOCK_TOOL_CALL) {
-            sb_puts(&line, "\"type\":\"tool_call\",\"id\":");
-            json_write_escaped(&line, b->id);
-            sb_puts(&line, ",\"name\":");
-            json_write_escaped(&line, b->name);
-            sb_puts(&line, ",\"args\":");
-            json_write_escaped(&line, b->args_json ? b->args_json : "{}");
-            if (b->thought_sig && b->thought_sig[0]) {
-                sb_puts(&line, ",\"thought_sig\":");
-                json_write_escaped(&line, b->thought_sig);
-            }
-        } else if (b->type == PI_BLOCK_TOOL_RESULT) {
-            sb_puts(&line, "\"type\":\"tool_result\",\"id\":");
-            json_write_escaped(&line, b->id);
-            sb_puts(&line, ",\"name\":");
-            json_write_escaped(&line, b->name);
-            sb_puts(&line, ",\"text\":");
-            json_write_escaped(&line, b->text);
-            if (b->is_error) sb_puts(&line, ",\"is_error\":true");
-        } else if (b->type == PI_BLOCK_IMAGE) {
-            sb_puts(&line, "\"type\":\"image\",\"mime\":");
-            json_write_escaped(&line, b->mime_type ? b->mime_type : "image/png");
-            sb_puts(&line, ",\"name\":");
-            json_write_escaped(&line, b->name ? b->name : "");
-        }
-        sb_putc(&line, '}');
-    }
-    sb_putc(&line, ']');
-    if (usage) {
-        sb_printf(&line, ",\"usage\":{\"input\":%d,\"output\":%d,\"cost\":%.6f}",
-            usage->input_tokens, usage->output_tokens, usage->cost_usd);
-    }
-    sb_putc(&line, '}');
-
-    bool ok = append_jsonl_line(s->path, line.data);
-    sb_free(&line);
-    free(s->last_entry_id);
-    s->last_entry_id = eid;
-    return ok;
+    return write_msg_jsonl_line(s, msg, usage);
 }
 
 bool pi_session_append_compaction(PiSession *s, const char *summary, size_t dropped_count) {
@@ -276,8 +218,15 @@ static bool write_msg_jsonl_line(PiSession *s, const PiMessage *msg, const PiUsa
     }
     sb_putc(&line, ']');
     if (usage) {
-        sb_printf(&line, ",\"usage\":{\"input\":%d,\"output\":%d,\"cost\":%.6f}",
-            usage->input_tokens, usage->output_tokens, usage->cost_usd);
+        sb_printf(&line, ",\"usage\":{\"input\":%lld,\"output\":%lld",
+            (long long)usage->input_tokens, (long long)usage->output_tokens);
+        if (usage->cache_read_tokens > 0) {
+            sb_printf(&line, ",\"cache_read\":%lld", (long long)usage->cache_read_tokens);
+        }
+        if (usage->cache_write_tokens > 0) {
+            sb_printf(&line, ",\"cache_write\":%lld", (long long)usage->cache_write_tokens);
+        }
+        sb_printf(&line, ",\"cost\":%.6f}", usage->cost_usd);
     }
     sb_putc(&line, '}');
 
@@ -433,8 +382,10 @@ static void add_v3_content_blocks(PiMessage *m, JsonVal *content) {
 
 static void add_usage_from_obj(PiSession *s, JsonVal *u) {
     if (!u) return;
-    s->total_usage.input_tokens += (int)json_get_num(u, "input", 0);
-    s->total_usage.output_tokens += (int)json_get_num(u, "output", 0);
+    s->total_usage.input_tokens += (int64_t)json_get_num(u, "input", 0);
+    s->total_usage.output_tokens += (int64_t)json_get_num(u, "output", 0);
+    s->total_usage.cache_read_tokens += (int64_t)json_get_num(u, "cache_read", 0);
+    s->total_usage.cache_write_tokens += (int64_t)json_get_num(u, "cache_write", 0);
     JsonVal *cost = json_obj_get(u, "cost");
     if (cost && cost->type == JSON_OBJ) {
         s->total_usage.cost_usd += json_get_num(cost, "total", 0.0);
@@ -444,14 +395,18 @@ static void add_usage_from_obj(PiSession *s, JsonVal *u) {
 }
 
 bool pi_session_load(PiSession *s, const char *path) {
+    if (!s || !path) return false;
     size_t len = 0;
     char *raw = pi_read_file(path, &len);
     if (!raw) return false;
 
-    pi_session_clear_messages(s);
-    free(s->path);
-    s->path = pi_strdup(path);
-    memset(&s->total_usage, 0, sizeof(s->total_usage));
+    PiSession tmp;
+    pi_session_init(&tmp, s->cwd, s->persistent);
+    free(tmp.session_id);
+    tmp.session_id = s->session_id ? pi_strdup(s->session_id) : NULL;
+    free(tmp.name);
+    tmp.name = NULL;
+    size_t valid_records = 0;
 
     char *p = raw;
     while (*p) {
@@ -465,32 +420,36 @@ bool pi_session_load(PiSession *s, const char *path) {
                 const char *type = json_get_str(obj, "type", "");
                 const char *id = json_get_str(obj, "id", NULL);
                 if (id) {
-                    free(s->last_entry_id);
-                    s->last_entry_id = pi_strdup(id);
+                    free(tmp.last_entry_id);
+                    tmp.last_entry_id = pi_strdup(id);
                 }
                 if (strcmp(type, "header") == 0 || strcmp(type, "session") == 0) {
+                    valid_records++;
                     if (id) {
-                        free(s->session_id);
-                        s->session_id = pi_strdup(id);
+                        free(tmp.session_id);
+                        tmp.session_id = pi_strdup(id);
                     }
                     const char *nm = json_get_str(obj, "name", NULL);
                     if (nm && nm[0]) {
-                        free(s->name);
-                        s->name = pi_strdup(nm);
+                        free(tmp.name);
+                        tmp.name = pi_strdup(nm);
                     }
                 } else if (strcmp(type, "session_info") == 0) {
+                    valid_records++;
                     const char *nm = json_get_str(obj, "name", NULL);
-                    free(s->name);
-                    s->name = (nm && nm[0]) ? pi_strdup(nm) : NULL;
+                    free(tmp.name);
+                    tmp.name = (nm && nm[0]) ? pi_strdup(nm) : NULL;
                 } else if (strcmp(type, "branch") == 0) {
-                    long keep = (long)json_get_num(obj, "keep", (double)s->msg_count);
-                    if (keep >= 0 && (size_t)keep <= s->msg_count) {
-                        for (size_t k = (size_t)keep; k < s->msg_count; k++) pi_msg_free(&s->messages[k]);
-                        s->msg_count = (size_t)keep;
+                    valid_records++;
+                    long keep = (long)json_get_num(obj, "keep", (double)tmp.msg_count);
+                    if (keep >= 0 && (size_t)keep <= tmp.msg_count) {
+                        for (size_t k = (size_t)keep; k < tmp.msg_count; k++) pi_msg_free(&tmp.messages[k]);
+                        tmp.msg_count = (size_t)keep;
                     }
                 } else if (strcmp(type, "compaction") == 0) {
+                    valid_records++;
                     const char *sum = json_get_str(obj, "summary", "");
-                    pi_session_clear_messages(s);
+                    pi_session_clear_messages(&tmp);
                     PiMessage cm;
                     pi_msg_init(&cm, PI_ROLE_USER);
                     StrBuf sb;
@@ -498,12 +457,13 @@ bool pi_session_load(PiSession *s, const char *path) {
                     sb_printf(&sb, "[Previous conversation summary]\n%s", sum);
                     pi_msg_add_text(&cm, sb.data);
                     sb_free(&sb);
-                    if (!move_msg_into_session(s, &cm)) pi_msg_free(&cm);
-                    s->compactions++;
+                    if (!move_msg_into_session(&tmp, &cm)) pi_msg_free(&cm);
+                    tmp.compactions++;
                 } else if (strcmp(type, "message") == 0) {
                     JsonVal *blocks = json_obj_get(obj, "blocks");
                     JsonVal *msg_obj = json_obj_get(obj, "message");
                     if (blocks) {
+                        valid_records++;
                         /* pi-c native v1 JSONL */
                         PiMessage m;
                         pi_msg_init(&m, parse_role(json_get_str(obj, "role", "user")));
@@ -525,9 +485,10 @@ bool pi_session_load(PiSession *s, const char *path) {
                                 json_get_str(b, "id", ""), json_get_str(b, "name", ""), json_get_str(b, "text", ""),
                                 json_get_bool(b, "is_error", false));
                         }
-                        if (!move_msg_into_session(s, &m)) pi_msg_free(&m);
-                        add_usage_from_obj(s, json_obj_get(obj, "usage"));
+                        if (!move_msg_into_session(&tmp, &m)) pi_msg_free(&m);
+                        add_usage_from_obj(&tmp, json_obj_get(obj, "usage"));
                     } else if (msg_obj && msg_obj->type == JSON_OBJ) {
+                        valid_records++;
                         /* Upstream Pi v3 JSONL */
                         const char *role_str = json_get_str(msg_obj, "role", "user");
                         PiMessage m;
@@ -557,8 +518,8 @@ bool pi_session_load(PiSession *s, const char *path) {
                         } else {
                             add_v3_content_blocks(&m, content);
                         }
-                        if (!move_msg_into_session(s, &m)) pi_msg_free(&m);
-                        add_usage_from_obj(s, json_obj_get(msg_obj, "usage"));
+                        if (!move_msg_into_session(&tmp, &m)) pi_msg_free(&m);
+                        add_usage_from_obj(&tmp, json_obj_get(msg_obj, "usage"));
                     }
                 }
                 json_free(obj);
@@ -568,6 +529,16 @@ bool pi_session_load(PiSession *s, const char *path) {
         p = nl + 1;
     }
     free(raw);
+
+    /* Reject files containing zero valid session records so arbitrary files are never adopted/corrupted. */
+    if (valid_records == 0) {
+        pi_session_free(&tmp);
+        return false;
+    }
+
+    pi_session_free(s);
+    *s = tmp;
+    s->path = pi_strdup(path);
     return true;
 }
 

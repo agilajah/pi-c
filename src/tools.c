@@ -64,9 +64,8 @@ char *pi_tool_read(const char *cwd, const char *args_json, bool *is_error) {
         return r;
     }
 
-    size_t len = 0;
-    char *content = pi_read_file(full, &len);
-    if (!content) {
+    FILE *f = fopen(full, "rb");
+    if (!f) {
         char *r = err_str("cannot read file '%s'", full);
         free(full);
         if (is_error) *is_error = true;
@@ -74,39 +73,68 @@ char *pi_tool_read(const char *cwd, const char *args_json, bool *is_error) {
     }
     free(full);
 
-    if (is_binary_buf(content, len)) {
-        free(content);
-        if (is_error) *is_error = true;
-        return pi_strdup("binary file detected; refusing to dump raw bytes");
-    }
-
     StrBuf out;
     sb_init(&out);
     int line_no = 1;
     int shown = 0;
-    size_t i = 0;
     bool truncated = false;
+    bool is_bin = false;
+    bool checked_bin = false;
     const size_t max_bytes = 50 * 1024;
+    size_t bin_probe = 0;
+    StrBuf cur_line;
+    sb_init(&cur_line);
+    char buf[8192];
+    size_t n;
 
-    while (i < len) {
-        size_t start = i;
-        while (i < len && content[i] != '\n') i++;
-        size_t line_len = i - start;
-        if (i < len && content[i] == '\n') i++;
-
-        if (line_no >= offset) {
-            if (shown >= limit || out.len + line_len + 16 > max_bytes) {
-                truncated = true;
-                break;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && !truncated && !is_bin) {
+        if (!checked_bin) {
+            size_t avail = n;
+            if (bin_probe + avail > 4096) avail = 4096 - bin_probe;
+            for (size_t k = 0; k < avail; k++) {
+                if (buf[k] == '\0') { is_bin = true; break; }
             }
+            bin_probe += avail;
+            if (bin_probe >= 4096) checked_bin = true;
+            if (is_bin) break;
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (buf[i] == '\n') {
+                if (line_no >= offset) {
+                    if (shown >= limit || out.len + cur_line.len + 16 > max_bytes) {
+                        truncated = true;
+                        break;
+                    }
+                    sb_printf(&out, "%d: ", line_no);
+                    if (cur_line.len > 0) sb_putn(&out, cur_line.data, cur_line.len);
+                    sb_putc(&out, '\n');
+                    shown++;
+                }
+                sb_reset(&cur_line);
+                line_no++;
+            } else if (line_no >= offset && cur_line.len < max_bytes + 32) {
+                sb_putc(&cur_line, buf[i]);
+            }
+        }
+    }
+    if (!truncated && !is_bin && cur_line.len > 0 && line_no >= offset) {
+        if (shown >= limit || out.len + cur_line.len + 16 > max_bytes) {
+            truncated = true;
+        } else {
             sb_printf(&out, "%d: ", line_no);
-            sb_putn(&out, content + start, line_len);
+            sb_putn(&out, cur_line.data, cur_line.len);
             sb_putc(&out, '\n');
             shown++;
         }
-        line_no++;
     }
-    free(content);
+    sb_free(&cur_line);
+    fclose(f);
+
+    if (is_bin) {
+        sb_free(&out);
+        if (is_error) *is_error = true;
+        return pi_strdup("binary file detected; refusing to dump raw bytes");
+    }
 
     if (truncated) {
         sb_printf(&out, "... (truncated at line %d; pass offset=%d to continue)\n", line_no, line_no);
@@ -306,20 +334,86 @@ char *pi_tool_edit(const char *cwd, const char *args_json, bool *is_error) {
 }
 
 /* ---------- bash ---------- */
-static char *format_bash_output(StrBuf *cap, bool timed_out, bool aborted, int exit_code, int timeout_ms, bool *is_error) {
-    const size_t max_out = 30 * 1024;
+#define BASH_HEAD_CAP 4096
+#define BASH_TAIL_CAP (32 * 1024)
+#define BASH_MAX_OUT (30 * 1024)
+
+typedef struct BashCap {
+    StrBuf head;
+    char tail[BASH_TAIL_CAP];
+    size_t tail_pos;
+    size_t tail_len;
+    size_t total_bytes;
+} BashCap;
+
+static void bash_cap_init(BashCap *c) {
+    sb_init(&c->head);
+    c->tail_pos = 0;
+    c->tail_len = 0;
+    c->total_bytes = 0;
+}
+
+static void bash_cap_append(BashCap *c, const char *data, size_t n) {
+    if (!c || !data || n == 0) return;
+    c->total_bytes += n;
+    if (c->head.len < BASH_HEAD_CAP) {
+        size_t room = BASH_HEAD_CAP - c->head.len;
+        size_t take = n < room ? n : room;
+        sb_putn(&c->head, data, take);
+    }
+    if (n >= BASH_TAIL_CAP) {
+        memcpy(c->tail, data + (n - BASH_TAIL_CAP), BASH_TAIL_CAP);
+        c->tail_pos = 0;
+        c->tail_len = BASH_TAIL_CAP;
+    } else {
+        size_t first = BASH_TAIL_CAP - c->tail_pos;
+        if (first >= n) {
+            memcpy(c->tail + c->tail_pos, data, n);
+            c->tail_pos += n;
+            if (c->tail_pos == BASH_TAIL_CAP) c->tail_pos = 0;
+        } else {
+            memcpy(c->tail + c->tail_pos, data, first);
+            memcpy(c->tail, data + first, n - first);
+            c->tail_pos = n - first;
+        }
+        if (c->tail_len + n > BASH_TAIL_CAP) c->tail_len = BASH_TAIL_CAP;
+        else c->tail_len += n;
+    }
+}
+
+static char *format_bash_output(BashCap *cap, bool timed_out, bool aborted, int exit_code, int timeout_ms, bool *is_error) {
     StrBuf out;
     sb_init(&out);
-    if (cap->len > max_out) {
-        size_t head = 4096;
-        size_t tail = max_out - head;
-        sb_putn(&out, cap->data, head);
-        sb_printf(&out, "\n... (truncated %zu bytes) ...\n", cap->len - max_out);
-        sb_putn(&out, cap->data + cap->len - tail, tail);
-    } else if (cap->len > 0) {
-        sb_putn(&out, cap->data, cap->len);
+    if (cap->total_bytes > BASH_MAX_OUT) {
+        size_t head_len = cap->head.len > BASH_HEAD_CAP ? BASH_HEAD_CAP : cap->head.len;
+        size_t want_tail = BASH_MAX_OUT - head_len;
+        if (want_tail > cap->tail_len) want_tail = cap->tail_len;
+        if (head_len > 0) sb_putn(&out, cap->head.data, head_len);
+        sb_printf(&out, "\n... (truncated %zu bytes) ...\n", cap->total_bytes - (head_len + want_tail));
+        if (want_tail > 0) {
+            size_t start = (cap->tail_pos + BASH_TAIL_CAP - want_tail) % BASH_TAIL_CAP;
+            size_t first = BASH_TAIL_CAP - start;
+            if (first >= want_tail) {
+                sb_putn(&out, cap->tail + start, want_tail);
+            } else {
+                sb_putn(&out, cap->tail + start, first);
+                sb_putn(&out, cap->tail, want_tail - first);
+            }
+        }
+    } else if (cap->total_bytes > 0) {
+        size_t len = cap->tail_len;
+        if (len > 0) {
+            size_t start = (cap->tail_pos + BASH_TAIL_CAP - len) % BASH_TAIL_CAP;
+            size_t first = BASH_TAIL_CAP - start;
+            if (first >= len) {
+                sb_putn(&out, cap->tail + start, len);
+            } else {
+                sb_putn(&out, cap->tail + start, first);
+                sb_putn(&out, cap->tail, len - first);
+            }
+        }
     }
-    sb_free(cap);
+    sb_free(&cap->head);
 
     if (timed_out) {
         sb_printf(&out, "\n[timed out after %d ms]", timeout_ms);
@@ -370,7 +464,7 @@ typedef struct BashProc {
     int timeout_ms;
     bool timed_out;
     bool aborted;
-    StrBuf cap;
+    BashCap cap;
 } BashProc;
 
 #define MAX_CONCURRENT_BASH 16
@@ -408,6 +502,7 @@ static bool spawn_bash_proc(const char *cwd, size_t job_idx, char *cmd, int time
         _exit(127);
     }
 
+    (void)setpgid(pid, pid);
     close(fds[1]);
     fcntl(fds[0], F_SETFL, O_NONBLOCK);
     memset(p, 0, sizeof(*p));
@@ -417,7 +512,7 @@ static bool spawn_bash_proc(const char *cwd, size_t job_idx, char *cmd, int time
     p->t0 = pi_now_ms();
     p->timeout_ms = timeout_ms;
     p->deadline = p->t0 + timeout_ms;
-    sb_init(&p->cap);
+    bash_cap_init(&p->cap);
     return true;
 }
 
@@ -425,7 +520,25 @@ static void finish_bash_proc(BashProc *p, PiBashJob *job) {
     close(p->fd);
     p->fd = -1;
     int wstatus = 0;
-    waitpid(p->pid, &wstatus, 0);
+    if (p->aborted || p->timed_out) {
+        if (kill(-p->pid, SIGKILL) != 0 && errno == ESRCH) {
+            (void)kill(p->pid, SIGKILL);
+        }
+        int64_t wait_end = pi_now_ms() + 1000;
+        pid_t wr = 0;
+        while (pi_now_ms() < wait_end) {
+            wr = waitpid(p->pid, &wstatus, WNOHANG);
+            if (wr != 0) break;
+            struct pollfd pf = { .fd = -1, .events = 0, .revents = 0 };
+            (void)poll(&pf, 0, 20);
+        }
+        if (wr == 0) {
+            (void)kill(p->pid, SIGKILL);
+            (void)waitpid(p->pid, &wstatus, 0);
+        }
+    } else {
+        (void)waitpid(p->pid, &wstatus, 0);
+    }
     int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
     job->is_error = false;
     job->result = format_bash_output(&p->cap, p->timed_out, p->aborted, exit_code, p->timeout_ms, &job->is_error);
@@ -508,18 +621,16 @@ void pi_tool_bash_batch(
         while (i < active_count) {
             bool done = false;
             if (global_abort) {
-                kill(-active[i].pid, SIGKILL);
                 active[i].aborted = true;
                 done = true;
             } else if (now >= active[i].deadline) {
-                kill(-active[i].pid, SIGKILL);
                 active[i].timed_out = true;
                 done = true;
             } else if (pr > 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
                 ssize_t n;
                 bool eof = false;
                 while ((n = read(active[i].fd, buf, sizeof(buf))) > 0) {
-                    sb_putn(&active[i].cap, buf, (size_t)n);
+                    bash_cap_append(&active[i].cap, buf, (size_t)n);
                 }
                 if (n == 0) eof = true;
                 if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) eof = true;
@@ -553,8 +664,10 @@ char *pi_tool_bash(const char *cwd, const char *args_json, volatile sig_atomic_t
 }
 
 /* ---------- grep ---------- */
-static void grep_walk(const char *root, const char *dir, const char *pattern, const char *glob, StrBuf *out, int *matches, int max_matches) {
-    if (*matches >= max_matches) return;
+#define PI_MAX_WALK_DEPTH 32
+
+static void grep_walk(const char *root, const char *dir, const char *pattern, const char *glob, StrBuf *out, int *matches, int max_matches, int depth) {
+    if (*matches >= max_matches || depth >= PI_MAX_WALK_DEPTH) return;
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *ent;
@@ -564,7 +677,7 @@ static void grep_walk(const char *root, const char *dir, const char *pattern, co
         struct stat st;
         if (lstat(full, &st) != 0) { free(full); continue; }
         if (S_ISDIR(st.st_mode)) {
-            grep_walk(root, full, pattern, glob, out, matches, max_matches);
+            grep_walk(root, full, pattern, glob, out, matches, max_matches, depth + 1);
         } else if (S_ISREG(st.st_mode) && st.st_size <= 2 * 1024 * 1024) {
             if (glob && glob[0] && !pi_glob_match(glob, ent->d_name)) {
                 free(full);
@@ -617,7 +730,7 @@ char *pi_tool_grep(const char *cwd, const char *args_json, bool *is_error) {
     StrBuf out;
     sb_init(&out);
     int matches = 0;
-    grep_walk(root, root, pattern, glob, &out, &matches, 200);
+    grep_walk(root, root, pattern, glob, &out, &matches, 200, 0);
     if (matches == 0) sb_puts(&out, "(no matches)");
     else if (matches >= 200) sb_puts(&out, "... (capped at 200 matches)\n");
     free(root);
@@ -626,8 +739,8 @@ char *pi_tool_grep(const char *cwd, const char *args_json, bool *is_error) {
 }
 
 /* ---------- find ---------- */
-static void find_walk(const char *root, const char *dir, const char *pattern, StrBuf *out, int *found, int max_found) {
-    if (*found >= max_found) return;
+static void find_walk(const char *root, const char *dir, const char *pattern, StrBuf *out, int *found, int max_found, int depth) {
+    if (*found >= max_found || depth >= PI_MAX_WALK_DEPTH) return;
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *ent;
@@ -640,7 +753,7 @@ static void find_walk(const char *root, const char *dir, const char *pattern, St
         size_t rl = strlen(root);
         if (pi_starts_with(full, root) && full[rl] == '/') rel = full + rl + 1;
         if (S_ISDIR(st.st_mode)) {
-            find_walk(root, full, pattern, out, found, max_found);
+            find_walk(root, full, pattern, out, found, max_found, depth + 1);
         } else {
             bool match = !pattern || !pattern[0] ||
                          pi_glob_match(pattern, ent->d_name) ||
@@ -667,7 +780,7 @@ char *pi_tool_find(const char *cwd, const char *args_json, bool *is_error) {
     StrBuf out;
     sb_init(&out);
     int found = 0;
-    find_walk(root, root, pattern, &out, &found, 300);
+    find_walk(root, root, pattern, &out, &found, 300, 0);
     if (found == 0) sb_puts(&out, "(no matching files)");
     else if (found >= 300) sb_puts(&out, "... (capped at 300 files)\n");
     free(root);

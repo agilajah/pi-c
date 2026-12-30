@@ -14,6 +14,12 @@
 
 #define PI_MAX_SUBAGENT_DEPTH 3
 #define PI_MAX_PARALLEL_SUBAGENTS 8
+#define PI_SUBAGENT_DEFAULT_TIMEOUT_MS 300000
+#define PI_SUBAGENT_CAP_MAX (512 * 1024)
+
+static bool parent_aborted(const PiAgent *parent) {
+    return parent && (parent->abort_flag || (parent->abort_ptr && *parent->abort_ptr));
+}
 
 void pi_subagent_log_init(PiSubagentLog *log) {
     memset(log, 0, sizeof(*log));
@@ -96,6 +102,15 @@ static char *run_single_subagent(
     child.max_turns = max_turns;
     child.no_mcp = parent->no_mcp;
 
+    /* Inherit safety & control plane from parent agent. */
+    child.require_approve = parent->require_approve;
+    child.ext.ctx.confirm = parent->ext.ctx.confirm;
+    child.ext.ctx.host_ctx = parent->ext.ctx.host_ctx;
+    child.drain_steer = parent->drain_steer;
+    child.steer_userdata = parent->steer_userdata;
+    child.abort_ptr = parent->abort_ptr ? parent->abort_ptr : &parent->abort_flag;
+    child.root_ag = parent->root_ag ? parent->root_ag : parent;
+
     StrBuf out, err;
     sb_init(&out);
     sb_init(&err);
@@ -125,7 +140,48 @@ typedef struct SubProc {
     int fd;
     StrBuf cap;
     int64_t t0;
+    int64_t deadline;
+    bool aborted;
+    bool timed_out;
+    bool truncated;
 } SubProc;
+
+static void kill_and_reap_subproc(pid_t pid) {
+    if (kill(-pid, SIGKILL) != 0 && errno == ESRCH) {
+        (void)kill(pid, SIGKILL);
+    }
+    int wst = 0;
+    int64_t end_ms = pi_now_ms() + 1000;
+    while (pi_now_ms() < end_ms) {
+        if (waitpid(pid, &wst, WNOHANG) != 0) return;
+        struct pollfd p = { .fd = -1, .events = 0, .revents = 0 };
+        (void)poll(&p, 0, 20);
+    }
+    (void)kill(pid, SIGKILL);
+    (void)waitpid(pid, &wst, 0);
+}
+
+static void close_inherited_parent_fds(PiAgent *parent) {
+    if (!parent) return;
+    if (parent->acp.stdin_fd >= 0) { close(parent->acp.stdin_fd); parent->acp.stdin_fd = -1; }
+    if (parent->acp.stdout_fd >= 0) { close(parent->acp.stdout_fd); parent->acp.stdout_fd = -1; }
+    if (parent->acp.stderr_fd >= 0) { close(parent->acp.stderr_fd); parent->acp.stderr_fd = -1; }
+    parent->acp.pid = -1;
+    parent->acp.connected = false;
+    parent->acp.session_ready = false;
+    for (size_t i = 0; i < parent->mcp.server_count; i++) {
+        if (parent->mcp.servers[i].stdin_fd >= 0) {
+            close(parent->mcp.servers[i].stdin_fd);
+            parent->mcp.servers[i].stdin_fd = -1;
+        }
+        if (parent->mcp.servers[i].stdout_fd >= 0) {
+            close(parent->mcp.servers[i].stdout_fd);
+            parent->mcp.servers[i].stdout_fd = -1;
+        }
+        parent->mcp.servers[i].pid = -1;
+        parent->mcp.servers[i].connected = false;
+    }
+}
 
 char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
     if (is_error) *is_error = false;
@@ -145,6 +201,10 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         return pi_strdup(jerr);
     }
 
+    int default_timeout = (int)json_get_num(args, "timeout_ms", PI_SUBAGENT_DEFAULT_TIMEOUT_MS);
+    if (default_timeout < 1000) default_timeout = 1000;
+    if (default_timeout > 600000) default_timeout = 600000;
+
     JsonVal *tasks = json_obj_get(args, "tasks");
     if (tasks && tasks->type == JSON_ARR && json_arr_len(tasks) > 0) {
         size_t n = json_arr_len(tasks);
@@ -154,6 +214,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         char **roles = (char **)calloc(n, sizeof(char *));
         char **models = (char **)calloc(n, sizeof(char *));
         int *turns = (int *)calloc(n, sizeof(int));
+        int *timeouts = (int *)calloc(n, sizeof(int));
         char **results = (char **)calloc(n, sizeof(char *));
         bool *oks = (bool *)calloc(n, sizeof(bool));
         int64_t *elapsed_arr = (int64_t *)calloc(n, sizeof(int64_t));
@@ -163,95 +224,167 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             const char *t = json_get_str(it, "task", "");
             const char *r = json_get_str(it, "role", "worker");
             const char *m = json_get_str(it, "model", NULL);
+            int tm = (int)json_get_num(it, "timeout_ms", default_timeout);
+            if (tm < 1000) tm = 1000;
+            if (tm > 600000) tm = 600000;
             task_strs[i] = pi_strdup(t);
             roles[i] = pi_strdup(r && r[0] ? r : "worker");
             models[i] = m ? pi_strdup(m) : NULL;
             turns[i] = (int)json_get_num(it, "max_turns", 15);
+            timeouts[i] = tm;
         }
         json_free(args);
 
-        SubProc procs[PI_MAX_PARALLEL_SUBAGENTS];
-        size_t active = 0;
-        for (size_t i = 0; i < n; i++) {
-            int fds[2];
-            if (pipe(fds) != 0) {
-                results[i] = pi_strdup("pipe() failed");
-                continue;
-            }
-            fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-            fcntl(fds[1], F_SETFD, FD_CLOEXEC);
-            pid_t pid = fork();
-            if (pid < 0) {
-                close(fds[0]); close(fds[1]);
-                results[i] = pi_strdup("fork() failed");
-                continue;
-            }
-            if (pid == 0) {
-                close(fds[0]);
+        /* When approval gating is active, run tasks sequentially in-process so interactive RPC approvals work safely. */
+        if (parent->require_approve) {
+            for (size_t i = 0; i < n; i++) {
+                if (parent_aborted(parent)) {
+                    oks[i] = false;
+                    results[i] = pi_strdup("[aborted]");
+                    continue;
+                }
+                int64_t t0 = pi_now_ms();
                 bool serr = false;
-                char *sr = run_single_subagent(parent, task_strs[i], roles[i], models[i], turns[i], &serr);
-                unsigned char status_byte = serr ? 1 : 0;
-                ssize_t w0 = write(fds[1], &status_byte, 1);
-                (void)w0;
-                size_t slen = sr ? strlen(sr) : 0;
-                size_t off = 0;
-                while (off < slen) {
-                    ssize_t w = write(fds[1], sr + off, slen - off);
-                    if (w <= 0) break;
-                    off += (size_t)w;
-                }
-                free(sr);
-                close(fds[1]);
-                _exit(0);
+                results[i] = run_single_subagent(parent, task_strs[i], roles[i], models[i], turns[i], &serr);
+                elapsed_arr[i] = pi_now_ms() - t0;
+                oks[i] = !serr;
             }
-            close(fds[1]);
-            fcntl(fds[0], F_SETFL, O_NONBLOCK);
-            procs[active].idx = i;
-            procs[active].pid = pid;
-            procs[active].fd = fds[0];
-            procs[active].t0 = pi_now_ms();
-            sb_init(&procs[active].cap);
-            active++;
-        }
+        } else {
+            SubProc procs[PI_MAX_PARALLEL_SUBAGENTS];
+            size_t active = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (parent_aborted(parent)) {
+                    oks[i] = false;
+                    results[i] = pi_strdup("[aborted]");
+                    continue;
+                }
+                int fds[2];
+                if (pipe(fds) != 0) {
+                    results[i] = pi_strdup("pipe() failed");
+                    continue;
+                }
+                fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+                fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+                pid_t pid = fork();
+                if (pid < 0) {
+                    close(fds[0]); close(fds[1]);
+                    results[i] = pi_strdup("fork() failed");
+                    continue;
+                }
+                if (pid == 0) {
+                    setpgid(0, 0);
+                    close(fds[0]);
+                    /* Detach stdio & parent daemon handles so child cannot corrupt RPC stdout or hold pipes open. */
+                    int devnull = open("/dev/null", O_RDWR);
+                    if (devnull >= 0) {
+                        dup2(devnull, STDIN_FILENO);
+                        dup2(devnull, STDOUT_FILENO);
+                        dup2(devnull, STDERR_FILENO);
+                        if (devnull > STDERR_FILENO) close(devnull);
+                    }
+                    pi_set_poll_tick(NULL, NULL);
+                    close_inherited_parent_fds(parent);
 
-        char buf[4096];
-        while (active > 0) {
-            struct pollfd pfds[PI_MAX_PARALLEL_SUBAGENTS];
-            for (size_t i = 0; i < active; i++) {
-                pfds[i].fd = procs[i].fd;
-                pfds[i].events = POLLIN;
-                pfds[i].revents = 0;
-            }
-            int pr = poll(pfds, (nfds_t)active, 50);
-            if (pr < 0 && errno == EINTR) continue;
-            size_t i = 0;
-            while (i < active) {
-                bool done = false;
-                if (pr > 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
-                    ssize_t r;
-                    while ((r = read(procs[i].fd, buf, sizeof(buf))) > 0) {
-                        sb_putn(&procs[i].cap, buf, (size_t)r);
+                    bool serr = false;
+                    char *sr = run_single_subagent(parent, task_strs[i], roles[i], models[i], turns[i], &serr);
+                    unsigned char status_byte = serr ? 1 : 0;
+                    ssize_t w0 = write(fds[1], &status_byte, 1);
+                    (void)w0;
+                    size_t slen = sr ? strlen(sr) : 0;
+                    if (slen > PI_SUBAGENT_CAP_MAX) slen = PI_SUBAGENT_CAP_MAX;
+                    size_t off = 0;
+                    while (off < slen) {
+                        ssize_t w = write(fds[1], sr + off, slen - off);
+                        if (w <= 0) break;
+                        off += (size_t)w;
                     }
-                    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) done = true;
+                    free(sr);
+                    close(fds[1]);
+                    _exit(0);
                 }
-                if (done) {
-                    close(procs[i].fd);
-                    int wst = 0;
-                    waitpid(procs[i].pid, &wst, 0);
-                    size_t idx = procs[i].idx;
-                    elapsed_arr[idx] = pi_now_ms() - procs[i].t0;
-                    if (procs[i].cap.len > 0) {
-                        oks[idx] = (procs[i].cap.data[0] == 0);
-                        results[idx] = pi_strndup(procs[i].cap.data + 1, procs[i].cap.len - 1);
-                    } else {
-                        oks[idx] = false;
-                        results[idx] = pi_strdup("subagent produced no output");
+                (void)setpgid(pid, pid);
+                close(fds[1]);
+                fcntl(fds[0], F_SETFL, O_NONBLOCK);
+                memset(&procs[active], 0, sizeof(procs[active]));
+                procs[active].idx = i;
+                procs[active].pid = pid;
+                procs[active].fd = fds[0];
+                procs[active].t0 = pi_now_ms();
+                procs[active].deadline = procs[active].t0 + timeouts[i];
+                sb_init(&procs[active].cap);
+                active++;
+            }
+
+            char buf[4096];
+            while (active > 0) {
+                struct pollfd pfds[PI_MAX_PARALLEL_SUBAGENTS];
+                for (size_t i = 0; i < active; i++) {
+                    pfds[i].fd = procs[i].fd;
+                    pfds[i].events = POLLIN;
+                    pfds[i].revents = 0;
+                }
+                int pr = poll(pfds, (nfds_t)active, 50);
+                pi_fire_poll_tick();
+                if (pr < 0 && errno == EINTR) continue;
+                int64_t now = pi_now_ms();
+                bool abort_now = parent_aborted(parent);
+
+                size_t i = 0;
+                while (i < active) {
+                    bool done = false;
+                    if (abort_now) {
+                        procs[i].aborted = true;
+                        done = true;
+                    } else if (now >= procs[i].deadline) {
+                        procs[i].timed_out = true;
+                        done = true;
+                    } else if (pr > 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+                        ssize_t r;
+                        while ((r = read(procs[i].fd, buf, sizeof(buf))) > 0) {
+                            if (procs[i].cap.len < PI_SUBAGENT_CAP_MAX + 1) {
+                                size_t room = (PI_SUBAGENT_CAP_MAX + 1) - procs[i].cap.len;
+                                size_t take = (size_t)r < room ? (size_t)r : room;
+                                sb_putn(&procs[i].cap, buf, take);
+                                if ((size_t)r > take) procs[i].truncated = true;
+                            } else {
+                                procs[i].truncated = true;
+                            }
+                        }
+                        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) done = true;
                     }
-                    sb_free(&procs[i].cap);
-                    active--;
-                    if (i < active) procs[i] = procs[active];
-                } else {
-                    i++;
+                    if (done) {
+                        close(procs[i].fd);
+                        if (procs[i].aborted || procs[i].timed_out) {
+                            kill_and_reap_subproc(procs[i].pid);
+                        } else {
+                            int wst = 0;
+                            waitpid(procs[i].pid, &wst, 0);
+                        }
+                        size_t idx = procs[i].idx;
+                        elapsed_arr[idx] = pi_now_ms() - procs[i].t0;
+                        if (procs[i].aborted) {
+                            oks[idx] = false;
+                            results[idx] = pi_strdup("[aborted]");
+                        } else if (procs[i].timed_out) {
+                            oks[idx] = false;
+                            results[idx] = pi_strdup("[timed out]");
+                        } else if (procs[i].cap.len > 0) {
+                            oks[idx] = (procs[i].cap.data[0] == 0);
+                            StrBuf out;
+                            sb_init(&out);
+                            sb_putn(&out, procs[i].cap.data + 1, procs[i].cap.len - 1);
+                            if (procs[i].truncated) sb_puts(&out, "\n[output truncated]");
+                            results[idx] = sb_take(&out);
+                        } else {
+                            oks[idx] = false;
+                            results[idx] = pi_strdup("subagent produced no output");
+                        }
+                        sb_free(&procs[i].cap);
+                        active--;
+                        if (i < active) procs[i] = procs[active];
+                    } else {
+                        i++;
+                    }
                 }
             }
         }
@@ -269,7 +402,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             free(models[i]);
             free(results[i]);
         }
-        free(task_strs); free(roles); free(models); free(turns);
+        free(task_strs); free(roles); free(models); free(turns); free(timeouts);
         free(results); free(oks); free(elapsed_arr);
         if (any_err && is_error) *is_error = true;
         return sb_take(&merged);

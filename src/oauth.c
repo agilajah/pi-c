@@ -207,22 +207,29 @@ static void url_encode_append(StrBuf *sb, const char *s) {
 static void open_browser(const char *url) {
     if (!url || !url[0]) return;
     pid_t pid = fork();
+    if (pid < 0) return;
     if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
+        pid_t gpid = fork();
+        if (gpid == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
 #ifdef __APPLE__
-        char *argv[] = { (char *)"open", (char *)url, NULL };
-        execvp("open", argv);
+            char *argv[] = { (char *)"open", (char *)url, NULL };
+            execvp("open", argv);
 #else
-        char *argv[] = { (char *)"xdg-open", (char *)url, NULL };
-        execvp("xdg-open", argv);
+            char *argv[] = { (char *)"xdg-open", (char *)url, NULL };
+            execvp("xdg-open", argv);
 #endif
+            _exit(0);
+        }
         _exit(0);
     }
+    int st = 0;
+    (void)waitpid(pid, &st, 0);
 }
 
 static void emit_status(const PiOAuthCallbacks *cbs, const char *msg) {

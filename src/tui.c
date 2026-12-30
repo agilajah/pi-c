@@ -1645,8 +1645,8 @@ static void render_frame(TuiState *ts) {
     int ctx_k = ts->ag->model ? ts->ag->model->context_window / 1000 : 128;
     double pct = (ts->ag->model && ts->ag->model->context_window > 0)
         ? 100.0 * (double)(u->input_tokens + u->output_tokens) / (double)ts->ag->model->context_window : 0.0;
-    sb_printf(&left2, "%s↑%d ↓%d $%.3f %.1f%%/%dk%s",
-        PI_FG_DIM, u->input_tokens, u->output_tokens, u->cost_usd, pct, ctx_k, PI_RST);
+    sb_printf(&left2, "%s↑%lld ↓%lld $%.3f %.1f%%/%dk%s",
+        PI_FG_DIM, (long long)u->input_tokens, (long long)u->output_tokens, u->cost_usd, pct, ctx_k, PI_RST);
 
     StrBuf right2; sb_init(&right2);
     bool has_key = pi_model_has_auth(ts->ag->model, NULL);

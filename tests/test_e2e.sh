@@ -479,4 +479,243 @@ srv.shutdown()
 print("   RPC P0/P1 E2E verified: approvals, parallel bash guard, mid-stream abort, new_session, load_session, get_messages!")
 PY
 
+echo "11) E2E stress tests (SIGPIPE, iterative follow_up, abort mid-batch, steer-on-final-turn, ACP/HTTP idle timeouts, load_session guard)..."
+python3 - "$PI" "$TMP" <<'PY'
+import http.server, json, os, socket, subprocess, sys, tempfile, threading, time
+
+pi_bin, tmp_dir = sys.argv[1], sys.argv[2]
+
+state = {"mode": "fast", "started": threading.Event(), "turns": 0, "steer_seen": False, "last_msgs": []}
+
+class StressHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(n).decode("utf-8"))
+        msgs = req.get("messages", [])
+        state["last_msgs"] = msgs
+        state["turns"] += 1
+        has_tool = any(m.get("role") == "tool" for m in msgs)
+        if any("STEER_FINAL_TOKEN" in str(m.get("content", "")) for m in msgs):
+            state["steer_seen"] = True
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        def send(obj):
+            self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+            self.wfile.flush()
+
+        mode = state["mode"]
+        if mode == "stream_slow":
+            state["started"].set()
+            for i in range(40):
+                try:
+                    send({"choices": [{"delta": {"content": f"chunk{i} "}}]})
+                    time.sleep(0.05)
+                except BrokenPipeError:
+                    return
+            send({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+        elif mode == "abort_batch" and not has_tool:
+            send({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "b1", "function": {"name": "bash", "arguments": json.dumps({"command": "sleep 5"})}},
+                {"index": 1, "id": "w1", "function": {"name": "write", "arguments": json.dumps({"path": "must_not_exist.txt", "content": "BAD"})}}
+            ]}, "finish_reason": "tool_calls"}]})
+        elif mode == "steer_final":
+            state["started"].set()
+            if not state["steer_seen"]:
+                time.sleep(0.35)
+                send({"choices": [{"delta": {"content": "turn1"}, "finish_reason": "stop"}]})
+            else:
+                send({"choices": [{"delta": {"content": "STEER_OK"}, "finish_reason": "stop"}]})
+        else:
+            send({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})
+        try:
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except BrokenPipeError:
+            pass
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StressHandler)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+
+base_env = dict(os.environ, PI_BASE_URL=f"http://127.0.0.1:{port}/v1")
+
+# A) SIGPIPE disconnect: close stdout reader mid-stream -> daemon must NOT die with signal 141 (-13)
+state["mode"] = "stream_slow"
+state["started"].clear()
+p = subprocess.Popen(
+    [pi_bin, "--no-session", "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp_dir, env=base_env, text=True
+)
+_ = p.stdout.readline()  # session event
+p.stdin.write(json.dumps({"id": "sp1", "type": "prompt", "message": "go"}) + "\n")
+p.stdin.flush()
+assert state["started"].wait(timeout=5.0)
+time.sleep(0.1)
+p.stdout.close()
+rc = p.wait(timeout=5.0)
+assert rc == 0, f"expected clean exit (0) on closed stdout pipe, got rc={rc}"
+print("   A) SIGPIPE clean exit verified (rc=0)")
+
+# B) Iterative follow_up flood (300 follow_ups)
+state["mode"] = "fast"
+p = subprocess.Popen(
+    [pi_bin, "--no-session", "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp_dir, env=base_env, text=True
+)
+_ = p.stdout.readline()
+for i in range(150):
+    p.stdin.write(json.dumps({"id": f"f{i}", "type": "follow_up", "message": f"msg {i}"}) + "\n")
+p.stdin.write(json.dumps({"id": "sh", "type": "shutdown"}) + "\n")
+p.stdin.flush()
+end_count = 0
+for line in p.stdout:
+    ev = json.loads(line)
+    if ev.get("type") == "agent_end":
+        end_count += 1
+p.wait(timeout=10.0)
+assert p.returncode == 0 and end_count == 150, f"follow_up flood failed: rc={p.returncode} end_count={end_count}"
+print("   B) Iterative follow_up flood (150) verified")
+
+# C) Abort mid-tool-batch skips subsequent write tool call
+state["mode"] = "abort_batch"
+victim_write = os.path.join(tmp_dir, "must_not_exist.txt")
+if os.path.exists(victim_write):
+    os.unlink(victim_write)
+p = subprocess.Popen(
+    [pi_bin, "--no-session", "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp_dir, env=base_env, text=True
+)
+_ = p.stdout.readline()
+p.stdin.write(json.dumps({"id": "ab1", "type": "prompt", "message": "batch"}) + "\n")
+p.stdin.flush()
+while True:
+    ev = json.loads(p.stdout.readline())
+    if ev.get("type") == "tool_call_start" and ev.get("name") == "bash":
+        break
+time.sleep(0.1)
+p.stdin.write(json.dumps({"id": "abcmd", "type": "abort"}) + "\n")
+p.stdin.flush()
+while True:
+    ev = json.loads(p.stdout.readline())
+    if ev.get("type") == "agent_end":
+        break
+p.stdin.write(json.dumps({"id": "sh", "type": "shutdown"}) + "\n")
+p.stdin.flush()
+p.wait(timeout=5.0)
+assert not os.path.exists(victim_write), "must_not_exist.txt was created after abort!"
+print("   C) Abort mid-tool-batch skipped subsequent write verified")
+
+# D) Steer queued during final no-tool turn is consumed in the same prompt
+state["mode"] = "steer_final"
+state["started"].clear()
+state["steer_seen"] = False
+p = subprocess.Popen(
+    [pi_bin, "--no-session", "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp_dir, env=base_env, text=True
+)
+_ = p.stdout.readline()
+p.stdin.write(json.dumps({"id": "st1", "type": "prompt", "message": "start"}) + "\n")
+p.stdin.flush()
+assert state["started"].wait(timeout=5.0)
+time.sleep(0.05)
+p.stdin.write(json.dumps({"id": "stcmd", "type": "steer", "message": "STEER_FINAL_TOKEN"}) + "\n")
+p.stdin.flush()
+texts = []
+while True:
+    ev = json.loads(p.stdout.readline())
+    if ev.get("type") == "text_delta":
+        texts.append(ev["delta"])
+    if ev.get("type") == "agent_end" and ev.get("request_id") == "st1":
+        break
+p.stdin.write(json.dumps({"id": "sh", "type": "shutdown"}) + "\n")
+p.stdin.flush()
+p.wait(timeout=5.0)
+assert state["steer_seen"] and "STEER_OK" in "".join(texts), f"steer on final turn not consumed: texts={texts}"
+print("   D) Steer on final turn consumed immediately verified")
+
+# E) load_session rejects arbitrary non-session file via RPC
+victim_txt = os.path.join(tmp_dir, "user_notes.txt")
+with open(victim_txt, "w") as f:
+    f.write("my private notes\n")
+p = subprocess.Popen(
+    [pi_bin, "--no-session", "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp_dir, env=base_env, text=True
+)
+_ = p.stdout.readline()
+p.stdin.write(json.dumps({"id": "lsbad", "type": "load_session", "path": victim_txt}) + "\n")
+p.stdin.write(json.dumps({"id": "sh", "type": "shutdown"}) + "\n")
+p.stdin.flush()
+res_ev = None
+for line in p.stdout:
+    ev = json.loads(line)
+    if ev.get("id") == "lsbad":
+        res_ev = ev
+p.wait(timeout=5.0)
+assert res_ev and res_ev["success"] is False, f"expected non-session load failure: {res_ev}"
+print("   E) load_session rejects non-session file verified")
+
+# F) ACP idle timeout recovers cleanly instead of hanging forever
+mock_acp = os.path.join(tmp_dir, "mock_acp_hang.sh")
+with open(mock_acp, "w") as f:
+    f.write('''#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"hang","version":"0"}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"s1"}}), flush=True)
+    elif m == "session/prompt":
+        time.sleep(30)
+''')
+os.chmod(mock_acp, 0o755)
+acp_env = dict(os.environ, PI_AGY_ACP_BIN=mock_acp, PI_ACP_IDLE_TIMEOUT_MS="400")
+t0 = time.time()
+r = subprocess.run(
+    [pi_bin, "--no-session", "--provider", "agy-acp", "--model", "default", "--mode", "json", "hang please"],
+    cwd=tmp_dir, env=acp_env, capture_output=True, text=True, timeout=10
+)
+dt = time.time() - t0
+assert r.returncode != 0 and "idle timeout" in r.stdout and dt < 5.0, f"ACP idle timeout failed: rc={r.returncode} dt={dt:.2f} out={r.stdout}"
+print(f"   F) ACP idle timeout recovered cleanly in {dt:.2f}s")
+
+# G) Native plaintext HTTP idle timeout recovers cleanly instead of hanging forever
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.bind(("127.0.0.1", 0))
+sock.listen(5)
+hang_port = sock.getsockname()[1]
+stop_hang = threading.Event()
+conns = []
+def accept_hang():
+    sock.settimeout(0.2)
+    while not stop_hang.is_set():
+        try:
+            c, _ = sock.accept()
+            conns.append(c)
+        except OSError:
+            pass
+threading.Thread(target=accept_hang, daemon=True).start()
+http_env = dict(os.environ, PI_BASE_URL=f"http://127.0.0.1:{hang_port}/v1", PI_HTTP_IDLE_TIMEOUT_MS="400")
+t0 = time.time()
+r = subprocess.run(
+    [pi_bin, "--no-session", "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--print", "hi"],
+    cwd=tmp_dir, env=http_env, capture_output=True, text=True, timeout=10
+)
+dt = time.time() - t0
+stop_hang.set()
+for c in conns: c.close()
+sock.close()
+assert r.returncode != 0 and "idle timeout" in r.stderr.lower() and dt < 5.0, f"HTTP idle timeout failed: rc={r.returncode} dt={dt:.2f} err={r.stderr}"
+print(f"   G) Native HTTP idle timeout recovered cleanly in {dt:.2f}s (conns={len(conns)})")
+
+srv.shutdown()
+PY
+
 echo "ALL E2E TESTS PASSED!"
