@@ -981,6 +981,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
 
     sb_free(&full_prompt);
     bool ok = true;
+    int goal_nudges = 0;
     for (int turn = 1; turn <= ag->max_turns; turn++) {
         size_t tool_count = 0;
         PiToolDef *tool_defs = pi_agent_build_tools(ag, &tool_count);
@@ -1133,6 +1134,20 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                     continue;
                 }
                 free(steer_msg);
+            }
+            /* Keep working if an explicit --goal is still active and goal_complete wasn't called yet. */
+            if (!agent_is_aborted(ag) && ag->depth == 0 && ag->goal.active &&
+                goal_nudges < 3 && turn < ag->max_turns) {
+                goal_nudges++;
+                PiMessage gm;
+                pi_msg_init(&gm, PI_ROLE_USER);
+                pi_msg_add_text(&gm, "Goal is still active (goal_complete has not been called yet). Continue completing all remaining work for the goal, then call goal_complete when verified.");
+                pi_session_append_msg(&ag->session, &gm, NULL);
+                pi_msg_free(&gm);
+                sb_free(&turn_text);
+                free(stop_reason);
+                pi_msg_free(&amsg);
+                continue;
             }
             if (final_text_out) sb_puts(final_text_out, turn_text.data ? turn_text.data : "");
             pi_js_ext_fire_lifecycle_event(&ag->js_ext, "agent_before_settle", stop_reason ? stop_reason : "stop");

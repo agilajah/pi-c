@@ -15,7 +15,7 @@ typedef struct PiSubagentRecord {
 } PiSubagentRecord;
 
 typedef struct PiSubagentLog {
-    PiSubagentRecord items[32];
+    PiSubagentRecord items[128];
     size_t count;
 } PiSubagentLog;
 

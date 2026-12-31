@@ -3218,6 +3218,33 @@ static void test_fireworks_nexus_and_audit_fixes(void) {
         ASSERT_TRUE(scnt == 4, "slim subagent readonly toolset has 4 tools");
         pi_tools_free_defs(sdefs);
         pi_agent_free(&slim_ro);
+
+        /* Verify 128-subagent batch support (>8 tasks) & 128-entry subagent log */
+        PiAgent b12;
+        pi_agent_init(&b12, dir, ud1, "k", PI_THINK_OFF, false, false);
+        b12.abort_flag = 1;
+        StrBuf tjson; sb_init(&tjson);
+        sb_puts(&tjson, "{\"concurrency\":12,\"tasks\":[");
+        for (int ti = 0; ti < 12; ti++) {
+            if (ti > 0) sb_putc(&tjson, ',');
+            sb_printf(&tjson, "{\"role\":\"r%d\",\"task\":\"t%d\"}", ti + 1, ti + 1);
+        }
+        sb_puts(&tjson, "]}");
+        bool b12_err = false;
+        char *b12_res = pi_subagent_exec(&b12, tjson.data, &b12_err);
+        ASSERT_TRUE(b12_res && strstr(b12_res, "--- subagent #12 (r12) ---") != NULL,
+                    "subagent batch accepts >8 tasks (12 tasks verified)");
+        free(b12_res);
+        sb_free(&tjson);
+        pi_agent_free(&b12);
+
+        PiSubagentLog slog;
+        pi_subagent_log_init(&slog);
+        for (int li = 0; li < 40; li++) {
+            pi_subagent_log_add(&slog, "w", "t", true, 1);
+        }
+        ASSERT_TRUE(slog.count == 40, "subagent log stores >32 records (40 verified)");
+        pi_subagent_log_free(&slog);
     }
 
     /* 2) models.json custom gateway support */

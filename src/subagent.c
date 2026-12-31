@@ -13,10 +13,24 @@
 #include <unistd.h>
 
 #define PI_MAX_SUBAGENT_DEPTH 3
-#define PI_MAX_PARALLEL_SUBAGENTS 8
-#define PI_MAX_CONCURRENT_SUBAGENTS 4
+#define PI_MAX_PARALLEL_SUBAGENTS 128
+#define PI_DEFAULT_CONCURRENT_SUBAGENTS 8
+#define PI_MAX_CONCURRENT_SUBAGENTS 64
 #define PI_SUBAGENT_DEFAULT_TIMEOUT_MS 300000
 #define PI_SUBAGENT_CAP_MAX (512 * 1024)
+#define PI_SUBAGENT_BATCH_CAP_DEFAULT 4096
+
+static size_t resolve_subagent_concurrency(const JsonVal *args) {
+    int c = (int)json_get_num(args, "concurrency", 0);
+    if (c <= 0) {
+        const char *env = getenv("PI_SUBAGENT_CONCURRENCY");
+        if (env && env[0]) c = atoi(env);
+    }
+    if (c <= 0) c = PI_DEFAULT_CONCURRENT_SUBAGENTS;
+    if (c < 1) c = 1;
+    if (c > PI_MAX_CONCURRENT_SUBAGENTS) c = PI_MAX_CONCURRENT_SUBAGENTS;
+    return (size_t)c;
+}
 
 static bool str_has_nonspace(const char *s) {
     if (!s) return false;
@@ -57,11 +71,11 @@ void pi_subagent_log_free(PiSubagentLog *log) {
 
 void pi_subagent_log_add(PiSubagentLog *log, const char *role, const char *task, bool ok, int64_t elapsed_ms) {
     if (!log) return;
-    if (log->count >= 32) {
+    if (log->count >= 128) {
         free(log->items[0].role);
         free(log->items[0].task_preview);
-        memmove(&log->items[0], &log->items[1], 31 * sizeof(PiSubagentRecord));
-        log->count = 31;
+        memmove(&log->items[0], &log->items[1], 127 * sizeof(PiSubagentRecord));
+        log->count = 127;
     }
     PiSubagentRecord *r = &log->items[log->count++];
     r->role = pi_strdup(role && role[0] ? role : "worker");
@@ -186,9 +200,13 @@ static char *run_single_subagent(
     int64_t t0 = pi_now_ms();
     bool ok = pi_agent_prompt(&child, task, NULL, &out, &err);
 
-    /* Retry once on transient first-turn errors (429/5xx/timeout/connection). */
-    if (!ok && !parent_aborted(parent) && child.session.msg_count <= 1 && is_transient_subagent_err(err.data)) {
-        (void)poll(NULL, 0, 400);
+    /* Retry up to 2x with backoff on transient first-turn errors (429/5xx/timeout/connection). */
+    const int backoff_ms[2] = { 400, 1200 };
+    for (int rtry = 0; rtry < 2; rtry++) {
+        if (ok || parent_aborted(parent) || child.session.msg_count > 1 || !is_transient_subagent_err(err.data)) {
+            break;
+        }
+        (void)poll(NULL, 0, backoff_ms[rtry]);
         sb_reset(&out);
         sb_reset(&err);
         ok = pi_agent_prompt(&child, task, NULL, &out, &err);
@@ -301,6 +319,13 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
     if (tasks && tasks->type == JSON_ARR && json_arr_len(tasks) > 0) {
         size_t n = json_arr_len(tasks);
         if (n > PI_MAX_PARALLEL_SUBAGENTS) n = PI_MAX_PARALLEL_SUBAGENTS;
+        size_t max_conc = resolve_subagent_concurrency(args);
+        int req_cap = (int)json_get_num(args, "max_output_chars", 0);
+        size_t per_cap = (req_cap > 0)
+            ? (size_t)req_cap
+            : (n > 8 ? PI_SUBAGENT_BATCH_CAP_DEFAULT : PI_SUBAGENT_CAP_MAX);
+        if (per_cap < 256) per_cap = 256;
+        if (per_cap > PI_SUBAGENT_CAP_MAX) per_cap = PI_SUBAGENT_CAP_MAX;
 
         char **task_strs = (char **)calloc(n, sizeof(char *));
         char **roles = (char **)calloc(n, sizeof(char *));
@@ -354,17 +379,25 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             SubProc procs[PI_MAX_CONCURRENT_SUBAGENTS];
             size_t active = 0;
             size_t next_to_launch = 0;
+            size_t cur_limit = max_conc;
+            size_t ok_streak = 0;
+            int64_t cooldown_until_ms = 0;
             char buf[4096];
 
             while (next_to_launch < n || active > 0) {
-                while (next_to_launch < n && active < PI_MAX_CONCURRENT_SUBAGENTS) {
-                    size_t i = next_to_launch++;
+                while (next_to_launch < n && active < cur_limit) {
                     if (parent_aborted(parent)) {
+                        size_t i = next_to_launch++;
                         oks[i] = false;
                         results[i] = pi_strdup("[aborted]");
                         continue;
                     }
-                    if (active > 0) (void)poll(NULL, 0, 40); /* tiny burst stagger */
+                    if (pi_now_ms() < cooldown_until_ms) {
+                        if (active == 0) (void)poll(NULL, 0, 50);
+                        break;
+                    }
+                    size_t i = next_to_launch++;
+                    if (active > 0) (void)poll(NULL, 0, 15); /* light burst stagger */
                     int fds[2];
                     if (pipe(fds) != 0) {
                         results[i] = pi_strdup("pipe() failed");
@@ -398,7 +431,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         ssize_t w0 = write(fds[1], &status_byte, 1);
                         (void)w0;
                         size_t slen = sr ? strlen(sr) : 0;
-                        if (slen > PI_SUBAGENT_CAP_MAX) slen = PI_SUBAGENT_CAP_MAX;
+                        if (slen > per_cap) slen = per_cap;
                         size_t off = 0;
                         while (off < slen) {
                             ssize_t w = write(fds[1], sr + off, slen - off);
@@ -447,8 +480,8 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     } else if (pr > 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
                         ssize_t r;
                         while ((r = read(procs[i].fd, buf, sizeof(buf))) > 0) {
-                            if (procs[i].cap.len < PI_SUBAGENT_CAP_MAX + 1) {
-                                size_t room = (PI_SUBAGENT_CAP_MAX + 1) - procs[i].cap.len;
+                            if (procs[i].cap.len < per_cap + 1) {
+                                size_t room = (per_cap + 1) - procs[i].cap.len;
                                 size_t take = (size_t)r < room ? (size_t)r : room;
                                 sb_putn(&procs[i].cap, buf, take);
                                 if ((size_t)r > take) procs[i].truncated = true;
@@ -484,6 +517,20 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         } else {
                             oks[idx] = false;
                             results[idx] = pi_strdup("subagent produced no output");
+                        }
+                        /* Adaptive 429 auto-throttle */
+                        if (!oks[idx] && results[idx] &&
+                            (strstr(results[idx], "429") != NULL || pi_icontains(results[idx], "rate limit"))) {
+                            cur_limit = cur_limit / 2;
+                            if (cur_limit < 2) cur_limit = 2;
+                            ok_streak = 0;
+                            cooldown_until_ms = pi_now_ms() + 800;
+                        } else if (oks[idx]) {
+                            ok_streak++;
+                            if (ok_streak >= 4 && cur_limit < max_conc) {
+                                cur_limit++;
+                                ok_streak = 0;
+                            }
                         }
                         sb_free(&procs[i].cap);
                         active--;
