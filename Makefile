@@ -21,12 +21,15 @@ endif
 
 PREFIX ?= $(HOME)/.local
 
-.PHONY: all clean test bench check-clang sync-models install
+.PHONY: all clean test bench check-clang sync-models sync-upstream install
 
 all: pi
 
 sync-models:
 	python3 scripts/sync_models.py --output src/models_catalog.inc
+
+sync-upstream:
+	python3 scripts/sync_upstream.py
 
 src/ext_registry.inc: $(EXT_SRCS) scripts/gen_ext_registry.sh
 	@chmod +x scripts/gen_ext_registry.sh
@@ -59,6 +62,7 @@ bench: pi
 
 install: pi
 	mkdir -p "$(PREFIX)/bin"
+	rm -f "$(PREFIX)/bin/pi-c"
 	cp pi "$(PREFIX)/bin/pi-c"
 	chmod +x "$(PREFIX)/bin/pi-c"
 	@echo "Installed pi-c to $(PREFIX)/bin/pi-c"

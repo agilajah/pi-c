@@ -1041,7 +1041,7 @@ static void test_wave1_parity(void) {
 
         StrBuf inj; sb_init(&inj);
         char *blk = NULL;
-        ASSERT_TRUE(pi_js_ext_fire_before_turn(&jrt, "hello", &blk, &inj), "before_turn allows turn");
+        ASSERT_TRUE(pi_js_ext_fire_before_turn(&jrt, "hello", &blk, &inj, NULL), "before_turn allows turn");
         ASSERT_STREQ(inj.data, "CTX:hello", "before_turn injects context");
 
         sb_reset(&inj);
@@ -2162,6 +2162,184 @@ static void test_audit_hardening(void) {
     }
 }
 
+static char *test_custom_rpc_echo(const char *params_json, void *ud, bool *is_error) {
+    (void)ud;
+    if (is_error) *is_error = false;
+    return pi_strdup(params_json ? params_json : "{}");
+}
+
+static int g_ext_v2_turn_starts = 0;
+static int g_ext_v2_turn_ends = 0;
+static void test_ext_v2_turn_start(PiExtContext *ctx, int turn, void *ud) { (void)ctx; (void)turn; (void)ud; g_ext_v2_turn_starts++; }
+static void test_ext_v2_turn_end(PiExtContext *ctx, int turn, const char *sr, void *ud) { (void)ctx; (void)turn; (void)sr; (void)ud; g_ext_v2_turn_ends++; }
+
+static void test_v3_sessions_and_ext_parity(void) {
+    char tmp[] = "/tmp/pi_v3p_XXXXXX";
+    char *dir = mkdtemp(tmp);
+
+    /* 1) v3 JSONL writer & reload round-trip */
+    {
+        pi_settings_set_session_dir(dir);
+        PiSession s;
+        pi_session_init(&s, dir, true);
+        ASSERT_TRUE(pi_session_create(&s, "claude-haiku-5-5"), "v3 session create");
+        ASSERT_TRUE(pi_session_set_name(&s, "Parity Check"), "v3 set_name");
+        ASSERT_TRUE(pi_session_append_custom(&s, "my_ext", "{\"count\":42}"), "v3 append custom entry");
+
+        PiMessage u; pi_msg_init(&u, PI_ROLE_USER); pi_msg_add_text(&u, "hello v3");
+        ASSERT_TRUE(pi_session_append_msg(&s, &u, NULL), "v3 append user");
+        pi_msg_free(&u);
+
+        PiMessage a; pi_msg_init(&a, PI_ROLE_ASSISTANT);
+        pi_msg_add_thinking(&a, "plan step");
+        pi_msg_add_tool_call(&a, "tc_1", "read", "{\"path\":\"a.txt\"}");
+        PiUsage usage = { .input_tokens = 120, .output_tokens = 30, .cache_read_tokens = 80, .cache_write_tokens = 40, .cost_usd = 0.01 };
+        ASSERT_TRUE(pi_session_append_msg(&s, &a, &usage), "v3 append assistant");
+        pi_msg_free(&a);
+
+        PiMessage t; pi_msg_init(&t, PI_ROLE_TOOL);
+        pi_msg_add_tool_result(&t, "tc_1", "read", "CONTENTS_OK", false);
+        ASSERT_TRUE(pi_session_append_msg(&s, &t, NULL), "v3 append toolResult");
+        pi_msg_free(&t);
+
+        char *spath = pi_strdup(s.path);
+        pi_session_free(&s);
+
+        size_t flen = 0;
+        char *raw = pi_read_file(spath, &flen);
+        ASSERT_TRUE(raw && strstr(raw, "\"type\":\"session\",\"version\":3") != NULL, "v3 header written");
+        ASSERT_TRUE(raw && strstr(raw, "\"parentId\"") != NULL, "v3 camelCase parentId written");
+        ASSERT_TRUE(raw && strstr(raw, "\"type\":\"toolCall\"") != NULL && strstr(raw, "\"arguments\":{\"path\":\"a.txt\"}") != NULL,
+            "v3 toolCall with arguments object written");
+        ASSERT_TRUE(raw && strstr(raw, "\"role\":\"toolResult\",\"toolCallId\":\"tc_1\"") != NULL,
+            "v3 toolResult written");
+        ASSERT_TRUE(raw && strstr(raw, "\"customType\":\"my_ext\"") != NULL, "v3 custom entry written");
+        ASSERT_TRUE(raw && strstr(raw, "\"cacheRead\":80") != NULL && strstr(raw, "\"cacheWrite\":40") != NULL,
+            "v3 cacheRead/cacheWrite usage written");
+        free(raw);
+
+        PiSession s2;
+        pi_session_init(&s2, dir, false);
+        ASSERT_TRUE(pi_session_load(&s2, spath) && s2.msg_count == 3, "v3 round-trip msg count");
+        ASSERT_STREQ(s2.name, "Parity Check", "v3 round-trip session name");
+        ASSERT_TRUE(s2.total_usage.cache_read_tokens == 80 && s2.total_usage.cache_write_tokens == 40,
+            "v3 round-trip cacheRead/cacheWrite usage");
+        ASSERT_STREQ(s2.messages[1].blocks[1].name, "read", "v3 round-trip toolCall name");
+        ASSERT_STREQ(s2.messages[2].blocks[0].text, "CONTENTS_OK", "v3 round-trip toolResult text");
+        pi_session_free(&s2);
+        free(spath);
+        pi_settings_set_session_dir(NULL);
+    }
+
+    /* 2) Upstream-style JS extension (export default function(pi), unsubscribe, 5-arg tool, tool_result rewrite, rpc cmd) */
+    {
+        char *jfile = pi_path_join(dir, "upstream_style.js");
+        const char *js =
+            "export default function (pi) {\n"
+            "  pi.registerTool({\n"
+            "    name: 'up_ro_tool',\n"
+            "    description: 'Readonly upstream tool',\n"
+            "    readonly: true,\n"
+            "    parameters: { type: 'object', properties: { v: { type: 'number' } } },\n"
+            "    execute(toolCallId, params, signal, onUpdate, ctx) {\n"
+            "      return { content: [{ type: 'text', text: 'VAL=' + (params.v * 2) }] };\n"
+            "    }\n"
+            "  });\n"
+            "  pi.registerCommand('upcmd', { description: 'Upstream 2-arg cmd', handler: (args) => 'UP:' + args });\n"
+            "  pi.registerRpcCommand('up_ping', (params, ctx) => ({ ok: true, got: params.x, cwd: ctx.cwd }));\n"
+            "  pi.on('before_agent_start', (ev) => ({ systemPrompt: 'SYS_OVR', message: { content: 'INJ:' + ev.prompt } }));\n"
+            "  const unsub = pi.on('tool_call', (ev) => ({ block: true, reason: 'SHOULD_NOT_FIRE' }));\n"
+            "  unsub();\n"
+            "  pi.on('tool_call', (ev) => ev.input && ev.input.block_me ? { block: true, reason: 'INPUT_BLOCKED' } : { inject: 'OK' });\n"
+            "  pi.on('tool_result', (ev) => ({ content: [{ type: 'text', text: 'REWRITTEN:' + ev.result }] }));\n"
+            "}\n";
+        pi_write_file(jfile, js, strlen(js));
+
+        PiAgent ag;
+        PiModelInfo m = { "openai-compat", "mock", NULL, PI_WIRE_OPENAI, 128000, 4096, false, 0, 0, "http://127.0.0.1:9/v1" };
+        pi_agent_init(&ag, dir, &m, "k", PI_THINK_OFF, false, false);
+        const char *extras[1] = { jfile };
+        pi_agent_load_js_ext(&ag, extras, 1);
+
+        ASSERT_TRUE(pi_js_ext_has_tool(&ag.js_ext, "up_ro_tool"), "JS upstream tool registered");
+        ASSERT_TRUE(pi_js_ext_tool_is_readonly(&ag.js_ext, "up_ro_tool"), "JS tool readonly flag preserved");
+        ASSERT_TRUE(pi_js_ext_has_rpc_command(&ag.js_ext, "up_ping"), "JS registerRpcCommand registered");
+
+        /* --approve skips confirmation for readonly: true JS tool */
+        ag.require_approve = true;
+        ag.ext.ctx.confirm = mock_confirm_fn;
+        g_mock_confirm_calls = 0;
+        g_mock_confirm_allow = false;
+        bool is_err = false;
+        char *tres = pi_agent_exec_tool(&ag, "up_ro_tool", "{\"v\":21}", &is_err);
+        ASSERT_TRUE(!is_err && g_mock_confirm_calls == 0 && strcmp(tres, "VAL=42") == 0,
+            "JS 5-arg readonly tool executes without confirm and unpacks content[]");
+        free(tres);
+
+        /* before_agent_start overrides systemPrompt and injects message.content */
+        StrBuf inj; sb_init(&inj);
+        char *blk = NULL;
+        char *sys_ovr = NULL;
+        ASSERT_TRUE(pi_js_ext_fire_before_turn(&ag.js_ext, "hi", &blk, &inj, &sys_ovr), "before_agent_start runs");
+        ASSERT_STREQ(sys_ovr, "SYS_OVR", "before_agent_start sets systemPrompt");
+        ASSERT_STREQ(inj.data, "INJ:hi", "before_agent_start injects message.content");
+        free(sys_ovr);
+
+        /* Unsubscribed hook did not fire; event.input works */
+        sb_reset(&inj);
+        ASSERT_TRUE(!pi_js_ext_fire_tool_call(&ag.js_ext, "read", "{\"block_me\":true}", &blk, &inj),
+            "tool_call reads event.input");
+        ASSERT_STREQ(blk, "INPUT_BLOCKED", "tool_call block reason from event.input handler");
+        free(blk); blk = NULL;
+        sb_reset(&inj);
+        ASSERT_TRUE(pi_js_ext_fire_tool_call(&ag.js_ext, "read", "{}", &blk, &inj),
+            "unsubscribed blocking hook does not fire");
+        sb_free(&inj);
+
+        /* tool_result rewriting */
+        char *rew = pi_strdup("RAW");
+        bool rerr = false;
+        pi_js_ext_fire_tool_result(&ag.js_ext, "read", &rew, &rerr);
+        ASSERT_STREQ(rew, "REWRITTEN:RAW", "tool_result rewrites result via content[]");
+        free(rew);
+
+        /* 2-arg registerCommand */
+        bool found = false, cerr = false;
+        char *cres = pi_js_ext_run_command(&ag.js_ext, "upcmd", "yo", &found, &cerr);
+        ASSERT_TRUE(found && !cerr && strcmp(cres, "UP:yo") == 0, "JS 2-arg registerCommand works");
+        free(cres);
+
+        /* registerRpcCommand */
+        char *rpcr = pi_js_ext_exec_rpc_command(&ag.js_ext, "up_ping", "{\"x\":99}", &cerr);
+        ASSERT_TRUE(!cerr && strstr(rpcr, "\"got\":99") != NULL && strstr(rpcr, "\"ok\":true") != NULL,
+            "JS registerRpcCommand executes with params and ctx");
+        free(rpcr);
+
+        pi_agent_free(&ag);
+        free(jfile);
+    }
+
+    /* 3) C Extension API v2: register_rpc_command, is_readonly, lifecycle hooks */
+    {
+        PiExtRuntime rt;
+        pi_ext_runtime_init(&rt, dir, false);
+        PiExtRpcCommand rc = { "c_echo", "Echo JSON", test_custom_rpc_echo, NULL };
+        PiExtHooks hk = { 0 };
+        hk.on_turn_start = test_ext_v2_turn_start;
+        hk.on_turn_end = test_ext_v2_turn_end;
+        rt.rpc_commands[rt.rpc_command_count++] = rc;
+        rt.hooks[rt.hook_count++] = hk;
+        ASSERT_TRUE(pi_ext_find_rpc_command(&rt, "c_echo") != NULL, "C ext v2 RPC command lookup");
+        g_ext_v2_turn_starts = 0; g_ext_v2_turn_ends = 0;
+        pi_ext_fire_turn_start(&rt, 1);
+        pi_ext_fire_turn_end(&rt, 1, "stop");
+        ASSERT_TRUE(g_ext_v2_turn_starts == 1 && g_ext_v2_turn_ends == 1, "C ext v2 turn hooks fire");
+        pi_ext_runtime_free(&rt);
+    }
+
+    char rmcmd[512]; snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir); (void)system(rmcmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -2181,6 +2359,7 @@ int main(void) {
     test_multiprovider_upstream_parity();
     test_dogfood_bugfixes_and_rpc();
     test_audit_hardening();
+    test_v3_sessions_and_ext_parity();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

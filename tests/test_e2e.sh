@@ -718,4 +718,116 @@ print(f"   G) Native HTTP idle timeout recovered cleanly in {dt:.2f}s (conns={le
 srv.shutdown()
 PY
 
+echo "12) E2E upstream pi v3 session conformance & JS plugin RPC command..."
+python3 - "$PI" "$TMP" <<'PY'
+import http.server, json, os, shutil, subprocess, sys, threading
+
+pi_bin, tmp_dir = sys.argv[1], sys.argv[2]
+sess_dir = os.path.join(tmp_dir, "v3_sessions")
+os.makedirs(sess_dir, exist_ok=True)
+with open(os.path.join(tmp_dir, "note.txt"), "w") as f:
+    f.write("V3_CONF_OK\n")
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(n).decode("utf-8"))
+        msgs = req.get("messages", [])
+        has_tool = any(m.get("role") == "tool" for m in msgs)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        def send(obj):
+            self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+            self.wfile.flush()
+        if not has_tool:
+            send({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_v3", "function": {"name": "read", "arguments": "{\"path\":\"note.txt\"}"}}]}, "finish_reason": "tool_calls"}]})
+        else:
+            tool_out = next(m["content"] for m in reversed(msgs) if m.get("role") == "tool")
+            send({"choices": [{"delta": {"content": "FINAL:" + tool_out.strip()}, "finish_reason": "stop"}]})
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+# Write an upstream-style export default JS plugin
+ext_path = os.path.join(tmp_dir, "plug.js")
+with open(ext_path, "w") as f:
+    f.write('''export default function (pi) {
+  pi.registerRpcCommand("my_plugin_ping", (params, ctx) => {
+    pi.appendEntry("plug_meta", { x: params.x });
+    return { pong: params.x * 3, cwd: ctx.cwd };
+  });
+  pi.on("tool_result", (ev) => ({
+    content: [{ type: "text", text: "PLUGIN:" + ev.result.trim() }]
+  }));
+}
+''')
+
+env = dict(os.environ, PI_BASE_URL=f"http://127.0.0.1:{port}/v1")
+p = subprocess.Popen(
+    [pi_bin, "--session-dir", sess_dir, "-e", ext_path, "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp_dir, env=env, text=True
+)
+_ = p.stdout.readline()  # session event
+cmds = [
+    {"id": "p1", "type": "prompt", "message": "read note.txt"},
+    {"id": "nm", "type": "set_name", "name": "Upstream Test"},
+    {"id": "r1", "type": "my_plugin_ping", "x": 7},
+    {"id": "gs", "type": "get_state"},
+    {"id": "sh", "type": "shutdown"},
+]
+for c in cmds:
+    p.stdin.write(json.dumps(c) + "\n")
+p.stdin.flush()
+evs = [json.loads(line) for line in p.stdout if line.strip()]
+p.wait(timeout=5)
+assert p.returncode == 0
+
+texts = "".join(e.get("delta", "") for e in evs if e.get("type") == "text_delta")
+assert "PLUGIN:" in texts and "V3_CONF_OK" in texts, f"tool_result plugin rewrite missing: {texts!r}"
+
+rpc_ev = next(e for e in evs if e.get("id") == "r1")
+assert rpc_ev["success"] is True and rpc_ev["data"]["pong"] == 21, f"custom JS RPC cmd failed: {rpc_ev}"
+
+gs_ev = next(e for e in evs if e.get("id") == "gs")
+sess_path = gs_ev["data"]["session_path"]
+assert sess_path and os.path.exists(sess_path)
+print("   JS plugin RPC command & tool_result rewrite E2E verified!")
+
+# Cross-check generated session file with real installed upstream @earendil-works/pi if available
+pi_bin_up = shutil.which("pi")
+if pi_bin_up:
+    real_cli = os.path.realpath(pi_bin_up)
+    sm_js = os.path.normpath(os.path.join(os.path.dirname(real_cli), "../core/session-manager.js"))
+    if os.path.exists(sm_js):
+        chk = subprocess.run(
+            ["node", "--input-type=module", "-e", f'''
+import fs from "node:fs";
+import {{ parseSessionEntries, buildSessionContext }} from {json.dumps(sm_js)};
+const raw = fs.readFileSync({json.dumps(sess_path)}, "utf8");
+const entries = parseSessionEntries(raw);
+const hdr = entries.find(e => e.type === "session");
+if (!hdr || hdr.version !== 3) throw new Error("missing v3 header");
+const ctx = buildSessionContext(entries.filter(e => e.type !== "session"));
+if (ctx.messages.length < 3) throw new Error("too few messages: " + ctx.messages.length);
+const hasCustom = entries.some(e => e.type === "custom" && e.customType === "plug_meta");
+if (!hasCustom) throw new Error("missing custom entry from pi.appendEntry");
+console.log("UPSTREAM_PI_CONFORMANCE_OK msgs=" + ctx.messages.length + " entries=" + entries.length);
+'''],
+            capture_output=True, text=True, timeout=10
+        )
+        assert chk.returncode == 0 and "UPSTREAM_PI_CONFORMANCE_OK" in chk.stdout, f"upstream pi rejected session: {chk.stdout} {chk.stderr}"
+        print("   " + chk.stdout.strip())
+    else:
+        print("   (upstream session-manager.js not found; skipped node cross-check)")
+else:
+    print("   (upstream pi not on PATH; skipped node cross-check)")
+
+srv.shutdown()
+PY
+
 echo "ALL E2E TESTS PASSED!"

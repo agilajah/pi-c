@@ -58,6 +58,14 @@ static int api_register_command(PiExtApi *api, const PiExtCommand *cmd) {
     return 0;
 }
 
+static int api_register_rpc_command(PiExtApi *api, const PiExtRpcCommand *cmd) {
+    PiExtRuntime *rt = (PiExtRuntime *)api->runtime;
+    if (!cmd || !cmd->name || !cmd->execute) return -1;
+    if (rt->rpc_command_count >= 64) return -1;
+    rt->rpc_commands[rt->rpc_command_count++] = *cmd;
+    return 0;
+}
+
 static int api_register_hooks(PiExtApi *api, const PiExtHooks *hooks) {
     PiExtRuntime *rt = (PiExtRuntime *)api->runtime;
     if (!hooks || rt->hook_count >= 64) return -1;
@@ -91,6 +99,7 @@ void pi_ext_load_all(PiExtRuntime *rt) {
     api.set_metadata = api_set_metadata;
     api.register_tool = api_register_tool;
     api.register_command = api_register_command;
+    api.register_rpc_command = api_register_rpc_command;
     api.register_hooks = api_register_hooks;
     api.runtime = rt;
     api.current_ext_idx = -1;
@@ -104,6 +113,38 @@ void pi_ext_fire_session_start(PiExtRuntime *rt) {
     for (size_t i = 0; i < rt->hook_count; i++) {
         if (rt->hooks[i].on_session_start) {
             rt->hooks[i].on_session_start(&rt->ctx, rt->hooks[i].userdata);
+        }
+    }
+}
+
+void pi_ext_fire_session_shutdown(PiExtRuntime *rt) {
+    for (size_t i = 0; i < rt->hook_count; i++) {
+        if (rt->hooks[i].on_session_shutdown) {
+            rt->hooks[i].on_session_shutdown(&rt->ctx, rt->hooks[i].userdata);
+        }
+    }
+}
+
+void pi_ext_fire_agent_start(PiExtRuntime *rt, const char *prompt) {
+    for (size_t i = 0; i < rt->hook_count; i++) {
+        if (rt->hooks[i].on_agent_start) {
+            rt->hooks[i].on_agent_start(&rt->ctx, prompt, rt->hooks[i].userdata);
+        }
+    }
+}
+
+void pi_ext_fire_turn_start(PiExtRuntime *rt, int turn) {
+    for (size_t i = 0; i < rt->hook_count; i++) {
+        if (rt->hooks[i].on_turn_start) {
+            rt->hooks[i].on_turn_start(&rt->ctx, turn, rt->hooks[i].userdata);
+        }
+    }
+}
+
+void pi_ext_fire_turn_end(PiExtRuntime *rt, int turn, const char *stop_reason) {
+    for (size_t i = 0; i < rt->hook_count; i++) {
+        if (rt->hooks[i].on_turn_end) {
+            rt->hooks[i].on_turn_end(&rt->ctx, turn, stop_reason, rt->hooks[i].userdata);
         }
     }
 }
@@ -172,4 +213,24 @@ const PiExtCommand *pi_ext_find_command(const PiExtRuntime *rt, const char *name
         }
     }
     return NULL;
+}
+
+const PiExtRpcCommand *pi_ext_find_rpc_command(const PiExtRuntime *rt, const char *name) {
+    if (!rt || !name) return NULL;
+    for (size_t i = 0; i < rt->rpc_command_count; i++) {
+        if (rt->rpc_commands[i].name && strcmp(rt->rpc_commands[i].name, name) == 0) {
+            return &rt->rpc_commands[i];
+        }
+    }
+    return NULL;
+}
+
+bool pi_ext_tool_is_readonly(const PiExtRuntime *rt, const char *name) {
+    if (!rt || !name) return false;
+    for (size_t i = 0; i < rt->tool_count; i++) {
+        if (rt->tools[i].name && strcmp(rt->tools[i].name, name) == 0) {
+            return rt->tools[i].is_readonly;
+        }
+    }
+    return false;
 }

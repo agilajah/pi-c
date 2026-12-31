@@ -509,6 +509,17 @@ void pi_js_ext_init(PiJsExtRuntime *jrt) {
     memset(jrt, 0, sizeof(*jrt));
 }
 
+void pi_js_ext_set_host(PiJsExtRuntime *jrt, const PiJsExtHost *host) {
+    if (!jrt) return;
+    if (host) {
+        jrt->host = *host;
+        jrt->has_host = true;
+    } else {
+        memset(&jrt->host, 0, sizeof(jrt->host));
+        jrt->has_host = false;
+    }
+}
+
 void pi_js_ext_free(PiJsExtRuntime *jrt) {
     if (!jrt) return;
     JSContext *ctx = (JSContext *)jrt->ctx;
@@ -543,9 +554,32 @@ void pi_js_ext_free(PiJsExtRuntime *jrt) {
         }
     }
     free(jrt->commands);
+    for (size_t i = 0; i < jrt->rpc_cmd_count; i++) {
+        free(jrt->rpc_commands[i].name);
+        free(jrt->rpc_commands[i].description);
+        if (ctx && jrt->rpc_commands[i].js_fn_opaque) {
+            JSValue *fn = (JSValue *)jrt->rpc_commands[i].js_fn_opaque;
+            JS_FreeValue(ctx, *fn);
+            free(fn);
+        }
+    }
+    free(jrt->rpc_commands);
     if (ctx) JS_FreeContext(ctx);
     if (rt) JS_FreeRuntime(rt);
     memset(jrt, 0, sizeof(*jrt));
+}
+
+static JSValue build_js_ext_ctx(JSContext *ctx, PiJsExtRuntime *jrt) {
+    JSValue c = JS_NewObject(ctx);
+    const char *cwd = (jrt && jrt->has_host && jrt->host.get_cwd) ? jrt->host.get_cwd(jrt->host.userdata) : "";
+    const char *model = (jrt && jrt->has_host && jrt->host.get_model) ? jrt->host.get_model(jrt->host.userdata) : "";
+    const char *prov = (jrt && jrt->has_host && jrt->host.get_provider) ? jrt->host.get_provider(jrt->host.userdata) : "";
+    const char *sid = (jrt && jrt->has_host && jrt->host.get_session_id) ? jrt->host.get_session_id(jrt->host.userdata) : "";
+    JS_SetPropertyStr(ctx, c, "cwd", JS_NewString(ctx, cwd ? cwd : ""));
+    JS_SetPropertyStr(ctx, c, "model", JS_NewString(ctx, model ? model : ""));
+    JS_SetPropertyStr(ctx, c, "provider", JS_NewString(ctx, prov ? prov : ""));
+    JS_SetPropertyStr(ctx, c, "sessionId", JS_NewString(ctx, sid ? sid : ""));
+    return c;
 }
 
 static JSValue js_ext_register_tool(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -556,11 +590,12 @@ static JSValue js_ext_register_tool(JSContext *ctx, JSValueConst this_val, int a
     JSValue jname = JS_GetPropertyStr(ctx, argv[0], "name");
     JSValue jdesc = JS_GetPropertyStr(ctx, argv[0], "description");
     JSValue jparams = JS_GetPropertyStr(ctx, argv[0], "parameters");
+    JSValue jro = JS_GetPropertyStr(ctx, argv[0], "readonly");
     JSValue jexec = JS_GetPropertyStr(ctx, argv[0], "execute");
 
     if (!JS_IsString(jname) || !JS_IsFunction(ctx, jexec)) {
         JS_FreeValue(ctx, jname); JS_FreeValue(ctx, jdesc);
-        JS_FreeValue(ctx, jparams); JS_FreeValue(ctx, jexec);
+        JS_FreeValue(ctx, jparams); JS_FreeValue(ctx, jro); JS_FreeValue(ctx, jexec);
         return JS_ThrowTypeError(ctx, "registerTool requires string name and execute function");
     }
 
@@ -569,7 +604,7 @@ static JSValue js_ext_register_tool(JSContext *ctx, JSValueConst this_val, int a
         PiJsToolEntry *nt = (PiJsToolEntry *)realloc(jrt->tools, ncap * sizeof(PiJsToolEntry));
         if (!nt) {
             JS_FreeValue(ctx, jname); JS_FreeValue(ctx, jdesc);
-            JS_FreeValue(ctx, jparams); JS_FreeValue(ctx, jexec);
+            JS_FreeValue(ctx, jparams); JS_FreeValue(ctx, jro); JS_FreeValue(ctx, jexec);
             return JS_EXCEPTION;
         }
         jrt->tools = nt;
@@ -579,9 +614,8 @@ static JSValue js_ext_register_tool(JSContext *ctx, JSValueConst this_val, int a
     PiJsToolEntry *ent = &jrt->tools[jrt->tool_count++];
     ent->name = js_val_to_cstr(ctx, jname);
     ent->description = JS_IsString(jdesc) ? js_val_to_cstr(ctx, jdesc) : pi_strdup("JS extension tool");
-    if (JS_IsObject(jparams)) {
-        ent->params_schema = js_val_to_cstr(ctx, jparams);
-    } else if (JS_IsString(jparams)) {
+    ent->is_readonly = (JS_ToBool(ctx, jro) == 1);
+    if (JS_IsObject(jparams) || JS_IsString(jparams)) {
         ent->params_schema = js_val_to_cstr(ctx, jparams);
     } else {
         ent->params_schema = pi_strdup("{\"type\":\"object\",\"properties\":{}}");
@@ -591,7 +625,17 @@ static JSValue js_ext_register_tool(JSContext *ctx, JSValueConst this_val, int a
     ent->js_fn_opaque = fn_box;
 
     JS_FreeValue(ctx, jname); JS_FreeValue(ctx, jdesc);
-    JS_FreeValue(ctx, jparams); JS_FreeValue(ctx, jexec);
+    JS_FreeValue(ctx, jparams); JS_FreeValue(ctx, jro); JS_FreeValue(ctx, jexec);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ext_unsub_hook(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)argc; (void)argv; (void)magic;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    int32_t idx = -1;
+    if (jrt && JS_ToInt32(ctx, &idx, func_data[0]) == 0 && idx >= 0 && (size_t)idx < jrt->hook_count) {
+        jrt->hooks[idx].active = false;
+    }
     return JS_UNDEFINED;
 }
 
@@ -606,24 +650,52 @@ static JSValue js_ext_on(JSContext *ctx, JSValueConst this_val, int argc, JSValu
         jrt->hooks = nh;
         jrt->hook_cap = ncap;
     }
-    PiJsHookEntry *he = &jrt->hooks[jrt->hook_count++];
+    size_t idx = jrt->hook_count++;
+    PiJsHookEntry *he = &jrt->hooks[idx];
     he->event = js_val_to_cstr(ctx, argv[0]);
+    he->active = true;
     JSValue *fn_box = (JSValue *)malloc(sizeof(JSValue));
     *fn_box = JS_DupValue(ctx, argv[1]);
     he->js_fn_opaque = fn_box;
-    return JS_UNDEFINED;
+
+    JSValue idx_val = JS_NewInt32(ctx, (int32_t)idx);
+    JSValue unsub = JS_NewCFunctionData(ctx, js_ext_unsub_hook, 0, 0, 1, &idx_val);
+    JS_FreeValue(ctx, idx_val);
+    return unsub;
 }
 
 static JSValue js_ext_register_command(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
-    if (!jrt || argc < 1 || !JS_IsObject(argv[0])) return JS_UNDEFINED;
-    JSValue jname = JS_GetPropertyStr(ctx, argv[0], "name");
-    JSValue jdesc = JS_GetPropertyStr(ctx, argv[0], "description");
-    JSValue jexec = JS_GetPropertyStr(ctx, argv[0], "execute");
+    if (!jrt || argc < 1) return JS_UNDEFINED;
+
+    JSValue jname = JS_UNDEFINED;
+    JSValue jdesc = JS_UNDEFINED;
+    JSValue jexec = JS_UNDEFINED;
+
+    if (argc >= 2 && JS_IsString(argv[0]) && JS_IsObject(argv[1])) {
+        /* Upstream 2-arg form: pi.registerCommand("name", { description, handler }) */
+        jname = JS_DupValue(ctx, argv[0]);
+        jdesc = JS_GetPropertyStr(ctx, argv[1], "description");
+        jexec = JS_GetPropertyStr(ctx, argv[1], "handler");
+        if (!JS_IsFunction(ctx, jexec)) {
+            JS_FreeValue(ctx, jexec);
+            jexec = JS_GetPropertyStr(ctx, argv[1], "execute");
+        }
+    } else if (JS_IsObject(argv[0])) {
+        /* Legacy 1-arg form: pi.registerCommand({ name, description, execute }) */
+        jname = JS_GetPropertyStr(ctx, argv[0], "name");
+        jdesc = JS_GetPropertyStr(ctx, argv[0], "description");
+        jexec = JS_GetPropertyStr(ctx, argv[0], "execute");
+        if (!JS_IsFunction(ctx, jexec)) {
+            JS_FreeValue(ctx, jexec);
+            jexec = JS_GetPropertyStr(ctx, argv[0], "handler");
+        }
+    }
+
     if (!JS_IsString(jname) || !JS_IsFunction(ctx, jexec)) {
         JS_FreeValue(ctx, jname); JS_FreeValue(ctx, jdesc); JS_FreeValue(ctx, jexec);
-        return JS_ThrowTypeError(ctx, "registerCommand requires string name and execute function");
+        return JS_ThrowTypeError(ctx, "registerCommand requires string name and handler/execute function");
     }
     if (jrt->cmd_count == jrt->cmd_cap) {
         size_t ncap = jrt->cmd_cap ? jrt->cmd_cap * 2 : 8;
@@ -645,6 +717,133 @@ static JSValue js_ext_register_command(JSContext *ctx, JSValueConst this_val, in
     return JS_UNDEFINED;
 }
 
+static JSValue js_ext_register_rpc_command(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || argc < 1) return JS_UNDEFINED;
+
+    JSValue jname = JS_UNDEFINED;
+    JSValue jdesc = JS_UNDEFINED;
+    JSValue jexec = JS_UNDEFINED;
+
+    if (argc >= 2 && JS_IsString(argv[0]) && JS_IsFunction(ctx, argv[1])) {
+        jname = JS_DupValue(ctx, argv[0]);
+        jexec = JS_DupValue(ctx, argv[1]);
+    } else if (argc >= 2 && JS_IsString(argv[0]) && JS_IsObject(argv[1])) {
+        jname = JS_DupValue(ctx, argv[0]);
+        jdesc = JS_GetPropertyStr(ctx, argv[1], "description");
+        jexec = JS_GetPropertyStr(ctx, argv[1], "handler");
+        if (!JS_IsFunction(ctx, jexec)) {
+            JS_FreeValue(ctx, jexec);
+            jexec = JS_GetPropertyStr(ctx, argv[1], "execute");
+        }
+    } else if (JS_IsObject(argv[0])) {
+        jname = JS_GetPropertyStr(ctx, argv[0], "name");
+        jdesc = JS_GetPropertyStr(ctx, argv[0], "description");
+        jexec = JS_GetPropertyStr(ctx, argv[0], "execute");
+        if (!JS_IsFunction(ctx, jexec)) {
+            JS_FreeValue(ctx, jexec);
+            jexec = JS_GetPropertyStr(ctx, argv[0], "handler");
+        }
+    }
+
+    if (!JS_IsString(jname) || !JS_IsFunction(ctx, jexec)) {
+        JS_FreeValue(ctx, jname); JS_FreeValue(ctx, jdesc); JS_FreeValue(ctx, jexec);
+        return JS_ThrowTypeError(ctx, "registerRpcCommand requires string name and function handler");
+    }
+    if (jrt->rpc_cmd_count == jrt->rpc_cmd_cap) {
+        size_t ncap = jrt->rpc_cmd_cap ? jrt->rpc_cmd_cap * 2 : 8;
+        PiJsRpcCmdEntry *nr = (PiJsRpcCmdEntry *)realloc(jrt->rpc_commands, ncap * sizeof(PiJsRpcCmdEntry));
+        if (!nr) {
+            JS_FreeValue(ctx, jname); JS_FreeValue(ctx, jdesc); JS_FreeValue(ctx, jexec);
+            return JS_EXCEPTION;
+        }
+        jrt->rpc_commands = nr;
+        jrt->rpc_cmd_cap = ncap;
+    }
+    PiJsRpcCmdEntry *re = &jrt->rpc_commands[jrt->rpc_cmd_count++];
+    re->name = js_val_to_cstr(ctx, jname);
+    re->description = JS_IsString(jdesc) ? js_val_to_cstr(ctx, jdesc) : pi_strdup("JS RPC command");
+    JSValue *fn_box = (JSValue *)malloc(sizeof(JSValue));
+    *fn_box = JS_DupValue(ctx, jexec);
+    re->js_fn_opaque = fn_box;
+    JS_FreeValue(ctx, jname); JS_FreeValue(ctx, jdesc); JS_FreeValue(ctx, jexec);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ext_append_entry(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || argc < 1 || !JS_IsString(argv[0])) return JS_FALSE;
+    if (!jrt->has_host || !jrt->host.append_custom_entry) return JS_FALSE;
+    char *ctype = js_val_to_cstr(ctx, argv[0]);
+    char *data_json = NULL;
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        JSValue jstr = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
+        if (!JS_IsException(jstr) && JS_IsString(jstr)) {
+            data_json = js_val_to_cstr(ctx, jstr);
+        } else if (JS_IsException(jstr)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+        JS_FreeValue(ctx, jstr);
+    }
+    bool ok = jrt->host.append_custom_entry(ctype, data_json ? data_json : "null", jrt->host.userdata);
+    free(ctype);
+    free(data_json);
+    return JS_NewBool(ctx, ok ? 1 : 0);
+}
+
+static JSValue js_ext_set_session_name(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || argc < 1 || !JS_IsString(argv[0])) return JS_UNDEFINED;
+    if (jrt->has_host && jrt->host.set_session_name) {
+        char *nm = js_val_to_cstr(ctx, argv[0]);
+        jrt->host.set_session_name(nm, jrt->host.userdata);
+        free(nm);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ext_get_session_name(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || !jrt->has_host || !jrt->host.get_session_name) return JS_UNDEFINED;
+    const char *nm = jrt->host.get_session_name(jrt->host.userdata);
+    return (nm && nm[0]) ? JS_NewString(ctx, nm) : JS_UNDEFINED;
+}
+
+static JSValue js_ext_get_thinking(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || !jrt->has_host || !jrt->host.get_thinking) return JS_NewString(ctx, "off");
+    const char *lvl = jrt->host.get_thinking(jrt->host.userdata);
+    return JS_NewString(ctx, lvl ? lvl : "off");
+}
+
+static JSValue js_ext_set_thinking(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || argc < 1 || !JS_IsString(argv[0])) return JS_FALSE;
+    if (!jrt->has_host || !jrt->host.set_thinking) return JS_FALSE;
+    char *lvl = js_val_to_cstr(ctx, argv[0]);
+    bool ok = jrt->host.set_thinking(lvl, jrt->host.userdata);
+    free(lvl);
+    return JS_NewBool(ctx, ok ? 1 : 0);
+}
+
+static JSValue js_ext_notify(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || argc < 1 || !jrt->has_host || !jrt->host.notify) return JS_UNDEFINED;
+    char *level = (argc >= 2) ? js_val_to_cstr(ctx, argv[0]) : pi_strdup("info");
+    char *msg = (argc >= 2) ? js_val_to_cstr(ctx, argv[1]) : js_val_to_cstr(ctx, argv[0]);
+    jrt->host.notify(level, msg, jrt->host.userdata);
+    free(level);
+    free(msg);
+    return JS_UNDEFINED;
+}
+
 static bool ensure_js_ext_vm(PiJsExtRuntime *jrt) {
     if (jrt->rt && jrt->ctx) return true;
     JSRuntime *rt = JS_NewRuntime();
@@ -656,15 +855,60 @@ static bool ensure_js_ext_vm(PiJsExtRuntime *jrt) {
 
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue pi_obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, pi_obj, "version", JS_NewString(ctx, "0.1.0"));
     JS_SetPropertyStr(ctx, pi_obj, "registerTool", JS_NewCFunction(ctx, js_ext_register_tool, "registerTool", 1));
-    JS_SetPropertyStr(ctx, pi_obj, "registerCommand", JS_NewCFunction(ctx, js_ext_register_command, "registerCommand", 1));
+    JS_SetPropertyStr(ctx, pi_obj, "registerCommand", JS_NewCFunction(ctx, js_ext_register_command, "registerCommand", 2));
+    JS_SetPropertyStr(ctx, pi_obj, "registerRpcCommand", JS_NewCFunction(ctx, js_ext_register_rpc_command, "registerRpcCommand", 2));
     JS_SetPropertyStr(ctx, pi_obj, "on", JS_NewCFunction(ctx, js_ext_on, "on", 2));
+    JS_SetPropertyStr(ctx, pi_obj, "appendEntry", JS_NewCFunction(ctx, js_ext_append_entry, "appendEntry", 2));
+    JS_SetPropertyStr(ctx, pi_obj, "setSessionName", JS_NewCFunction(ctx, js_ext_set_session_name, "setSessionName", 1));
+    JS_SetPropertyStr(ctx, pi_obj, "getSessionName", JS_NewCFunction(ctx, js_ext_get_session_name, "getSessionName", 0));
+    JS_SetPropertyStr(ctx, pi_obj, "getThinkingLevel", JS_NewCFunction(ctx, js_ext_get_thinking, "getThinkingLevel", 0));
+    JS_SetPropertyStr(ctx, pi_obj, "setThinkingLevel", JS_NewCFunction(ctx, js_ext_set_thinking, "setThinkingLevel", 1));
+    JS_SetPropertyStr(ctx, pi_obj, "notify", JS_NewCFunction(ctx, js_ext_notify, "notify", 2));
     JS_SetPropertyStr(ctx, global, "pi", pi_obj);
     JS_FreeValue(ctx, global);
 
     jrt->rt = rt;
     jrt->ctx = ctx;
     return true;
+}
+
+/* Rewrite leading/statement-start `export default ` so upstream factory extensions run in QuickJS script wrapper. */
+static char *wrap_js_extension_source(const char *src, size_t len) {
+    StrBuf rewritten;
+    sb_init(&rewritten);
+    bool at_stmt_start = true;
+    for (size_t i = 0; i < len; ) {
+        if (at_stmt_start) {
+            if (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') {
+                sb_putc(&rewritten, src[i++]);
+                continue;
+            }
+            if (len - i >= 15 && strncmp(src + i, "export default ", 15) == 0) {
+                sb_puts(&rewritten, "module.exports = ");
+                i += 15;
+                at_stmt_start = false;
+                continue;
+            }
+            if (len - i >= 2 && src[i] == '/' && src[i + 1] == '/') {
+                while (i < len && src[i] != '\n') sb_putc(&rewritten, src[i++]);
+                continue;
+            }
+        }
+        char c = src[i++];
+        sb_putc(&rewritten, c);
+        if (c == '\n' || c == ';') at_stmt_start = true;
+        else if (c != ' ' && c != '\t' && c != '\r') at_stmt_start = false;
+    }
+
+    StrBuf out;
+    sb_init(&out);
+    sb_puts(&out, "(function(module, exports, pi){\n");
+    sb_putn(&out, rewritten.data ? rewritten.data : "", rewritten.len);
+    sb_puts(&out, "\n})");
+    sb_free(&rewritten);
+    return sb_take(&out);
 }
 
 static void collect_js_dir(const char *dir, char ***files, size_t *count, size_t *cap) {
@@ -707,9 +951,12 @@ void pi_js_ext_load_dirs_ex(
 
     if (!no_extensions) {
         char *home = pi_home_dir();
-        char *gdir = pi_path_join(home, ".pi/js-extensions");
-        collect_js_dir(gdir, &files, &count, &cap);
-        free(gdir);
+        char *gdir1 = pi_path_join(home, ".pi/agent/extensions");
+        char *gdir2 = pi_path_join(home, ".pi/js-extensions");
+        collect_js_dir(gdir1, &files, &count, &cap);
+        collect_js_dir(gdir2, &files, &count, &cap);
+        free(gdir1);
+        free(gdir2);
         free(home);
 
         size_t pn = 0;
@@ -725,9 +972,12 @@ void pi_js_ext_load_dirs_ex(
         pi_packages_free_dirs(pdirs, pn);
 
         if (cwd && cwd[0]) {
-            char *ldir = pi_path_join(cwd, ".pi/js-extensions");
-            collect_js_dir(ldir, &files, &count, &cap);
-            free(ldir);
+            char *ldir1 = pi_path_join(cwd, ".pi/extensions");
+            char *ldir2 = pi_path_join(cwd, ".pi/js-extensions");
+            collect_js_dir(ldir1, &files, &count, &cap);
+            collect_js_dir(ldir2, &files, &count, &cap);
+            free(ldir1);
+            free(ldir2);
         }
     }
 
@@ -756,23 +1006,55 @@ void pi_js_ext_load_dirs_ex(
     }
 
     JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue pi_obj = JS_GetPropertyStr(ctx, global, "pi");
+    JS_FreeValue(ctx, global);
+
     for (size_t i = 0; i < count; i++) {
         size_t len = 0;
         char *src = pi_read_file(files[i], &len);
         if (src) {
-            JSValue v = JS_Eval(ctx, src, len, files[i], JS_EVAL_TYPE_GLOBAL);
-            if (JS_IsException(v)) {
+            char *wrapped = wrap_js_extension_source(src, len);
+            free(src);
+            JSValue factory = JS_Eval(ctx, wrapped, strlen(wrapped), files[i], JS_EVAL_TYPE_GLOBAL);
+            free(wrapped);
+            if (JS_IsException(factory)) {
                 char *e = format_exception(ctx);
                 fprintf(stderr, "js-ext %s: %s\n", files[i], e);
                 free(e);
-            } else {
-                jrt->loaded_files++;
+            } else if (JS_IsFunction(ctx, factory)) {
+                JSValue mod = JS_NewObject(ctx);
+                JSValue exps = JS_NewObject(ctx);
+                JS_SetPropertyStr(ctx, mod, "exports", JS_DupValue(ctx, exps));
+                JSValue argv_f[3] = { mod, exps, pi_obj };
+                JSValue call_res = JS_Call(ctx, factory, JS_UNDEFINED, 3, argv_f);
+                if (JS_IsException(call_res)) {
+                    char *e = format_exception(ctx);
+                    fprintf(stderr, "js-ext %s: %s\n", files[i], e);
+                    free(e);
+                } else {
+                    JSValue exported = JS_GetPropertyStr(ctx, mod, "exports");
+                    if (JS_IsFunction(ctx, exported)) {
+                        JSValue init_res = JS_Call(ctx, exported, JS_UNDEFINED, 1, &pi_obj);
+                        if (JS_IsException(init_res)) {
+                            char *e = format_exception(ctx);
+                            fprintf(stderr, "js-ext %s init: %s\n", files[i], e);
+                            free(e);
+                        }
+                        JS_FreeValue(ctx, init_res);
+                    }
+                    JS_FreeValue(ctx, exported);
+                    jrt->loaded_files++;
+                }
+                JS_FreeValue(ctx, call_res);
+                JS_FreeValue(ctx, exps);
+                JS_FreeValue(ctx, mod);
             }
-            JS_FreeValue(ctx, v);
-            free(src);
+            JS_FreeValue(ctx, factory);
         }
         free(files[i]);
     }
+    JS_FreeValue(ctx, pi_obj);
     free(files);
 }
 
@@ -782,6 +1064,96 @@ bool pi_js_ext_has_tool(const PiJsExtRuntime *jrt, const char *tool_name) {
         if (jrt->tools[i].name && strcmp(jrt->tools[i].name, tool_name) == 0) return true;
     }
     return false;
+}
+
+bool pi_js_ext_tool_is_readonly(const PiJsExtRuntime *jrt, const char *tool_name) {
+    if (!jrt || !tool_name) return false;
+    for (size_t i = 0; i < jrt->tool_count; i++) {
+        if (jrt->tools[i].name && strcmp(jrt->tools[i].name, tool_name) == 0) {
+            return jrt->tools[i].is_readonly;
+        }
+    }
+    return false;
+}
+
+bool pi_js_ext_has_rpc_command(const PiJsExtRuntime *jrt, const char *name) {
+    if (!jrt || !name) return false;
+    for (size_t i = 0; i < jrt->rpc_cmd_count; i++) {
+        if (jrt->rpc_commands[i].name && strcmp(jrt->rpc_commands[i].name, name) == 0) return true;
+    }
+    return false;
+}
+
+static char *extract_tool_content_result(JSContext *ctx, JSValue res, bool *is_error) {
+    if (JS_IsObject(res)) {
+        JSValue jerr = JS_GetPropertyStr(ctx, res, "isError");
+        if (JS_ToBool(ctx, jerr) == 1 && is_error) *is_error = true;
+        JS_FreeValue(ctx, jerr);
+
+        JSValue jcontent = JS_GetPropertyStr(ctx, res, "content");
+        if (JS_IsArray(jcontent)) {
+            JSValue jlen = JS_GetPropertyStr(ctx, jcontent, "length");
+            int64_t len = 0;
+            JS_ToInt64(ctx, &len, jlen);
+            JS_FreeValue(ctx, jlen);
+            StrBuf sb;
+            sb_init(&sb);
+            for (int64_t k = 0; k < len; k++) {
+                JSValue item = JS_GetPropertyUint32(ctx, jcontent, (uint32_t)k);
+                JSValue txt = JS_GetPropertyStr(ctx, item, "text");
+                if (JS_IsString(txt)) {
+                    char *s = js_val_to_cstr(ctx, txt);
+                    if (sb.len > 0) sb_putc(&sb, '\n');
+                    sb_puts(&sb, s);
+                    free(s);
+                }
+                JS_FreeValue(ctx, txt);
+                JS_FreeValue(ctx, item);
+            }
+            JS_FreeValue(ctx, jcontent);
+            if (sb.len > 0) return sb_take(&sb);
+            sb_free(&sb);
+        } else {
+            JS_FreeValue(ctx, jcontent);
+        }
+    }
+    return js_val_to_cstr(ctx, res);
+}
+
+char *pi_js_ext_exec_rpc_command(PiJsExtRuntime *jrt, const char *name, const char *params_json, bool *is_error) {
+    if (is_error) *is_error = false;
+    if (!jrt || !jrt->ctx || !name) {
+        if (is_error) *is_error = true;
+        return pi_strdup("JS extension runtime unavailable");
+    }
+    for (size_t i = 0; i < jrt->rpc_cmd_count; i++) {
+        if (jrt->rpc_commands[i].name && strcmp(jrt->rpc_commands[i].name, name) == 0) {
+            JSContext *ctx = (JSContext *)jrt->ctx;
+            JSValue *fn = (JSValue *)jrt->rpc_commands[i].js_fn_opaque;
+            const char *pj = (params_json && params_json[0]) ? params_json : "{}";
+            JSValue arg = JS_ParseJSON(ctx, pj, strlen(pj), "<rpc>");
+            if (JS_IsException(arg)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                arg = JS_NewObject(ctx);
+            }
+            JSValue ectx = build_js_ext_ctx(ctx, jrt);
+            JSValue argv_c[2] = { arg, ectx };
+            JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 2, argv_c);
+            JS_FreeValue(ctx, arg);
+            JS_FreeValue(ctx, ectx);
+            if (JS_IsException(res)) {
+                if (is_error) *is_error = true;
+                char *e = format_exception(ctx);
+                JS_FreeValue(ctx, res);
+                return e;
+            }
+            char *out = JS_IsUndefined(res) ? pi_strdup("null") : js_val_to_cstr(ctx, res);
+            JS_FreeValue(ctx, res);
+            return out;
+        }
+    }
+    if (is_error) *is_error = true;
+    return pi_strdup("unknown JS RPC command");
 }
 
 char *pi_js_ext_exec_tool(
@@ -805,7 +1177,24 @@ char *pi_js_ext_exec_tool(
                 JS_FreeValue(ctx, JS_GetException(ctx));
                 arg = JS_NewObject(ctx);
             }
-            JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 1, &arg);
+            JSValue jlen = JS_GetPropertyStr(ctx, *fn, "length");
+            int32_t arity = 1;
+            JS_ToInt32(ctx, &arity, jlen);
+            JS_FreeValue(ctx, jlen);
+
+            JSValue res;
+            if (arity >= 2) {
+                /* Upstream signature: execute(toolCallId, params, signal, onUpdate, ctx) */
+                char *cid = pi_rand_id();
+                JSValue ectx = build_js_ext_ctx(ctx, jrt);
+                JSValue argv5[5] = { JS_NewString(ctx, cid), arg, JS_NULL, JS_NULL, ectx };
+                free(cid);
+                res = JS_Call(ctx, *fn, JS_UNDEFINED, 5, argv5);
+                JS_FreeValue(ctx, argv5[0]);
+                JS_FreeValue(ctx, ectx);
+            } else {
+                res = JS_Call(ctx, *fn, JS_UNDEFINED, 1, &arg);
+            }
             JS_FreeValue(ctx, arg);
             if (JS_IsException(res)) {
                 if (is_error) *is_error = true;
@@ -813,7 +1202,7 @@ char *pi_js_ext_exec_tool(
                 JS_FreeValue(ctx, res);
                 return e;
             }
-            char *out = js_val_to_cstr(ctx, res);
+            char *out = extract_tool_content_result(ctx, res, is_error);
             JS_FreeValue(ctx, res);
             return out;
         }
@@ -822,7 +1211,7 @@ char *pi_js_ext_exec_tool(
     return pi_strdup("unknown JS extension tool");
 }
 
-static bool apply_hook_result(JSContext *ctx, JSValue res, char **block_reason_out, StrBuf *inject_out) {
+static bool apply_hook_result(JSContext *ctx, JSValue res, char **block_reason_out, StrBuf *inject_out, char **sys_override_out) {
     if (JS_IsException(res)) {
         char *e = format_exception(ctx);
         fprintf(stderr, "js-ext hook error: %s\n", e);
@@ -843,6 +1232,30 @@ static bool apply_hook_result(JSContext *ctx, JSValue res, char **block_reason_o
         free(s);
     }
     JS_FreeValue(ctx, jinj);
+
+    /* Upstream before_agent_start support: { systemPrompt, message: { content } } */
+    JSValue jsys = JS_GetPropertyStr(ctx, res, "systemPrompt");
+    if (JS_IsString(jsys) && sys_override_out) {
+        free(*sys_override_out);
+        *sys_override_out = js_val_to_cstr(ctx, jsys);
+    }
+    JS_FreeValue(ctx, jsys);
+
+    JSValue jmsg = JS_GetPropertyStr(ctx, res, "message");
+    if (JS_IsObject(jmsg) && inject_out) {
+        JSValue jc = JS_GetPropertyStr(ctx, jmsg, "content");
+        if (JS_IsString(jc)) {
+            char *s = js_val_to_cstr(ctx, jc);
+            if (s && s[0]) {
+                if (inject_out->len > 0) sb_putc(inject_out, '\n');
+                sb_puts(inject_out, s);
+            }
+            free(s);
+        }
+        JS_FreeValue(ctx, jc);
+    }
+    JS_FreeValue(ctx, jmsg);
+
     if (blocked) {
         JSValue jrsn = JS_GetPropertyStr(ctx, res, "reason");
         if (block_reason_out) {
@@ -854,29 +1267,109 @@ static bool apply_hook_result(JSContext *ctx, JSValue res, char **block_reason_o
     return true;
 }
 
-bool pi_js_ext_fire_before_turn(PiJsExtRuntime *jrt, const char *prompt, char **block_reason_out, StrBuf *inject_out) {
+static void fire_simple_event(PiJsExtRuntime *jrt, const char *event_name, JSValue ev) {
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ectx = build_js_ext_ctx(ctx, jrt);
+    for (size_t i = 0; i < jrt->hook_count; i++) {
+        if (!jrt->hooks[i].active || !jrt->hooks[i].event) continue;
+        if (strcmp(jrt->hooks[i].event, event_name) != 0) continue;
+        JSValue *fn = (JSValue *)jrt->hooks[i].js_fn_opaque;
+        JSValue argv2[2] = { ev, ectx };
+        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 2, argv2);
+        if (JS_IsException(res)) {
+            char *e = format_exception(ctx);
+            fprintf(stderr, "js-ext %s error: %s\n", event_name, e);
+            free(e);
+        }
+        JS_FreeValue(ctx, res);
+    }
+    JS_FreeValue(ctx, ectx);
+}
+
+void pi_js_ext_fire_session_start(PiJsExtRuntime *jrt) {
+    if (!jrt || !jrt->ctx || jrt->hook_count == 0) return;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "session_start"));
+    fire_simple_event(jrt, "session_start", ev);
+    JS_FreeValue(ctx, ev);
+}
+
+void pi_js_ext_fire_session_shutdown(PiJsExtRuntime *jrt) {
+    if (!jrt || !jrt->ctx || jrt->hook_count == 0) return;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "session_shutdown"));
+    fire_simple_event(jrt, "session_shutdown", ev);
+    JS_FreeValue(ctx, ev);
+}
+
+void pi_js_ext_fire_agent_start(PiJsExtRuntime *jrt, const char *prompt) {
+    if (!jrt || !jrt->ctx || jrt->hook_count == 0) return;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "agent_start"));
+    JS_SetPropertyStr(ctx, ev, "prompt", JS_NewString(ctx, prompt ? prompt : ""));
+    fire_simple_event(jrt, "agent_start", ev);
+    JS_FreeValue(ctx, ev);
+}
+
+void pi_js_ext_fire_turn_start(PiJsExtRuntime *jrt, int turn) {
+    if (!jrt || !jrt->ctx || jrt->hook_count == 0) return;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "turn_start"));
+    JS_SetPropertyStr(ctx, ev, "turnIndex", JS_NewInt32(ctx, turn));
+    fire_simple_event(jrt, "turn_start", ev);
+    JS_FreeValue(ctx, ev);
+}
+
+void pi_js_ext_fire_turn_end(PiJsExtRuntime *jrt, int turn, const char *stop_reason) {
+    if (!jrt || !jrt->ctx || jrt->hook_count == 0) return;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "turn_end"));
+    JS_SetPropertyStr(ctx, ev, "turnIndex", JS_NewInt32(ctx, turn));
+    JS_SetPropertyStr(ctx, ev, "stopReason", JS_NewString(ctx, stop_reason ? stop_reason : "stop"));
+    fire_simple_event(jrt, "turn_end", ev);
+    JS_FreeValue(ctx, ev);
+}
+
+bool pi_js_ext_fire_before_turn(PiJsExtRuntime *jrt, const char *prompt, char **block_reason_out, StrBuf *inject_out, char **sys_override_out) {
     if (!jrt || !jrt->ctx || jrt->hook_count == 0) return true;
     JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ectx = build_js_ext_ctx(ctx, jrt);
     for (size_t i = 0; i < jrt->hook_count; i++) {
-        if (!jrt->hooks[i].event || strcmp(jrt->hooks[i].event, "before_turn") != 0) continue;
+        if (!jrt->hooks[i].active || !jrt->hooks[i].event) continue;
+        bool is_bas = (strcmp(jrt->hooks[i].event, "before_agent_start") == 0);
+        bool is_bt = (strcmp(jrt->hooks[i].event, "before_turn") == 0);
+        if (!is_bas && !is_bt) continue;
         JSValue ev = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, jrt->hooks[i].event));
         JS_SetPropertyStr(ctx, ev, "prompt", JS_NewString(ctx, prompt ? prompt : ""));
         JSValue *fn = (JSValue *)jrt->hooks[i].js_fn_opaque;
-        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 1, &ev);
+        JSValue argv2[2] = { ev, ectx };
+        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 2, argv2);
         JS_FreeValue(ctx, ev);
-        bool keep = apply_hook_result(ctx, res, block_reason_out, inject_out);
+        bool keep = apply_hook_result(ctx, res, block_reason_out, inject_out, sys_override_out);
         JS_FreeValue(ctx, res);
-        if (!keep) return false;
+        if (!keep) {
+            JS_FreeValue(ctx, ectx);
+            return false;
+        }
     }
+    JS_FreeValue(ctx, ectx);
     return true;
 }
 
 bool pi_js_ext_fire_tool_call(PiJsExtRuntime *jrt, const char *tool_name, const char *args_json, char **block_reason_out, StrBuf *inject_out) {
     if (!jrt || !jrt->ctx || jrt->hook_count == 0) return true;
     JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ectx = build_js_ext_ctx(ctx, jrt);
     for (size_t i = 0; i < jrt->hook_count; i++) {
-        if (!jrt->hooks[i].event || strcmp(jrt->hooks[i].event, "tool_call") != 0) continue;
+        if (!jrt->hooks[i].active || !jrt->hooks[i].event || strcmp(jrt->hooks[i].event, "tool_call") != 0) continue;
         JSValue ev = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "tool_call"));
         JS_SetPropertyStr(ctx, ev, "toolName", JS_NewString(ctx, tool_name ? tool_name : ""));
         JS_SetPropertyStr(ctx, ev, "name", JS_NewString(ctx, tool_name ? tool_name : ""));
         const char *aj = (args_json && args_json[0]) ? args_json : "{}";
@@ -885,55 +1378,88 @@ bool pi_js_ext_fire_tool_call(PiJsExtRuntime *jrt, const char *tool_name, const 
             JS_FreeValue(ctx, JS_GetException(ctx));
             parsed = JS_NewObject(ctx);
         }
+        JS_SetPropertyStr(ctx, ev, "input", JS_DupValue(ctx, parsed));
         JS_SetPropertyStr(ctx, ev, "args", parsed);
         JSValue *fn = (JSValue *)jrt->hooks[i].js_fn_opaque;
-        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 1, &ev);
+        JSValue argv2[2] = { ev, ectx };
+        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 2, argv2);
         JS_FreeValue(ctx, ev);
-        bool keep = apply_hook_result(ctx, res, block_reason_out, inject_out);
+        bool keep = apply_hook_result(ctx, res, block_reason_out, inject_out, NULL);
         JS_FreeValue(ctx, res);
-        if (!keep) return false;
+        if (!keep) {
+            JS_FreeValue(ctx, ectx);
+            return false;
+        }
     }
+    JS_FreeValue(ctx, ectx);
     return true;
 }
 
-void pi_js_ext_fire_tool_result(PiJsExtRuntime *jrt, const char *tool_name, const char *result_text, bool is_error) {
+void pi_js_ext_fire_tool_result(PiJsExtRuntime *jrt, const char *tool_name, char **result_inout, bool *is_error_inout) {
     if (!jrt || !jrt->ctx || jrt->hook_count == 0) return;
     JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ectx = build_js_ext_ctx(ctx, jrt);
     for (size_t i = 0; i < jrt->hook_count; i++) {
-        if (!jrt->hooks[i].event || strcmp(jrt->hooks[i].event, "tool_result") != 0) continue;
+        if (!jrt->hooks[i].active || !jrt->hooks[i].event || strcmp(jrt->hooks[i].event, "tool_result") != 0) continue;
+        const char *cur_res = (result_inout && *result_inout) ? *result_inout : "";
+        bool cur_err = (is_error_inout && *is_error_inout);
         JSValue ev = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "tool_result"));
         JS_SetPropertyStr(ctx, ev, "toolName", JS_NewString(ctx, tool_name ? tool_name : ""));
-        JS_SetPropertyStr(ctx, ev, "result", JS_NewString(ctx, result_text ? result_text : ""));
-        JS_SetPropertyStr(ctx, ev, "isError", JS_NewBool(ctx, is_error ? 1 : 0));
+        JS_SetPropertyStr(ctx, ev, "result", JS_NewString(ctx, cur_res));
+        JS_SetPropertyStr(ctx, ev, "isError", JS_NewBool(ctx, cur_err ? 1 : 0));
+        JSValue content_arr = JS_NewArray(ctx);
+        JSValue c0 = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, c0, "type", JS_NewString(ctx, "text"));
+        JS_SetPropertyStr(ctx, c0, "text", JS_NewString(ctx, cur_res));
+        JS_SetPropertyUint32(ctx, content_arr, 0, c0);
+        JS_SetPropertyStr(ctx, ev, "content", content_arr);
+
         JSValue *fn = (JSValue *)jrt->hooks[i].js_fn_opaque;
-        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 1, &ev);
+        JSValue argv2[2] = { ev, ectx };
+        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 2, argv2);
         JS_FreeValue(ctx, ev);
         if (JS_IsException(res)) {
             char *e = format_exception(ctx);
             fprintf(stderr, "js-ext tool_result error: %s\n", e);
             free(e);
+        } else if (JS_IsObject(res)) {
+            JSValue jerr = JS_GetPropertyStr(ctx, res, "isError");
+            if (JS_IsBool(jerr) && is_error_inout) {
+                *is_error_inout = (JS_ToBool(ctx, jerr) == 1);
+            }
+            JS_FreeValue(ctx, jerr);
+
+            JSValue jres = JS_GetPropertyStr(ctx, res, "result");
+            if (JS_IsString(jres) && result_inout) {
+                char *nr = js_val_to_cstr(ctx, jres);
+                free(*result_inout);
+                *result_inout = nr;
+            } else {
+                JSValue jc = JS_GetPropertyStr(ctx, res, "content");
+                if (JS_IsArray(jc) && result_inout) {
+                    bool tmp_err = false;
+                    char *nr = extract_tool_content_result(ctx, res, &tmp_err);
+                    free(*result_inout);
+                    *result_inout = nr;
+                }
+                JS_FreeValue(ctx, jc);
+            }
+            JS_FreeValue(ctx, jres);
         }
         JS_FreeValue(ctx, res);
     }
+    JS_FreeValue(ctx, ectx);
 }
 
 void pi_js_ext_fire_assistant_done(PiJsExtRuntime *jrt, const char *text) {
     if (!jrt || !jrt->ctx || jrt->hook_count == 0) return;
     JSContext *ctx = (JSContext *)jrt->ctx;
-    for (size_t i = 0; i < jrt->hook_count; i++) {
-        if (!jrt->hooks[i].event || strcmp(jrt->hooks[i].event, "assistant_done") != 0) continue;
-        JSValue ev = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, ev, "text", JS_NewString(ctx, text ? text : ""));
-        JSValue *fn = (JSValue *)jrt->hooks[i].js_fn_opaque;
-        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 1, &ev);
-        JS_FreeValue(ctx, ev);
-        if (JS_IsException(res)) {
-            char *e = format_exception(ctx);
-            fprintf(stderr, "js-ext assistant_done error: %s\n", e);
-            free(e);
-        }
-        JS_FreeValue(ctx, res);
-    }
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "text", JS_NewString(ctx, text ? text : ""));
+    fire_simple_event(jrt, "agent_end", ev);
+    fire_simple_event(jrt, "assistant_done", ev);
+    JS_FreeValue(ctx, ev);
 }
 
 char *pi_js_ext_run_command(PiJsExtRuntime *jrt, const char *name, const char *args, bool *found_out, bool *is_error_out) {
@@ -946,8 +1472,11 @@ char *pi_js_ext_run_command(PiJsExtRuntime *jrt, const char *name, const char *a
             JSContext *ctx = (JSContext *)jrt->ctx;
             JSValue *fn = (JSValue *)jrt->commands[i].js_fn_opaque;
             JSValue arg = JS_NewString(ctx, args ? args : "");
-            JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 1, &arg);
+            JSValue ectx = build_js_ext_ctx(ctx, jrt);
+            JSValue argv2[2] = { arg, ectx };
+            JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 2, argv2);
             JS_FreeValue(ctx, arg);
+            JS_FreeValue(ctx, ectx);
             if (JS_IsException(res)) {
                 if (is_error_out) *is_error_out = true;
                 char *e = format_exception(ctx);

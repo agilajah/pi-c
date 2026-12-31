@@ -23,6 +23,9 @@ typedef struct PiExtRuntime {
     PiExtCommand commands[64];
     size_t command_count;
 
+    PiExtRpcCommand rpc_commands[64];
+    size_t rpc_command_count;
+
     PiExtHooks hooks[64];
     size_t hook_count;
 
@@ -35,12 +38,18 @@ void pi_ext_runtime_free(PiExtRuntime *rt);
 void pi_ext_load_all(PiExtRuntime *rt);
 
 void pi_ext_fire_session_start(PiExtRuntime *rt);
+void pi_ext_fire_session_shutdown(PiExtRuntime *rt);
+void pi_ext_fire_agent_start(PiExtRuntime *rt, const char *prompt);
+void pi_ext_fire_turn_start(PiExtRuntime *rt, int turn);
+void pi_ext_fire_turn_end(PiExtRuntime *rt, int turn, const char *stop_reason);
 bool pi_ext_fire_before_turn(PiExtRuntime *rt, const char *prompt, char **reason_out, StrBuf *inject_out);
 bool pi_ext_fire_tool_call(PiExtRuntime *rt, const char *tool_name, const char *args_json, char **reason_out, StrBuf *inject_out);
 void pi_ext_fire_tool_result(PiExtRuntime *rt, const char *tool_name, const char *result_text, bool is_error);
 void pi_ext_fire_assistant_done(PiExtRuntime *rt, const char *text);
 
 const PiExtCommand *pi_ext_find_command(const PiExtRuntime *rt, const char *name);
+const PiExtRpcCommand *pi_ext_find_rpc_command(const PiExtRuntime *rt, const char *name);
+bool pi_ext_tool_is_readonly(const PiExtRuntime *rt, const char *name);
 
 /* Built-in + extension tool registry */
 PiToolDef *pi_tools_build_defs(const PiExtRuntime *rt, size_t *out_count);

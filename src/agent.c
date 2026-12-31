@@ -216,9 +216,50 @@ void pi_agent_load_mcp(PiAgent *ag, bool disabled) {
     pi_mcp_load_and_connect(&ag->mcp, ag->cwd, disabled);
 }
 
+static const char *js_host_get_cwd(void *ud) { PiAgent *ag = (PiAgent *)ud; return ag ? ag->cwd : ""; }
+static const char *js_host_get_model(void *ud) { PiAgent *ag = (PiAgent *)ud; return (ag && ag->model) ? ag->model->id : ""; }
+static const char *js_host_get_provider(void *ud) { PiAgent *ag = (PiAgent *)ud; return (ag && ag->model) ? ag->model->provider : ""; }
+static const char *js_host_get_session_id(void *ud) { PiAgent *ag = (PiAgent *)ud; return (ag && ag->session.session_id) ? ag->session.session_id : ""; }
+static const char *js_host_get_session_name(void *ud) { PiAgent *ag = (PiAgent *)ud; return (ag && ag->session.name) ? ag->session.name : ""; }
+static void js_host_set_session_name(const char *nm, void *ud) { PiAgent *ag = (PiAgent *)ud; if (ag) (void)pi_session_set_name(&ag->session, nm); }
+static bool js_host_append_custom(const char *ctype, const char *data_json, void *ud) {
+    PiAgent *ag = (PiAgent *)ud;
+    if (!ag) return false;
+    if (ag->session.persistent && !ag->session.path && ag->model) (void)pi_session_create(&ag->session, ag->model->id);
+    return pi_session_append_custom(&ag->session, ctype, data_json);
+}
+static const char *js_host_get_thinking(void *ud) { PiAgent *ag = (PiAgent *)ud; return ag ? pi_thinking_name(ag->thinking) : "off"; }
+static bool js_host_set_thinking(const char *lvl, void *ud) {
+    PiAgent *ag = (PiAgent *)ud;
+    if (!ag) return false;
+    PiThinkingLevel tl = ag->thinking;
+    if (!pi_parse_thinking(lvl, &tl)) return false;
+    ag->thinking = tl;
+    return true;
+}
+static void js_host_notify(const char *level, const char *msg, void *ud) {
+    PiAgent *ag = (PiAgent *)ud;
+    if (ag && ag->ext.ctx.notify) ag->ext.ctx.notify(level, msg, ag->ext.ctx.host_ctx);
+}
+
 void pi_agent_load_js_ext(PiAgent *ag, const char *const *extra_files, size_t extra_count) {
     if (!ag) return;
+    PiJsExtHost host = {
+        .userdata = ag,
+        .get_cwd = js_host_get_cwd,
+        .get_model = js_host_get_model,
+        .get_provider = js_host_get_provider,
+        .get_session_id = js_host_get_session_id,
+        .get_session_name = js_host_get_session_name,
+        .set_session_name = js_host_set_session_name,
+        .append_custom_entry = js_host_append_custom,
+        .get_thinking = js_host_get_thinking,
+        .set_thinking = js_host_set_thinking,
+        .notify = js_host_notify
+    };
+    pi_js_ext_set_host(&ag->js_ext, &host);
     pi_js_ext_load_dirs_ex(&ag->js_ext, ag->cwd, extra_files, extra_count, ag->no_extensions);
+    pi_js_ext_fire_session_start(&ag->js_ext);
 }
 
 void pi_agent_load_templates(PiAgent *ag, const char *const *extra_paths, size_t extra_count, bool disabled) {
@@ -342,7 +383,9 @@ static char *cm_tool_bridge(const char *tool_name, const char *args_json, void *
     }
     sb_free(&t_inj);
     pi_ext_fire_tool_result(&bc->ag->ext, tool_name, res, is_error ? *is_error : false);
-    pi_js_ext_fire_tool_result(&bc->ag->js_ext, tool_name, res, is_error ? *is_error : false);
+    bool cm_err = is_error ? *is_error : false;
+    pi_js_ext_fire_tool_result(&bc->ag->js_ext, tool_name, &res, &cm_err);
+    if (is_error) *is_error = cm_err;
     return res;
 }
 
@@ -393,7 +436,12 @@ bool pi_agent_set_cwd(PiAgent *ag, const char *new_cwd, char *err_buf, size_t er
 }
 
 static bool agent_confirm_tool(PiAgent *ag, const char *name, const char *args_json) {
-    if (!ag || !ag->require_approve || is_readonly_tool_name(name) || !ag->ext.ctx.confirm) {
+    if (!ag || !ag->require_approve || !ag->ext.ctx.confirm) {
+        return true;
+    }
+    if (is_readonly_tool_name(name) ||
+        pi_ext_tool_is_readonly(&ag->ext, name) ||
+        pi_js_ext_tool_is_readonly(&ag->js_ext, name)) {
         return true;
     }
     StrBuf q; sb_init(&q);
@@ -518,6 +566,8 @@ void pi_agent_init(
 
 void pi_agent_free(PiAgent *ag) {
     if (!ag) return;
+    pi_ext_fire_session_shutdown(&ag->ext);
+    pi_js_ext_fire_session_shutdown(&ag->js_ext);
     free(ag->cwd);
     free(ag->api_key);
     free(ag->api_key_override);
@@ -667,16 +717,26 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     }
 
     char *block_reason = NULL;
+    char *sys_override = NULL;
     StrBuf injected;
     sb_init(&injected);
     if (!pi_ext_fire_before_turn(&ag->ext, user_prompt, &block_reason, &injected) ||
-        !pi_js_ext_fire_before_turn(&ag->js_ext, user_prompt, &block_reason, &injected)) {
+        !pi_js_ext_fire_before_turn(&ag->js_ext, user_prompt, &block_reason, &injected, &sys_override)) {
         if (err_buf) sb_puts(err_buf, block_reason ? block_reason : "blocked by extension");
         if (events && events->on_error) events->on_error(block_reason ? block_reason : "blocked by extension", events->userdata);
         free(block_reason);
+        free(sys_override);
         sb_free(&injected);
         return false;
     }
+    if (sys_override && sys_override[0]) {
+        free(ag->system_prompt);
+        ag->system_prompt = sys_override;
+        sys_override = NULL;
+    }
+    free(sys_override);
+    pi_ext_fire_agent_start(&ag->ext, user_prompt);
+    pi_js_ext_fire_agent_start(&ag->js_ext, user_prompt);
 
     StrBuf full_prompt;
     sb_init(&full_prompt);
@@ -756,6 +816,8 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         pi_msg_init(&amsg, PI_ROLE_ASSISTANT);
         if (turn_text.len > 0) pi_msg_add_text(&amsg, turn_text.data);
         pi_session_append_msg(&ag->session, &amsg, &usage);
+        pi_ext_fire_turn_end(&ag->ext, 1, stop_reason ? stop_reason : "stop");
+        pi_js_ext_fire_turn_end(&ag->js_ext, 1, stop_reason ? stop_reason : "stop");
         pi_msg_free(&amsg);
 
         if (final_text_out) sb_puts(final_text_out, turn_text.data ? turn_text.data : "");
@@ -777,6 +839,8 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             break;
         }
         if (events && events->on_turn_start) events->on_turn_start(turn, events->userdata);
+        pi_ext_fire_turn_start(&ag->ext, turn);
+        pi_js_ext_fire_turn_start(&ag->js_ext, turn);
 
         StrBuf turn_text;
         sb_init(&turn_text);
@@ -830,6 +894,8 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         sb_free(&call_err);
 
         pi_session_append_msg(&ag->session, &amsg, &usage);
+        pi_ext_fire_turn_end(&ag->ext, turn, stop_reason ? stop_reason : "stop");
+        pi_js_ext_fire_turn_end(&ag->js_ext, turn, stop_reason ? stop_reason : "stop");
 
         /* Collect tool calls from assistant message */
         size_t n_calls = 0;
@@ -947,7 +1013,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                         }
                         sb_free(&inj[k]);
                         pi_ext_fire_tool_result(&ag->ext, bk->name, res, is_err);
-                        pi_js_ext_fire_tool_result(&ag->js_ext, bk->name, res, is_err);
+                        pi_js_ext_fire_tool_result(&ag->js_ext, bk->name, &res, &is_err);
                         if (events && events->on_tool_end) {
                             events->on_tool_end(bk->id, bk->name, res, is_err, elapsed, events->userdata);
                         }
@@ -1001,7 +1067,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
 
             int64_t elapsed = pi_now_ms() - t0;
             pi_ext_fire_tool_result(&ag->ext, b->name, res, is_err);
-            pi_js_ext_fire_tool_result(&ag->js_ext, b->name, res, is_err);
+            pi_js_ext_fire_tool_result(&ag->js_ext, b->name, &res, &is_err);
             if (events && events->on_tool_end) {
                 events->on_tool_end(b->id, b->name, res, is_err, elapsed, events->userdata);
             }

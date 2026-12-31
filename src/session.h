@@ -34,6 +34,7 @@ void pi_session_free_list(char **list, size_t count);
 
 bool pi_session_append_msg(PiSession *s, const PiMessage *msg, const PiUsage *usage);
 bool pi_session_append_compaction(PiSession *s, const char *summary, size_t dropped_count);
+bool pi_session_append_custom(PiSession *s, const char *custom_type, const char *data_json);
 bool pi_session_set_name(PiSession *s, const char *name);
 bool pi_session_fork(PiSession *s, const char *model_id, char *err_buf, size_t err_cap);
 bool pi_session_rewind(PiSession *s, size_t keep_msg_count);

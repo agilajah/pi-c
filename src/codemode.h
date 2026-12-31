@@ -35,15 +35,31 @@ typedef struct PiCodeModeHost {
 char *pi_codemode_exec(const char *args_json, PiCodeModeHost *host, bool *is_error);
 
 /* Plain JS extensions (lazy: zero QuickJS allocation when no .js files exist) */
+typedef struct PiJsExtHost {
+    void *userdata;
+    const char *(*get_cwd)(void *userdata);
+    const char *(*get_model)(void *userdata);
+    const char *(*get_provider)(void *userdata);
+    const char *(*get_session_id)(void *userdata);
+    const char *(*get_session_name)(void *userdata);
+    void (*set_session_name)(const char *name, void *userdata);
+    bool (*append_custom_entry)(const char *custom_type, const char *data_json, void *userdata);
+    const char *(*get_thinking)(void *userdata);
+    bool (*set_thinking)(const char *level, void *userdata);
+    void (*notify)(const char *level, const char *msg, void *userdata);
+} PiJsExtHost;
+
 typedef struct PiJsToolEntry {
     char *name;
     char *description;
     char *params_schema;
+    bool is_readonly;
     void *js_fn_opaque; /* owned JSValue* stored when runtime is alive */
 } PiJsToolEntry;
 
 typedef struct PiJsHookEntry {
     char *event;
+    bool active;
     void *js_fn_opaque;
 } PiJsHookEntry;
 
@@ -53,9 +69,17 @@ typedef struct PiJsCmdEntry {
     void *js_fn_opaque;
 } PiJsCmdEntry;
 
+typedef struct PiJsRpcCmdEntry {
+    char *name;
+    char *description;
+    void *js_fn_opaque;
+} PiJsRpcCmdEntry;
+
 typedef struct PiJsExtRuntime {
     void *rt;  /* JSRuntime* or NULL */
     void *ctx; /* JSContext* or NULL */
+    PiJsExtHost host;
+    bool has_host;
     PiJsToolEntry *tools;
     size_t tool_count;
     size_t tool_cap;
@@ -65,10 +89,14 @@ typedef struct PiJsExtRuntime {
     PiJsCmdEntry *commands;
     size_t cmd_count;
     size_t cmd_cap;
+    PiJsRpcCmdEntry *rpc_commands;
+    size_t rpc_cmd_count;
+    size_t rpc_cmd_cap;
     size_t loaded_files;
 } PiJsExtRuntime;
 
 void pi_js_ext_init(PiJsExtRuntime *jrt);
+void pi_js_ext_set_host(PiJsExtRuntime *jrt, const PiJsExtHost *host);
 void pi_js_ext_free(PiJsExtRuntime *jrt);
 void pi_js_ext_load_dirs(
     PiJsExtRuntime *jrt,
@@ -90,10 +118,18 @@ char *pi_js_ext_exec_tool(
     bool *is_error
 );
 bool pi_js_ext_has_tool(const PiJsExtRuntime *jrt, const char *tool_name);
+bool pi_js_ext_tool_is_readonly(const PiJsExtRuntime *jrt, const char *tool_name);
+bool pi_js_ext_has_rpc_command(const PiJsExtRuntime *jrt, const char *name);
+char *pi_js_ext_exec_rpc_command(PiJsExtRuntime *jrt, const char *name, const char *params_json, bool *is_error);
 
-bool pi_js_ext_fire_before_turn(PiJsExtRuntime *jrt, const char *prompt, char **block_reason_out, StrBuf *inject_out);
+void pi_js_ext_fire_session_start(PiJsExtRuntime *jrt);
+void pi_js_ext_fire_session_shutdown(PiJsExtRuntime *jrt);
+void pi_js_ext_fire_agent_start(PiJsExtRuntime *jrt, const char *prompt);
+void pi_js_ext_fire_turn_start(PiJsExtRuntime *jrt, int turn);
+void pi_js_ext_fire_turn_end(PiJsExtRuntime *jrt, int turn, const char *stop_reason);
+bool pi_js_ext_fire_before_turn(PiJsExtRuntime *jrt, const char *prompt, char **block_reason_out, StrBuf *inject_out, char **sys_override_out);
 bool pi_js_ext_fire_tool_call(PiJsExtRuntime *jrt, const char *tool_name, const char *args_json, char **block_reason_out, StrBuf *inject_out);
-void pi_js_ext_fire_tool_result(PiJsExtRuntime *jrt, const char *tool_name, const char *result_text, bool is_error);
+void pi_js_ext_fire_tool_result(PiJsExtRuntime *jrt, const char *tool_name, char **result_inout, bool *is_error_inout);
 void pi_js_ext_fire_assistant_done(PiJsExtRuntime *jrt, const char *text);
 char *pi_js_ext_run_command(PiJsExtRuntime *jrt, const char *name, const char *args, bool *found_out, bool *is_error_out);
 

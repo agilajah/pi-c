@@ -135,7 +135,8 @@ PI_EXTENSION(todo_tool) {
         "Manage a lightweight in-session task checklist (add, done, list, clear).",
         "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"add\",\"done\",\"list\",\"clear\"]},\"text\":{\"type\":\"string\",\"description\":\"Item text for add\"},\"id\":{\"type\":\"integer\",\"description\":\"Item id for done\"}},\"required\":[\"action\"]}",
         todo_execute,
-        NULL
+        NULL,
+        false
     };
     api->register_tool(api, &tool);
     PiExtCommand cmd = { "todo", "Manage session todo list (/todo [list|add|done|clear])", todo_cmd, NULL };

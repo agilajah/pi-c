@@ -41,7 +41,9 @@ char *pi_get_cwd(void);
 char *pi_home_dir(void);
 char *pi_cwd_slug(const char *cwd);
 int64_t pi_now_ms(void);
+int64_t pi_epoch_ms(void);
 char *pi_iso_timestamp(void);
+char *pi_iso_timestamp_utc(void);
 char *pi_rand_id(void);
 bool pi_glob_match(const char *pattern, const char *text);
 

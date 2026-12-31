@@ -1059,12 +1059,49 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         emit_simple_ack(rpc, "shutdown", id, true, NULL);
         rpc->quit = true;
     } else {
-        StrBuf sb; sb_init(&sb);
-        sb_puts(&sb, "{\"type\":\"response\",\"id\":");
-        json_write_escaped(&sb, id);
-        sb_puts(&sb, ",\"success\":false,\"error\":\"unknown command\"}");
-        rpc_emit_line(rpc, sb.data);
-        sb_free(&sb);
+        const PiExtRpcCommand *cext = pi_ext_find_rpc_command(&ag->ext, type);
+        bool has_jsext = pi_js_ext_has_rpc_command(&ag->js_ext, type);
+        if (cext || has_jsext) {
+            bool rerr = false;
+            char *res = cext
+                ? cext->execute(raw_line, cext->userdata, &rerr)
+                : pi_js_ext_exec_rpc_command(&ag->js_ext, type, raw_line, &rerr);
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"type\":\"response\",\"command\":");
+            json_write_escaped(&sb, type);
+            sb_puts(&sb, ",\"id\":");
+            json_write_escaped(&sb, id);
+            sb_printf(&sb, ",\"success\":%s", rerr ? "false" : "true");
+            if (rerr) {
+                sb_puts(&sb, ",\"error\":");
+                json_write_escaped(&sb, res ? res : "extension RPC command failed");
+            } else {
+                sb_puts(&sb, ",\"data\":");
+                if (res && res[0]) {
+                    char pjerr[128];
+                    JsonVal *pv = json_parse(res, pjerr, sizeof(pjerr));
+                    if (pv) {
+                        sb_puts(&sb, res);
+                        json_free(pv);
+                    } else {
+                        json_write_escaped(&sb, res);
+                    }
+                } else {
+                    sb_puts(&sb, "null");
+                }
+            }
+            sb_putc(&sb, '}');
+            rpc_emit_line(rpc, sb.data);
+            sb_free(&sb);
+            free(res);
+        } else {
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"type\":\"response\",\"id\":");
+            json_write_escaped(&sb, id);
+            sb_puts(&sb, ",\"success\":false,\"error\":\"unknown command\"}");
+            rpc_emit_line(rpc, sb.data);
+            sb_free(&sb);
+        }
     }
 
     json_free(cmd);
