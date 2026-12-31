@@ -736,6 +736,9 @@ typedef struct StreamBridgeCtx {
     PiAgent *ag;
     const PiAgentEvents *ev;
     StrBuf *last_text;
+    int64_t turn_start_ms;
+    int64_t first_tok_ms;
+    size_t think_chars;
 } StreamBridgeCtx;
 
 static void bridge_raw_event(const char *event, const char *data, void *ud) {
@@ -747,17 +750,32 @@ static void bridge_raw_event(const char *event, const char *data, void *ud) {
 
 static void bridge_text(const char *delta, void *ud) {
     StreamBridgeCtx *b = (StreamBridgeCtx *)ud;
+    if (b->first_tok_ms == 0) b->first_tok_ms = pi_now_ms();
     if (b->last_text) sb_puts(b->last_text, delta);
     if (b->ev && b->ev->on_text_delta) b->ev->on_text_delta(delta, b->ev->userdata);
 }
 
 static void bridge_think(const char *delta, void *ud) {
     StreamBridgeCtx *b = (StreamBridgeCtx *)ud;
+    if (b->first_tok_ms == 0) b->first_tok_ms = pi_now_ms();
+    if (delta) b->think_chars += strlen(delta);
     if (b->ev && b->ev->on_thinking_delta) b->ev->on_thinking_delta(delta, b->ev->userdata);
 }
 
 static void bridge_done(const PiUsage *usage, const char *stop_reason, void *ud) {
     StreamBridgeCtx *b = (StreamBridgeCtx *)ud;
+    if (b->ag) {
+        int64_t now = pi_now_ms();
+        int64_t elapsed = (b->turn_start_ms > 0 && now >= b->turn_start_ms) ? (now - b->turn_start_ms) : 0;
+        int64_t ttft = (b->first_tok_ms > 0 && b->first_tok_ms >= b->turn_start_ms) ? (b->first_tok_ms - b->turn_start_ms) : elapsed;
+        int64_t decode_ms = (elapsed > ttft) ? (elapsed - ttft) : 1;
+        b->ag->last_turn_elapsed_ms = elapsed;
+        b->ag->last_turn_ttft_ms = ttft;
+        b->ag->last_turn_think_chars = b->think_chars;
+        b->ag->last_turn_tok_per_sec = (usage && usage->output_tokens > 0)
+            ? ((double)usage->output_tokens * 1000.0 / (double)decode_ms)
+            : 0.0;
+    }
     if (b->ev && b->ev->on_turn_end) b->ev->on_turn_end(usage, stop_reason, b->ev->userdata);
 }
 
@@ -984,7 +1002,14 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         pi_js_ext_fire_before_provider_headers(&ag->js_ext, ag->model->provider, ag->model->id, &extra_hdrs, &extra_hdr_n);
         bool want_raw_sse = pi_js_ext_has_listener(&ag->js_ext, "provider_stream_event");
 
-        StreamBridgeCtx sbc = { .ag = ag, .ev = events, .last_text = &turn_text };
+        StreamBridgeCtx sbc = {
+            .ag = ag,
+            .ev = events,
+            .last_text = &turn_text,
+            .turn_start_ms = pi_now_ms(),
+            .first_tok_ms = 0,
+            .think_chars = 0
+        };
         PiStreamCallbacks cbs = {
             .on_text_delta = bridge_text,
             .on_thinking_delta = bridge_think,
@@ -1066,6 +1091,17 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             free(stop_reason);
             pi_msg_free(&amsg);
             break;
+        }
+        if (ag->verbose) {
+            fprintf(stderr, "[pi-c] turn=%d ttft=%lldms total=%lldms in=%lld out=%lld cache_r=%lld decode=%.0f tok/s think=%zuch\n",
+                turn,
+                (long long)ag->last_turn_ttft_ms,
+                (long long)ag->last_turn_elapsed_ms,
+                (long long)usage.input_tokens,
+                (long long)usage.output_tokens,
+                (long long)usage.cache_read_tokens,
+                ag->last_turn_tok_per_sec,
+                ag->last_turn_think_chars);
         }
         sb_free(&call_err);
 

@@ -985,27 +985,31 @@ static bool run_curl_request(
     close(hfd);
     int hdr_slot = curl_tmp_register(hdr_path);
 
-    char body_path[64];
-    snprintf(body_path, sizeof(body_path), "/tmp/pi_body_XXXXXX");
-    int bfd = mkstemp(body_path);
-    if (bfd < 0) {
-        sb_free(&cfg_sb);
-        unlink(hdr_path);
-        curl_tmp_unregister(hdr_slot);
-        if (err_buf) sb_puts(err_buf, "failed to create temporary request body file");
-        return false;
+    bool need_body = !(method && strcmp(method, "GET") == 0);
+    char body_path[64] = {0};
+    int body_slot = -1;
+    if (need_body) {
+        snprintf(body_path, sizeof(body_path), "/tmp/pi_body_XXXXXX");
+        int bfd = mkstemp(body_path);
+        if (bfd < 0) {
+            sb_free(&cfg_sb);
+            unlink(hdr_path);
+            curl_tmp_unregister(hdr_slot);
+            if (err_buf) sb_puts(err_buf, "failed to create temporary request body file");
+            return false;
+        }
+        fchmod(bfd, 0600);
+        body_slot = curl_tmp_register(body_path);
+        size_t blen = body ? strlen(body) : 0;
+        size_t off = 0;
+        while (off < blen) {
+            ssize_t w = write(bfd, body + off, blen - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(bfd);
     }
-    fchmod(bfd, 0600);
-    int body_slot = curl_tmp_register(body_path);
-    size_t blen = body ? strlen(body) : 0;
-    size_t off = 0;
-    while (off < blen) {
-        ssize_t w = write(bfd, body + off, blen - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) break;
-        off += (size_t)w;
-    }
-    close(bfd);
 
     int in_pipe[2];
     int out_pipe[2];
@@ -1013,7 +1017,7 @@ static bool run_curl_request(
     if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
         sb_free(&cfg_sb);
         unlink(hdr_path); curl_tmp_unregister(hdr_slot);
-        unlink(body_path); curl_tmp_unregister(body_slot);
+        if (need_body) { unlink(body_path); curl_tmp_unregister(body_slot); }
         if (err_buf) sb_puts(err_buf, "pipe() failed");
         return false;
     }
@@ -1031,7 +1035,7 @@ static bool run_curl_request(
         close(err_pipe[0]); close(err_pipe[1]);
         sb_free(&cfg_sb);
         unlink(hdr_path); curl_tmp_unregister(hdr_slot);
-        unlink(body_path); curl_tmp_unregister(body_slot);
+        if (need_body) { unlink(body_path); curl_tmp_unregister(body_slot); }
         if (err_buf) sb_puts(err_buf, "fork() failed");
         return false;
     }
@@ -1243,7 +1247,7 @@ static bool run_curl_request(
     }
 
     unlink(hdr_path); curl_tmp_unregister(hdr_slot);
-    unlink(body_path); curl_tmp_unregister(body_slot);
+    if (need_body) { unlink(body_path); curl_tmp_unregister(body_slot); }
 
     bool ok = !aborted && (
         (exit_code == 0 && http_status >= 200 && http_status < 300) ||

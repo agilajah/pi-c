@@ -3196,6 +3196,28 @@ static void test_fireworks_nexus_and_audit_fixes(void) {
                     "non-fireworks openai wire omits reasoning_effort when off");
         sb_free(&req);
         pi_msg_free(&umsg);
+
+        /* Verify slim subagent tool scoping (default 7 core tools, readonly 4 tools) */
+        PiAgent slim;
+        pi_agent_init(&slim, dir, ud1, "k", PI_THINK_OFF, false, false);
+        slim.no_skills = true;
+        slim.no_context_files = true;
+        (void)pi_agent_configure_tools(&slim, "read,edit,write,bash,grep,find,ls", NULL, false, false);
+        size_t scnt = 0;
+        PiToolDef *sdefs = pi_agent_build_tools(&slim, &scnt);
+        ASSERT_TRUE(scnt == 7, "slim subagent default toolset has 7 core tools");
+        pi_tools_free_defs(sdefs);
+        pi_agent_free(&slim);
+
+        PiAgent slim_ro;
+        pi_agent_init(&slim_ro, dir, ud1, "k", PI_THINK_OFF, false, false);
+        slim_ro.no_skills = true;
+        slim_ro.no_context_files = true;
+        (void)pi_agent_configure_tools(&slim_ro, "read,grep,find,ls", NULL, false, false);
+        sdefs = pi_agent_build_tools(&slim_ro, &scnt);
+        ASSERT_TRUE(scnt == 4, "slim subagent readonly toolset has 4 tools");
+        pi_tools_free_defs(sdefs);
+        pi_agent_free(&slim_ro);
     }
 
     /* 2) models.json custom gateway support */

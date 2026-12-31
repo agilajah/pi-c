@@ -273,6 +273,8 @@ static void j_tool_end(const char *id, const char *name, const char *result, boo
     sb_free(&sb);
 }
 
+static const PiAgent *g_json_agent = NULL;
+
 static void j_turn_end(const PiUsage *usage, const char *stop_reason, void *ud) {
     RpcState *rpc = (RpcState *)ud;
     StrBuf sb; sb_init(&sb);
@@ -283,6 +285,12 @@ static void j_turn_end(const PiUsage *usage, const char *stop_reason, void *ud) 
             (long long)usage->input_tokens, (long long)usage->output_tokens,
             (long long)usage->cache_read_tokens, (long long)usage->cache_write_tokens,
             usage->cost_usd);
+    }
+    const PiAgent *mag = (rpc && rpc->ag) ? rpc->ag : g_json_agent;
+    if (mag && mag->last_turn_elapsed_ms > 0) {
+        sb_printf(&sb, ",\"metrics\":{\"ttft_ms\":%lld,\"elapsed_ms\":%lld,\"tok_per_sec\":%.1f,\"think_chars\":%zu}",
+            (long long)mag->last_turn_ttft_ms, (long long)mag->last_turn_elapsed_ms,
+            mag->last_turn_tok_per_sec, mag->last_turn_think_chars);
     }
     append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
@@ -332,7 +340,9 @@ int pi_run_json(PiAgent *ag, const char *prompt) {
         .userdata = NULL
     };
     StrBuf err; sb_init(&err);
+    g_json_agent = ag;
     bool ok = pi_agent_prompt(ag, prompt, &ev, NULL, &err);
+    g_json_agent = NULL;
     sb_free(&err);
 
     StrBuf end; sb_init(&end);

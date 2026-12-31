@@ -738,6 +738,7 @@ int main(int argc, char **argv) {
     pi_agent_load_mcp(&ag, no_mcp);
 
     if (verbose) {
+        ag.verbose = true;
         size_t tcnt = 0;
         PiToolDef *td = pi_agent_build_tools(&ag, &tcnt);
         fprintf(stderr, "[pi-c] model=%s/%s thinking=%s mode=%s theme=%s tools=%zu templates=%zu js_ext=%zu mcp=%zu\n",
