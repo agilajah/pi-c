@@ -1,4 +1,5 @@
 #include "acp.h"
+#include "pi_version.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -737,7 +738,7 @@ bool pi_acp_connect(
     sb_printf(&req,
         "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"initialize\",\"params\":{"
         "\"protocolVersion\":1,"
-        "\"clientInfo\":{\"name\":\"pi-c\",\"version\":\"0.1.0\"},"
+        "\"clientInfo\":{\"name\":\"pi-c\",\"version\":\"" PI_VERSION "\"},"
         "\"clientCapabilities\":{}}}",
         init_id);
     if (!write_json_line(c->stdin_fd, req.data, req.len, ACP_WRITE_TIMEOUT_MS, NULL)) {

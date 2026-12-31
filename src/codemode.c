@@ -1,4 +1,5 @@
 #include "codemode.h"
+#include "pi_version.h"
 #include "json.h"
 #include "packages.h"
 #include "quickjs.h"
@@ -1700,7 +1701,7 @@ static bool ensure_js_ext_vm(PiJsExtRuntime *jrt) {
 
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue pi_obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, pi_obj, "version", JS_NewString(ctx, "0.1.0"));
+    JS_SetPropertyStr(ctx, pi_obj, "version", JS_NewString(ctx, PI_VERSION));
     JS_SetPropertyStr(ctx, pi_obj, "registerTool", JS_NewCFunction(ctx, js_ext_register_tool, "registerTool", 1));
     JS_SetPropertyStr(ctx, pi_obj, "registerCommand", JS_NewCFunction(ctx, js_ext_register_command, "registerCommand", 2));
     JS_SetPropertyStr(ctx, pi_obj, "registerRpcCommand", JS_NewCFunction(ctx, js_ext_register_rpc_command, "registerRpcCommand", 2));

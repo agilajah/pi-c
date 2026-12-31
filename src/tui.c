@@ -50,7 +50,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define PI_TUI_VERSION "0.1.0"
+#include "pi_version.h"
+#define PI_TUI_VERSION PI_VERSION
 
 /* ---------- Key Decoding (shared enum in keybindings.h) ---------- */
 typedef PiKeyKind KeyKind;

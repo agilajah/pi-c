@@ -1,4 +1,5 @@
 #include "acp.h"
+#include "pi_version.h"
 #include "agent.h"
 #include "context.h"
 #include "modes.h"
@@ -19,7 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define PI_C_VERSION "0.1.0"
+#define PI_C_VERSION PI_VERSION
 
 static void print_usage(void) {
     puts(

@@ -1,4 +1,5 @@
 #include "mcp.h"
+#include "pi_version.h"
 #include "http.h"
 #include "json.h"
 
@@ -415,7 +416,7 @@ static void connect_server(PiMcpManager *m, size_t idx) {
     char *init_resp = mcp_rpc_call(
         s,
         "initialize",
-        "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"pi-c\",\"version\":\"0.1.0\"}}",
+        "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"pi-c\",\"version\":\"" PI_VERSION "\"}}",
         false,
         &err
     );

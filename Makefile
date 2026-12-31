@@ -45,7 +45,7 @@ else
 	$(CC) -Ivendor/quickjs -c -o $(QJS_OBJ) $(QJS_SRC)
 endif
 
-pi: src/ext_registry.inc src/models_catalog.inc src/upstream_catalog.inc $(CORE_SRCS) $(EXT_SRCS) $(QJS_OBJ) include/pi_ext.h
+pi: src/ext_registry.inc src/models_catalog.inc src/upstream_catalog.inc $(CORE_SRCS) $(EXT_SRCS) $(QJS_OBJ) include/pi_ext.h include/pi_version.h
 	$(CC) $(CFLAGS) -o pi $(CORE_SRCS) $(EXT_SRCS) $(QJS_OBJ) $(LDFLAGS)
 
 test: pi

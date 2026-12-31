@@ -10,7 +10,7 @@
 
 A native C port of [earendil-works/pi](https://github.com/earendil-works/pi), compiled with [FTLC](https://github.com/rysana-os/ftlc).
 
-It compiles the coding agent into a single ~2.5 MB executable: fullscreen TUI, warm `--mode rpc` daemon, upstream Pi v3 JSONL sessions, 2,015 built-in models across 50+ providers, MCP client, Swarm mode, `ask`, and two extension tiers (plain JS via embedded QuickJS-ng, or compile-in C extensions rebuilt in under a second).
+It compiles the coding agent into a single ~2.9 MB executable: fullscreen TUI, warm `--mode rpc` daemon, upstream Pi v3 JSONL sessions, 2,015 built-in models across 50+ providers, MCP client, Swarm mode, `ask`, and two extension tiers (plain JS via embedded QuickJS-ng, or compile-in C extensions rebuilt in under a second).
 
 [Architecture](ARCHITECTURE.md) · [Launch video (18s)](assets/pi-c-launch.mp4)
 
@@ -33,9 +33,9 @@ pi-c
 
 ![pi-c Benchmarks](assets/bench-card.png)
 
-Measured on a quiet dedicated Linux x86_64 VM (AMD EPYC, 4 vCPU, 8 GB RAM, `n=7` rounds) with [`arhen/pi-blood`'s `bench/compare.py`](https://github.com/arhen/pi-blood/blob/main/bench/compare.py) against a local HTTP mock server. `pi-blood 0.1.13` vs `pi-c 0.1.0` ran head-to-head at `load 0.1-0.2`; other ports are from the earlier `n=7` Linux baseline (`load 0.8-0.9`). Peak RAM uses macOS Activity Monitor footprint (`proc_pid_rusage`) from Apple Silicon M1 Pro because Linux `wait4().ru_maxrss` inherits the parent Python process footprint (`~32.3 MB`). Run locally with `make bench`.
+Measured on a quiet dedicated Linux x86_64 VM (AMD EPYC, 4 vCPU, 8 GB RAM, `n=7` rounds) with [`arhen/pi-blood`'s `bench/compare.py`](https://github.com/arhen/pi-blood/blob/main/bench/compare.py) against a local HTTP mock server. `pi-blood 0.1.13` vs `pi-c 0.1.1` ran head-to-head at `load 0.1-0.2`; other ports are from the earlier `n=7` Linux baseline (`load 0.8-0.9`). Peak RAM uses macOS Activity Monitor footprint (`proc_pid_rusage`) from Apple Silicon M1 Pro because Linux `wait4().ru_maxrss` inherits the parent Python process footprint (`~32.3 MB`). Run locally with `make bench`.
 
-| Benchmark | pi 1.12.0 | pi-blood 0.1.13 | pi-c 0.1.0 |
+| Benchmark | pi 1.12.0 | pi-blood 0.1.13 | pi-c 0.1.1 |
 |---|---:|---:|---:|
 | Binary size (Linux x64) | 118 MB | 17.3 MB | 🏆 **2.9 MB** |
 | Print a reply | 774 ms | 24.4 ms | 🏆 **11.4 ms** |
@@ -51,7 +51,7 @@ Measured on a quiet dedicated Linux x86_64 VM (AMD EPYC, 4 vCPU, 8 GB RAM, `n=7`
 
 Speed on Linux x86_64 (AMD EPYC, 4 vCPU, `n=7` rounds, lower is better):
 
-| Benchmark | [pi 1.12.0](https://github.com/earendil-works/pi) | [pi-rust](https://github.com/yannelli/pi-rust) (1.4.7) | [rpi](https://github.com/bigfish1913/pi-rust) (1.5.0) | [pi_agent_rust](https://github.com/Dicklesworthstone/pi_agent_rust) (0.9.0) | [pi-blood](https://github.com/arhen/pi-blood) (0.1.13) | pi-c (0.1.0 / FTLC) |
+| Benchmark | [pi 1.12.0](https://github.com/earendil-works/pi) | [pi-rust](https://github.com/yannelli/pi-rust) (1.4.7) | [rpi](https://github.com/bigfish1913/pi-rust) (1.5.0) | [pi_agent_rust](https://github.com/Dicklesworthstone/pi_agent_rust) (0.9.0) | [pi-blood](https://github.com/arhen/pi-blood) (0.1.13) | pi-c (0.1.1 / FTLC) |
 |---|---:|---:|---:|---:|---:|---:|
 | Binary size | 118 MB | 76.6 MB | 61.3 MB | 87.8 MB | 17.3 MB | 🏆 **2.9 MB** |
 | Print a reply | 774 | 46.9 | 24.4 | 81.2 | 24.4 | 🏆 **11.4** |
@@ -75,7 +75,7 @@ Peak memory on macOS M1 Pro (`proc_pid_rusage` Activity Monitor footprint, lower
 | Codemode: JS CPU loop | 106 MB | 22.4 MB | - | - | 9.03 MB | 🏆 **1.66 MB** |
 
 Caveats:
-- Speed rows ran in an isolated Firecracker KVM Linux x86_64 VM (`n=7` rounds, 0 loud runs). In the fresh `pi-blood 0.1.13` vs `pi-c 0.1.0` run (`load 0.1-0.2`), `pi-c` ranges were tight: reply `11.3-12.7 ms`, resume `21.2-26.7 ms`, 20 bash calls `64.2-78.7 ms`, 6.9 MB bash `42.6-48.2 ms`. Against real cloud models, inference latency dominates wall time.
+- Speed rows ran in an isolated Firecracker KVM Linux x86_64 VM (`n=7` rounds, 0 loud runs). In the fresh `pi-blood 0.1.13` vs `pi-c 0.1.1` run (`load 0.1-0.2`), `pi-c` ranges were tight: reply `11.3-12.7 ms`, resume `21.2-26.7 ms`, 20 bash calls `64.2-78.7 ms`, 6.9 MB bash `42.6-48.2 ms`. Against real cloud models, inference latency dominates wall time.
 - `pi-c` uses native POSIX sockets with keep-alive for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library). On the HTTPS row, `PI_OFFLINE` was unset so `pi-c` hit `https://example.com` directly (`65.6 ms`, `61.3-78.4 ms`).
 - `pi-rust` (`844 ms`) and `pi-blood 0.1.13` (`879 ms`) beat `pi-c` (`1,153 ms`) on the 20M QuickJS CPU loop because FTLC compiles QuickJS with lighter codegen than LLVM/clang `-O2`. `rpi` (`51.7 ms`) and `pi-blood 0.1.13` (`51.9 ms`) edge out `pi-c` (`65.6 ms`) on the single HTTPS request.
 - Streaming bash capture uses a bounded head/tail ring buffer, keeping peak RAM on the 6.9 MB bash output test at `2.05 MB` (down from `8.86 MB`).
