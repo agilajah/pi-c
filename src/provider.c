@@ -2090,6 +2090,7 @@ static void feed_openai_responses_sse(PiStreamAccumulator *acc, const char *data
 }
 
 void pi_stream_acc_feed_sse(PiStreamAccumulator *acc, const char *event, const char *data) {
+    if (acc->cbs.on_raw_event) acc->cbs.on_raw_event(event, data, acc->cbs.userdata);
     if (acc->wire == PI_WIRE_ANTHROPIC) feed_anthropic_sse(acc, event, data);
     else if (acc->wire == PI_WIRE_OPENAI_RESPONSES) feed_openai_responses_sse(acc, data);
     else if (acc->wire == PI_WIRE_GOOGLE) feed_google_sse(acc, data);
@@ -2240,7 +2241,7 @@ bool pi_provider_stream(
     sb_init(&auth_hdr);
     StrBuf extra_hdr;
     sb_init(&extra_hdr);
-    const char *headers[14];
+    const char *headers[32];
     int hi = 0;
     headers[hi++] = "Content-Type: application/json";
 
@@ -2313,6 +2314,13 @@ bool pi_provider_stream(
         } else if (eff_key && eff_key[0]) {
             sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
             headers[hi++] = auth_hdr.data;
+        }
+        if (cbs && cbs->extra_headers && cbs->extra_header_count > 0) {
+            for (size_t eh = 0; eh < cbs->extra_header_count && eh < 16 && hi < 31; eh++) {
+                if (cbs->extra_headers[eh] && cbs->extra_headers[eh][0]) {
+                    headers[hi++] = cbs->extra_headers[eh];
+                }
+            }
         }
         headers[hi] = NULL;
 
@@ -2401,6 +2409,13 @@ bool pi_provider_stream(
     }
     if (strcmp(model->provider, "opencode") == 0 || strcmp(model->provider, "opencode-go") == 0) {
         headers[hi++] = "x-opencode-session: pi-c";
+    }
+    if (cbs && cbs->extra_headers && cbs->extra_header_count > 0) {
+        for (size_t eh = 0; eh < cbs->extra_header_count && eh < 16 && hi < 31; eh++) {
+            if (cbs->extra_headers[eh] && cbs->extra_headers[eh][0]) {
+                headers[hi++] = cbs->extra_headers[eh];
+            }
+        }
     }
     headers[hi] = NULL;
 

@@ -89,6 +89,9 @@ typedef struct PiStreamCallbacks {
     void (*on_thinking_delta)(const char *delta, void *userdata);
     void (*on_tool_call_delta)(int index, const char *id, const char *name, const char *args_delta, void *userdata);
     void (*on_done)(const PiUsage *usage, const char *stop_reason, void *userdata);
+    void (*on_raw_event)(const char *event, const char *data, void *userdata);
+    const char *const *extra_headers;
+    size_t extra_header_count;
     void *userdata;
 } PiStreamCallbacks;
 

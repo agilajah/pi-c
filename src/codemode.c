@@ -570,6 +570,13 @@ void pi_js_ext_free(PiJsExtRuntime *jrt) {
         }
     }
     free(jrt->rpc_commands);
+    for (size_t i = 0; i < jrt->ui_widget_count; i++) {
+        for (size_t j = 0; j < jrt->ui_widgets[i].line_count; j++) {
+            free(jrt->ui_widgets[i].lines[j]);
+        }
+        free(jrt->ui_widgets[i].lines);
+    }
+    free(jrt->ui_overlay_text);
     if (ctx) JS_FreeContext(ctx);
     if (rt) JS_FreeRuntime(rt);
     memset(jrt, 0, sizeof(*jrt));
@@ -686,6 +693,381 @@ static JSValue js_ext_ui_input(JSContext *ctx, JSValueConst this_val, int argc, 
     return out;
 }
 
+static void js_ext_free_widget_lines(PiJsUiWidget *w) {
+    for (size_t i = 0; i < w->line_count; i++) free(w->lines[i]);
+    free(w->lines);
+    w->lines = NULL;
+    w->line_count = 0;
+}
+
+static void js_ext_emit_ui_change(PiJsExtRuntime *jrt, const char *kind, const char *key, const char *payload_json) {
+    if (jrt && jrt->has_host && jrt->host.on_ui_change) {
+        jrt->host.on_ui_change(kind, key ? key : "", payload_json ? payload_json : "{}", jrt->host.userdata);
+    }
+}
+
+static JSValue js_ext_ui_set_status(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || argc < 1 || !JS_IsString(argv[0])) return JS_UNDEFINED;
+    char *key = js_val_to_cstr(ctx, argv[0]);
+    if (!key || !key[0]) { free(key); return JS_UNDEFINED; }
+    bool clear = (argc < 2 || JS_IsUndefined(argv[1]) || JS_IsNull(argv[1]));
+    char *text = clear ? NULL : js_val_to_cstr(ctx, argv[1]);
+    if (clear || !text || !text[0]) {
+        for (size_t i = 0; i < jrt->ui_status_count; i++) {
+            if (strcmp(jrt->ui_statuses[i].key, key) == 0) {
+                if (i + 1 < jrt->ui_status_count) {
+                    memmove(&jrt->ui_statuses[i], &jrt->ui_statuses[i + 1], (jrt->ui_status_count - i - 1) * sizeof(PiJsUiStatus));
+                }
+                jrt->ui_status_count--;
+                break;
+            }
+        }
+        StrBuf p; sb_init(&p);
+        sb_puts(&p, "{\"key\":"); json_write_escaped(&p, key); sb_puts(&p, ",\"text\":null}");
+        js_ext_emit_ui_change(jrt, "status", key, p.data);
+        sb_free(&p);
+        free(key); free(text);
+        return JS_UNDEFINED;
+    }
+
+    size_t idx = jrt->ui_status_count;
+    for (size_t i = 0; i < jrt->ui_status_count; i++) {
+        if (strcmp(jrt->ui_statuses[i].key, key) == 0) { idx = i; break; }
+    }
+    if (idx == jrt->ui_status_count) {
+        if (jrt->ui_status_count >= PI_JS_MAX_UI_STATUS) {
+            memmove(&jrt->ui_statuses[0], &jrt->ui_statuses[1], (PI_JS_MAX_UI_STATUS - 1) * sizeof(PiJsUiStatus));
+            idx = PI_JS_MAX_UI_STATUS - 1;
+        } else {
+            jrt->ui_status_count++;
+        }
+    }
+    snprintf(jrt->ui_statuses[idx].key, sizeof(jrt->ui_statuses[idx].key), "%s", key);
+    snprintf(jrt->ui_statuses[idx].text, sizeof(jrt->ui_statuses[idx].text), "%s", text);
+    StrBuf p; sb_init(&p);
+    sb_puts(&p, "{\"key\":"); json_write_escaped(&p, jrt->ui_statuses[idx].key);
+    sb_puts(&p, ",\"text\":"); json_write_escaped(&p, jrt->ui_statuses[idx].text);
+    sb_putc(&p, '}');
+    js_ext_emit_ui_change(jrt, "status", jrt->ui_statuses[idx].key, p.data);
+    sb_free(&p);
+    free(key); free(text);
+    return JS_UNDEFINED;
+}
+
+static size_t js_val_to_widget_lines(JSContext *ctx, JSValueConst val, char ***out_lines) {
+    *out_lines = NULL;
+    char **lines = NULL;
+    size_t n = 0;
+    if (JS_IsArray(val)) {
+        JSValue jlen = JS_GetPropertyStr(ctx, val, "length");
+        uint32_t alen = 0;
+        (void)JS_ToUint32(ctx, &alen, jlen);
+        JS_FreeValue(ctx, jlen);
+        if (alen > PI_JS_MAX_WIDGET_LINES) alen = PI_JS_MAX_WIDGET_LINES;
+        if (alen > 0) {
+            lines = (char **)calloc(alen, sizeof(char *));
+            if (lines) {
+                for (uint32_t i = 0; i < alen; i++) {
+                    JSValue it = JS_GetPropertyUint32(ctx, val, i);
+                    lines[n++] = js_val_to_cstr(ctx, it);
+                    JS_FreeValue(ctx, it);
+                }
+            }
+        }
+    } else if (JS_IsString(val)) {
+        char *s = js_val_to_cstr(ctx, val);
+        if (s && s[0]) {
+            lines = (char **)calloc(PI_JS_MAX_WIDGET_LINES, sizeof(char *));
+            if (lines) {
+                char *p = s;
+                while (*p && n < PI_JS_MAX_WIDGET_LINES) {
+                    char *nl = strchr(p, '\n');
+                    if (nl) *nl = '\0';
+                    lines[n++] = pi_strdup(p);
+                    if (!nl) break;
+                    p = nl + 1;
+                }
+            }
+        }
+        free(s);
+    }
+    *out_lines = lines;
+    return n;
+}
+
+static JSValue js_ext_ui_set_widget(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || argc < 1 || !JS_IsString(argv[0])) return JS_UNDEFINED;
+    char *key = js_val_to_cstr(ctx, argv[0]);
+    if (!key || !key[0]) { free(key); return JS_UNDEFINED; }
+
+    char placement[24] = "aboveEditor";
+    if (argc >= 3 && JS_IsObject(argv[2])) {
+        JSValue jp = JS_GetPropertyStr(ctx, argv[2], "placement");
+        if (JS_IsString(jp)) {
+            char *ps = js_val_to_cstr(ctx, jp);
+            if (ps && strcmp(ps, "belowEditor") == 0) snprintf(placement, sizeof(placement), "belowEditor");
+            free(ps);
+        }
+        JS_FreeValue(ctx, jp);
+    }
+
+    if (argc < 2 || JS_IsUndefined(argv[1]) || JS_IsNull(argv[1])) {
+        for (size_t i = 0; i < jrt->ui_widget_count; i++) {
+            if (strcmp(jrt->ui_widgets[i].key, key) == 0) {
+                js_ext_free_widget_lines(&jrt->ui_widgets[i]);
+                if (i + 1 < jrt->ui_widget_count) {
+                    memmove(&jrt->ui_widgets[i], &jrt->ui_widgets[i + 1], (jrt->ui_widget_count - i - 1) * sizeof(PiJsUiWidget));
+                }
+                jrt->ui_widget_count--;
+                break;
+            }
+        }
+        StrBuf p; sb_init(&p);
+        sb_puts(&p, "{\"key\":"); json_write_escaped(&p, key);
+        sb_puts(&p, ",\"placement\":"); json_write_escaped(&p, placement);
+        sb_puts(&p, ",\"lines\":[]}");
+        js_ext_emit_ui_change(jrt, "widget", key, p.data);
+        sb_free(&p);
+        free(key);
+        return JS_UNDEFINED;
+    }
+
+    char **lines = NULL;
+    size_t lcount = 0;
+    if (JS_IsFunction(ctx, argv[1])) {
+        JSValue tui_stub = JS_NewObject(ctx);
+        JSValue theme_stub = JS_NewObject(ctx);
+        JSValue args2[2] = { tui_stub, theme_stub };
+        JSValue comp = JS_Call(ctx, argv[1], JS_UNDEFINED, 2, args2);
+        JS_FreeValue(ctx, tui_stub);
+        JS_FreeValue(ctx, theme_stub);
+        if (JS_IsException(comp)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        } else if (JS_IsObject(comp)) {
+            JSValue rfn = JS_GetPropertyStr(ctx, comp, "render");
+            if (JS_IsFunction(ctx, rfn)) {
+                JSValue wval = JS_NewInt32(ctx, 80);
+                JSValue rendered = JS_Call(ctx, rfn, comp, 1, &wval);
+                JS_FreeValue(ctx, wval);
+                if (JS_IsException(rendered)) {
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                } else {
+                    lcount = js_val_to_widget_lines(ctx, rendered, &lines);
+                }
+                JS_FreeValue(ctx, rendered);
+            }
+            JS_FreeValue(ctx, rfn);
+        }
+        JS_FreeValue(ctx, comp);
+    } else {
+        lcount = js_val_to_widget_lines(ctx, argv[1], &lines);
+    }
+
+    size_t idx = jrt->ui_widget_count;
+    for (size_t i = 0; i < jrt->ui_widget_count; i++) {
+        if (strcmp(jrt->ui_widgets[i].key, key) == 0) { idx = i; break; }
+    }
+    if (idx == jrt->ui_widget_count) {
+        if (jrt->ui_widget_count >= PI_JS_MAX_UI_WIDGET) {
+            js_ext_free_widget_lines(&jrt->ui_widgets[0]);
+            memmove(&jrt->ui_widgets[0], &jrt->ui_widgets[1], (PI_JS_MAX_UI_WIDGET - 1) * sizeof(PiJsUiWidget));
+            idx = PI_JS_MAX_UI_WIDGET - 1;
+        } else {
+            jrt->ui_widget_count++;
+        }
+    } else {
+        js_ext_free_widget_lines(&jrt->ui_widgets[idx]);
+    }
+    snprintf(jrt->ui_widgets[idx].key, sizeof(jrt->ui_widgets[idx].key), "%s", key);
+    snprintf(jrt->ui_widgets[idx].placement, sizeof(jrt->ui_widgets[idx].placement), "%s", placement);
+    jrt->ui_widgets[idx].lines = lines;
+    jrt->ui_widgets[idx].line_count = lcount;
+
+    StrBuf p; sb_init(&p);
+    sb_puts(&p, "{\"key\":"); json_write_escaped(&p, jrt->ui_widgets[idx].key);
+    sb_puts(&p, ",\"placement\":"); json_write_escaped(&p, jrt->ui_widgets[idx].placement);
+    sb_puts(&p, ",\"lines\":[");
+    for (size_t i = 0; i < lcount; i++) {
+        if (i > 0) sb_putc(&p, ',');
+        json_write_escaped(&p, lines[i] ? lines[i] : "");
+    }
+    sb_puts(&p, "]}");
+    js_ext_emit_ui_change(jrt, "widget", jrt->ui_widgets[idx].key, p.data);
+    sb_free(&p);
+    free(key);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ext_ui_set_title(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt) return JS_UNDEFINED;
+    if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
+        jrt->ui_title[0] = '\0';
+    } else {
+        char *t = js_val_to_cstr(ctx, argv[0]);
+        snprintf(jrt->ui_title, sizeof(jrt->ui_title), "%s", t ? t : "");
+        free(t);
+    }
+    StrBuf p; sb_init(&p);
+    sb_puts(&p, "{\"title\":"); json_write_escaped(&p, jrt->ui_title); sb_putc(&p, '}');
+    js_ext_emit_ui_change(jrt, "title", "", p.data);
+    sb_free(&p);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ext_ui_set_working_message(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt) return JS_UNDEFINED;
+    if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
+        jrt->ui_working_msg[0] = '\0';
+    } else {
+        char *m = js_val_to_cstr(ctx, argv[0]);
+        snprintf(jrt->ui_working_msg, sizeof(jrt->ui_working_msg), "%s", m ? m : "");
+        free(m);
+    }
+    StrBuf p; sb_init(&p);
+    sb_puts(&p, "{\"message\":"); json_write_escaped(&p, jrt->ui_working_msg); sb_putc(&p, '}');
+    js_ext_emit_ui_change(jrt, "working_message", "", p.data);
+    sb_free(&p);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ext_custom_done(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)magic;
+    JS_SetPropertyStr(ctx, func_data[0], "called", JS_TRUE);
+    if (argc >= 1) {
+        JS_SetPropertyStr(ctx, func_data[0], "value", JS_DupValue(ctx, argv[0]));
+    } else {
+        JS_SetPropertyStr(ctx, func_data[0], "value", JS_UNDEFINED);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ext_ui_custom(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || argc < 1) return JS_UNDEFINED;
+
+    if (JS_IsFunction(ctx, argv[0])) {
+        JSValue state = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, state, "called", JS_FALSE);
+        JS_SetPropertyStr(ctx, state, "value", JS_UNDEFINED);
+        JSValue done_fn = JS_NewCFunctionData(ctx, js_ext_custom_done, 1, 0, 1, &state);
+        JSValue tui_stub = JS_NewObject(ctx);
+        JSValue theme_stub = JS_NewObject(ctx);
+        JSValue kb_stub = JS_NewObject(ctx);
+        JSValue args4[4] = { tui_stub, theme_stub, kb_stub, done_fn };
+        JSValue comp = JS_Call(ctx, argv[0], JS_UNDEFINED, 4, args4);
+        JS_FreeValue(ctx, tui_stub);
+        JS_FreeValue(ctx, theme_stub);
+        JS_FreeValue(ctx, kb_stub);
+        JS_FreeValue(ctx, done_fn);
+
+        if (JS_IsException(comp)) {
+            JSValue ex = JS_GetException(ctx);
+            JS_FreeValue(ctx, ex);
+            JS_FreeValue(ctx, state);
+            return JS_UNDEFINED;
+        }
+        JSValue jcalled = JS_GetPropertyStr(ctx, state, "called");
+        bool called = (JS_ToBool(ctx, jcalled) == 1);
+        JS_FreeValue(ctx, jcalled);
+        if (called) {
+            JSValue val = JS_GetPropertyStr(ctx, state, "value");
+            JS_FreeValue(ctx, comp);
+            JS_FreeValue(ctx, state);
+            return val;
+        }
+        JS_FreeValue(ctx, state);
+
+        char *overlay_out = NULL;
+        if (JS_IsObject(comp)) {
+            JSValue rfn = JS_GetPropertyStr(ctx, comp, "render");
+            if (JS_IsFunction(ctx, rfn)) {
+                JSValue wval = JS_NewInt32(ctx, 80);
+                JSValue rendered = JS_Call(ctx, rfn, comp, 1, &wval);
+                JS_FreeValue(ctx, wval);
+                if (!JS_IsException(rendered)) {
+                    char **lines = NULL;
+                    size_t ln = js_val_to_widget_lines(ctx, rendered, &lines);
+                    StrBuf sb; sb_init(&sb);
+                    for (size_t i = 0; i < ln; i++) {
+                        if (i > 0) sb_putc(&sb, '\n');
+                        sb_puts(&sb, lines[i] ? lines[i] : "");
+                        free(lines[i]);
+                    }
+                    free(lines);
+                    overlay_out = sb_take(&sb);
+                } else {
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                }
+                JS_FreeValue(ctx, rendered);
+            }
+            JS_FreeValue(ctx, rfn);
+        }
+        JS_FreeValue(ctx, comp);
+        snprintf(jrt->ui_overlay_title, sizeof(jrt->ui_overlay_title), "overlay");
+        free(jrt->ui_overlay_text);
+        jrt->ui_overlay_text = overlay_out ? pi_strdup(overlay_out) : pi_strdup("");
+        StrBuf p; sb_init(&p);
+        sb_puts(&p, "{\"title\":\"overlay\",\"text\":");
+        json_write_escaped(&p, jrt->ui_overlay_text);
+        sb_putc(&p, '}');
+        js_ext_emit_ui_change(jrt, "overlay", "overlay", p.data);
+        sb_free(&p);
+        JSValue ret = JS_NewString(ctx, overlay_out ? overlay_out : "");
+        free(overlay_out);
+        return ret;
+    }
+
+    if (JS_IsObject(argv[0])) {
+        JSValue jopts = JS_GetPropertyStr(ctx, argv[0], "options");
+        if (JS_IsArray(jopts)) {
+            JSValue jtitle = JS_GetPropertyStr(ctx, argv[0], "title");
+            JSValue a2[2] = { JS_IsString(jtitle) ? jtitle : JS_NewString(ctx, "Select"), jopts };
+            JSValue sel_res = js_ext_ui_select(ctx, JS_UNDEFINED, 2, a2);
+            if (!JS_IsString(jtitle)) JS_FreeValue(ctx, a2[0]);
+            JS_FreeValue(ctx, jtitle);
+            JS_FreeValue(ctx, jopts);
+            return sel_res;
+        }
+        JS_FreeValue(ctx, jopts);
+
+        JSValue jtitle = JS_GetPropertyStr(ctx, argv[0], "title");
+        char *title = JS_IsString(jtitle) ? js_val_to_cstr(ctx, jtitle) : pi_strdup("overlay");
+        JS_FreeValue(ctx, jtitle);
+        JSValue jlines = JS_GetPropertyStr(ctx, argv[0], "lines");
+        char **lines = NULL;
+        size_t ln = js_val_to_widget_lines(ctx, jlines, &lines);
+        JS_FreeValue(ctx, jlines);
+        StrBuf sb; sb_init(&sb);
+        for (size_t i = 0; i < ln; i++) {
+            if (i > 0) sb_putc(&sb, '\n');
+            sb_puts(&sb, lines[i] ? lines[i] : "");
+            free(lines[i]);
+        }
+        free(lines);
+        snprintf(jrt->ui_overlay_title, sizeof(jrt->ui_overlay_title), "%s", title ? title : "overlay");
+        free(jrt->ui_overlay_text);
+        jrt->ui_overlay_text = sb_take(&sb);
+        StrBuf p; sb_init(&p);
+        sb_puts(&p, "{\"title\":"); json_write_escaped(&p, jrt->ui_overlay_title);
+        sb_puts(&p, ",\"text\":"); json_write_escaped(&p, jrt->ui_overlay_text);
+        sb_putc(&p, '}');
+        js_ext_emit_ui_change(jrt, "overlay", jrt->ui_overlay_title, p.data);
+        sb_free(&p);
+        free(title);
+        return JS_NewString(ctx, jrt->ui_overlay_text);
+    }
+    return JS_UNDEFINED;
+}
+
 static JSValue build_js_ext_ctx(JSContext *ctx, PiJsExtRuntime *jrt) {
     JSValue c = JS_NewObject(ctx);
     const char *cwd = (jrt && jrt->has_host && jrt->host.get_cwd) ? jrt->host.get_cwd(jrt->host.userdata) : "";
@@ -701,6 +1083,11 @@ static JSValue build_js_ext_ctx(JSContext *ctx, PiJsExtRuntime *jrt) {
     JS_SetPropertyStr(ctx, ui, "confirm", JS_NewCFunction(ctx, js_ext_ui_confirm, "confirm", 2));
     JS_SetPropertyStr(ctx, ui, "select", JS_NewCFunction(ctx, js_ext_ui_select, "select", 2));
     JS_SetPropertyStr(ctx, ui, "input", JS_NewCFunction(ctx, js_ext_ui_input, "input", 2));
+    JS_SetPropertyStr(ctx, ui, "setStatus", JS_NewCFunction(ctx, js_ext_ui_set_status, "setStatus", 2));
+    JS_SetPropertyStr(ctx, ui, "setWidget", JS_NewCFunction(ctx, js_ext_ui_set_widget, "setWidget", 3));
+    JS_SetPropertyStr(ctx, ui, "setTitle", JS_NewCFunction(ctx, js_ext_ui_set_title, "setTitle", 1));
+    JS_SetPropertyStr(ctx, ui, "setWorkingMessage", JS_NewCFunction(ctx, js_ext_ui_set_working_message, "setWorkingMessage", 1));
+    JS_SetPropertyStr(ctx, ui, "custom", JS_NewCFunction(ctx, js_ext_ui_custom, "custom", 2));
     JS_SetPropertyStr(ctx, c, "ui", ui);
     return c;
 }
@@ -1518,6 +1905,21 @@ char *pi_js_ext_exec_rpc_command(PiJsExtRuntime *jrt, const char *name, const ch
     return pi_strdup("unknown JS RPC command");
 }
 
+static JSValue js_ext_tool_on_update(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)magic;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    if (!jrt || argc < 1) return JS_UNDEFINED;
+    char *cid = js_val_to_cstr(ctx, func_data[0]);
+    char *tname = js_val_to_cstr(ctx, func_data[1]);
+    bool dummy_err = false;
+    char *partial = extract_tool_content_result(ctx, argv[0], &dummy_err);
+    pi_js_ext_fire_tool_execution_update(jrt, cid, tname, partial);
+    free(cid);
+    free(tname);
+    free(partial);
+    return JS_UNDEFINED;
+}
+
 char *pi_js_ext_exec_tool(
     PiJsExtRuntime *jrt,
     const char *tool_name,
@@ -1549,10 +1951,16 @@ char *pi_js_ext_exec_tool(
                 /* Upstream signature: execute(toolCallId, params, signal, onUpdate, ctx) */
                 char *cid = pi_rand_id();
                 JSValue ectx = build_js_ext_ctx(ctx, jrt);
-                JSValue argv5[5] = { JS_NewString(ctx, cid), arg, JS_NULL, JS_NULL, ectx };
+                JSValue cid_val = JS_NewString(ctx, cid);
+                JSValue tname_val = JS_NewString(ctx, tool_name);
+                JSValue upd_data[2] = { cid_val, tname_val };
+                JSValue on_update = JS_NewCFunctionData(ctx, js_ext_tool_on_update, 1, 0, 2, upd_data);
+                JSValue argv5[5] = { cid_val, arg, JS_NULL, on_update, ectx };
                 free(cid);
                 res = JS_Call(ctx, *fn, JS_UNDEFINED, 5, argv5);
-                JS_FreeValue(ctx, argv5[0]);
+                JS_FreeValue(ctx, cid_val);
+                JS_FreeValue(ctx, tname_val);
+                JS_FreeValue(ctx, on_update);
                 JS_FreeValue(ctx, ectx);
             } else {
                 res = JS_Call(ctx, *fn, JS_UNDEFINED, 1, &arg);
@@ -1973,10 +2381,12 @@ void pi_js_ext_fire_thinking_select(PiJsExtRuntime *jrt, const char *level, cons
 
 bool pi_js_ext_fire_session_before(PiJsExtRuntime *jrt, const char *event_name, const char *detail) {
     if (!jrt || !jrt->ctx || jrt->hook_count == 0 || !event_name) return true;
+    const char *match_ev = event_name;
+    if (strcmp(event_name, "session_before_tree") == 0) match_ev = "session_before_tree";
     JSContext *ctx = (JSContext *)jrt->ctx;
     JSValue ectx = build_js_ext_ctx(ctx, jrt);
     for (size_t i = 0; i < jrt->hook_count; i++) {
-        if (!jrt->hooks[i].active || !jrt->hooks[i].event || strcmp(jrt->hooks[i].event, event_name) != 0) continue;
+        if (!jrt->hooks[i].active || !jrt->hooks[i].event || strcmp(jrt->hooks[i].event, match_ev) != 0) continue;
         JSValue ev = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, event_name));
         JS_SetPropertyStr(ctx, ev, "detail", JS_NewString(ctx, detail ? detail : ""));
@@ -2019,6 +2429,8 @@ void pi_js_ext_fire_session_event(PiJsExtRuntime *jrt, const char *event_name, c
     else if (strcmp(event_name, "session_before_compact") == 0) fire_simple_event(jrt, "session_before_compact", ev);
     else if (strcmp(event_name, "session_before_fork") == 0) fire_simple_event(jrt, "session_before_fork", ev);
     else if (strcmp(event_name, "session_before_switch") == 0) fire_simple_event(jrt, "session_before_switch", ev);
+    else if (strcmp(event_name, "session_before_tree") == 0) fire_simple_event(jrt, "session_before_tree", ev);
+    else if (strcmp(event_name, "session_tree") == 0) fire_simple_event(jrt, "session_tree", ev);
     else if (strcmp(event_name, "user_bash") == 0) fire_simple_event(jrt, "user_bash", ev);
     else fire_simple_event(jrt, event_name, ev);
     JS_FreeValue(ctx, ev);
@@ -2114,6 +2526,248 @@ bool pi_js_ext_fire_project_trust(PiJsExtRuntime *jrt, const char *cwd, bool def
     }
     JS_FreeValue(ctx, ectx);
     return trusted;
+}
+
+bool pi_js_ext_has_listener(const PiJsExtRuntime *jrt, const char *event_name) {
+    if (!jrt || !jrt->ctx || jrt->hook_count == 0 || !event_name) return false;
+    for (size_t i = 0; i < jrt->hook_count; i++) {
+        if (jrt->hooks[i].active && jrt->hooks[i].event && strcmp(jrt->hooks[i].event, event_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static char *sanitize_header_part(const char *s) {
+    StrBuf sb; sb_init(&sb);
+    for (const char *p = s ? s : ""; *p; p++) {
+        if (*p == '\r' || *p == '\n') continue;
+        sb_putc(&sb, *p);
+    }
+    return sb_take(&sb);
+}
+
+static void collect_headers_from_js_obj(JSContext *ctx, JSValueConst obj, char ***hdrs, size_t *count) {
+    if (!JS_IsObject(obj)) return;
+    JSPropertyEnum *tab = NULL;
+    uint32_t len = 0;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, obj, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0) return;
+    for (uint32_t i = 0; i < len && *count < 16; i++) {
+        const char *k = JS_AtomToCString(ctx, tab[i].atom);
+        JSValue v = JS_GetProperty(ctx, obj, tab[i].atom);
+        if (k && k[0] && (JS_IsString(v) || JS_IsNumber(v) || JS_IsBool(v))) {
+            char *sk = sanitize_header_part(k);
+            char *rawv = js_val_to_cstr(ctx, v);
+            char *sv = sanitize_header_part(rawv);
+            free(rawv);
+            if (sk[0] && !strchr(sk, ':')) {
+                StrBuf line; sb_init(&line);
+                sb_printf(&line, "%s: %s", sk, sv);
+                char **nh = (char **)realloc(*hdrs, (*count + 1) * sizeof(char *));
+                if (nh) {
+                    *hdrs = nh;
+                    (*hdrs)[(*count)++] = sb_take(&line);
+                } else {
+                    sb_free(&line);
+                }
+            }
+            free(sk);
+            free(sv);
+        }
+        JS_FreeValue(ctx, v);
+        if (k) JS_FreeCString(ctx, k);
+    }
+    for (uint32_t i = 0; i < len; i++) JS_FreeAtom(ctx, tab[i].atom);
+    js_free(ctx, tab);
+}
+
+void pi_js_ext_fire_before_provider_headers(PiJsExtRuntime *jrt, const char *provider, const char *model, char ***extra_hdrs_out, size_t *extra_count_out) {
+    if (extra_hdrs_out) *extra_hdrs_out = NULL;
+    if (extra_count_out) *extra_count_out = 0;
+    if (!pi_js_ext_has_listener(jrt, "before_provider_headers")) return;
+
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ectx = build_js_ext_ctx(ctx, jrt);
+    JSValue hdrs_obj = JS_NewObject(ctx);
+    char **hdrs = NULL;
+    size_t count = 0;
+
+    for (size_t i = 0; i < jrt->hook_count; i++) {
+        if (!jrt->hooks[i].active || !jrt->hooks[i].event || strcmp(jrt->hooks[i].event, "before_provider_headers") != 0) continue;
+        JSValue ev = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "before_provider_headers"));
+        JS_SetPropertyStr(ctx, ev, "provider", JS_NewString(ctx, provider ? provider : ""));
+        JS_SetPropertyStr(ctx, ev, "model", JS_NewString(ctx, model ? model : ""));
+        JS_SetPropertyStr(ctx, ev, "headers", JS_DupValue(ctx, hdrs_obj));
+        JSValue *fn = (JSValue *)jrt->hooks[i].js_fn_opaque;
+        JSValue argv2[2] = { ev, ectx };
+        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 2, argv2);
+        JS_FreeValue(ctx, ev);
+        if (JS_IsException(res)) {
+            char *e = format_exception(ctx);
+            fprintf(stderr, "js-ext before_provider_headers error: %s\n", e);
+            free(e);
+        } else if (JS_IsObject(res)) {
+            JSValue rh = JS_GetPropertyStr(ctx, res, "headers");
+            if (JS_IsObject(rh)) {
+                collect_headers_from_js_obj(ctx, rh, &hdrs, &count);
+            }
+            JS_FreeValue(ctx, rh);
+        }
+        JS_FreeValue(ctx, res);
+    }
+    collect_headers_from_js_obj(ctx, hdrs_obj, &hdrs, &count);
+    JS_FreeValue(ctx, hdrs_obj);
+    JS_FreeValue(ctx, ectx);
+
+    if (extra_hdrs_out) *extra_hdrs_out = hdrs;
+    else {
+        for (size_t i = 0; i < count; i++) free(hdrs[i]);
+        free(hdrs);
+    }
+    if (extra_count_out) *extra_count_out = count;
+}
+
+bool pi_js_ext_fire_cache_warming_decision(PiJsExtRuntime *jrt, const char *provider, const char *model, size_t msg_count, bool default_warm) {
+    if (!pi_js_ext_has_listener(jrt, "cache_warming_decision")) return default_warm;
+    bool warm = default_warm;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ectx = build_js_ext_ctx(ctx, jrt);
+    for (size_t i = 0; i < jrt->hook_count; i++) {
+        if (!jrt->hooks[i].active || !jrt->hooks[i].event || strcmp(jrt->hooks[i].event, "cache_warming_decision") != 0) continue;
+        JSValue ev = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "cache_warming_decision"));
+        JS_SetPropertyStr(ctx, ev, "provider", JS_NewString(ctx, provider ? provider : ""));
+        JS_SetPropertyStr(ctx, ev, "model", JS_NewString(ctx, model ? model : ""));
+        JS_SetPropertyStr(ctx, ev, "messageCount", JS_NewInt32(ctx, (int32_t)msg_count));
+        JS_SetPropertyStr(ctx, ev, "shouldWarm", JS_NewBool(ctx, warm ? 1 : 0));
+        JSValue *fn = (JSValue *)jrt->hooks[i].js_fn_opaque;
+        JSValue argv2[2] = { ev, ectx };
+        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 2, argv2);
+        JS_FreeValue(ctx, ev);
+        if (JS_IsException(res)) {
+            char *e = format_exception(ctx);
+            fprintf(stderr, "js-ext cache_warming_decision error: %s\n", e);
+            free(e);
+        } else if (JS_IsObject(res)) {
+            JSValue jw = JS_GetPropertyStr(ctx, res, "warm");
+            if (JS_IsBool(jw)) warm = (JS_ToBool(ctx, jw) == 1);
+            JS_FreeValue(ctx, jw);
+            JSValue jcan = JS_GetPropertyStr(ctx, res, "cancel");
+            if (JS_IsBool(jcan) && JS_ToBool(ctx, jcan) == 1) warm = false;
+            JS_FreeValue(ctx, jcan);
+            JSValue jact = JS_GetPropertyStr(ctx, res, "action");
+            if (JS_IsString(jact)) {
+                const char *a = JS_ToCString(ctx, jact);
+                if (a && strcmp(a, "skip") == 0) warm = false;
+                else if (a && strcmp(a, "warm") == 0) warm = true;
+                if (a) JS_FreeCString(ctx, a);
+            }
+            JS_FreeValue(ctx, jact);
+        }
+        JS_FreeValue(ctx, res);
+    }
+    JS_FreeValue(ctx, ectx);
+    return warm;
+}
+
+void pi_js_ext_fire_provider_stream_event(PiJsExtRuntime *jrt, const char *provider, const char *model, const char *sse_event, const char *data_json) {
+    if (!pi_js_ext_has_listener(jrt, "provider_stream_event")) return;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "provider_stream_event"));
+    JS_SetPropertyStr(ctx, ev, "provider", JS_NewString(ctx, provider ? provider : ""));
+    JS_SetPropertyStr(ctx, ev, "model", JS_NewString(ctx, model ? model : ""));
+    JS_SetPropertyStr(ctx, ev, "event", JS_NewString(ctx, sse_event ? sse_event : ""));
+    const char *dj = data_json ? data_json : "";
+    JSValue parsed = (dj[0] == '{' || dj[0] == '[') ? JS_ParseJSON(ctx, dj, strlen(dj), "<sse>") : JS_EXCEPTION;
+    if (JS_IsException(parsed)) {
+        if (dj[0] == '{' || dj[0] == '[') JS_FreeValue(ctx, JS_GetException(ctx));
+        parsed = JS_NewString(ctx, dj);
+    }
+    JS_SetPropertyStr(ctx, ev, "data", parsed);
+    fire_simple_event(jrt, "provider_stream_event", ev);
+    JS_FreeValue(ctx, ev);
+}
+
+void pi_js_ext_fire_tool_execution_update(PiJsExtRuntime *jrt, const char *tool_call_id, const char *tool_name, const char *partial_text) {
+    if (!pi_js_ext_has_listener(jrt, "tool_execution_update")) return;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "tool_execution_update"));
+    JS_SetPropertyStr(ctx, ev, "toolCallId", JS_NewString(ctx, tool_call_id ? tool_call_id : ""));
+    JS_SetPropertyStr(ctx, ev, "toolName", JS_NewString(ctx, tool_name ? tool_name : ""));
+    JSValue pr = JS_NewObject(ctx);
+    JSValue arr = JS_NewArray(ctx);
+    JSValue c0 = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, c0, "type", JS_NewString(ctx, "text"));
+    JS_SetPropertyStr(ctx, c0, "text", JS_NewString(ctx, partial_text ? partial_text : ""));
+    JS_SetPropertyUint32(ctx, arr, 0, c0);
+    JS_SetPropertyStr(ctx, pr, "content", arr);
+    JS_SetPropertyStr(ctx, ev, "partialResult", pr);
+    fire_simple_event(jrt, "tool_execution_update", ev);
+    JS_FreeValue(ctx, ev);
+}
+
+void pi_js_ext_format_status_bar(const PiJsExtRuntime *jrt, StrBuf *out) {
+    if (!jrt || !out || jrt->ui_status_count == 0) return;
+    for (size_t i = 0; i < jrt->ui_status_count; i++) {
+        if (out->len > 0) sb_puts(out, " | ");
+        sb_puts(out, jrt->ui_statuses[i].text);
+    }
+}
+
+size_t pi_js_ext_collect_widget_lines(const PiJsExtRuntime *jrt, const char *placement, const char **out_lines, size_t max_lines) {
+    if (!jrt || !out_lines || max_lines == 0) return 0;
+    const char *want = (placement && placement[0]) ? placement : "aboveEditor";
+    size_t n = 0;
+    for (size_t i = 0; i < jrt->ui_widget_count && n < max_lines; i++) {
+        const char *pl = jrt->ui_widgets[i].placement[0] ? jrt->ui_widgets[i].placement : "aboveEditor";
+        if (strcmp(pl, want) != 0) continue;
+        for (size_t j = 0; j < jrt->ui_widgets[i].line_count && n < max_lines; j++) {
+            out_lines[n++] = jrt->ui_widgets[i].lines[j] ? jrt->ui_widgets[i].lines[j] : "";
+        }
+    }
+    return n;
+}
+
+char *pi_js_ext_get_ui_snapshot_json(const PiJsExtRuntime *jrt) {
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"statuses\":{");
+    if (jrt) {
+        for (size_t i = 0; i < jrt->ui_status_count; i++) {
+            if (i > 0) sb_putc(&sb, ',');
+            json_write_escaped(&sb, jrt->ui_statuses[i].key);
+            sb_putc(&sb, ':');
+            json_write_escaped(&sb, jrt->ui_statuses[i].text);
+        }
+    }
+    sb_puts(&sb, "},\"widgets\":[");
+    if (jrt) {
+        for (size_t i = 0; i < jrt->ui_widget_count; i++) {
+            if (i > 0) sb_putc(&sb, ',');
+            sb_puts(&sb, "{\"key\":");
+            json_write_escaped(&sb, jrt->ui_widgets[i].key);
+            sb_puts(&sb, ",\"placement\":");
+            json_write_escaped(&sb, jrt->ui_widgets[i].placement);
+            sb_puts(&sb, ",\"lines\":[");
+            for (size_t j = 0; j < jrt->ui_widgets[i].line_count; j++) {
+                if (j > 0) sb_putc(&sb, ',');
+                json_write_escaped(&sb, jrt->ui_widgets[i].lines[j] ? jrt->ui_widgets[i].lines[j] : "");
+            }
+            sb_puts(&sb, "]}");
+        }
+    }
+    sb_puts(&sb, "],\"title\":");
+    json_write_escaped(&sb, (jrt && jrt->ui_title[0]) ? jrt->ui_title : "");
+    sb_puts(&sb, ",\"working_message\":");
+    json_write_escaped(&sb, (jrt && jrt->ui_working_msg[0]) ? jrt->ui_working_msg : "");
+    sb_puts(&sb, ",\"overlay\":{\"title\":");
+    json_write_escaped(&sb, (jrt && jrt->ui_overlay_title[0]) ? jrt->ui_overlay_title : "");
+    sb_puts(&sb, ",\"text\":");
+    json_write_escaped(&sb, (jrt && jrt->ui_overlay_text) ? jrt->ui_overlay_text : "");
+    sb_puts(&sb, "}}");
+    return sb_take(&sb);
 }
 
 char *pi_js_ext_run_command(PiJsExtRuntime *jrt, const char *name, const char *args, bool *found_out, bool *is_error_out) {

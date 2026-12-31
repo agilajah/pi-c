@@ -1173,6 +1173,7 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         if (resolved) {
             if (pi_js_ext_fire_session_before(&ag->js_ext, "session_before_switch", resolved)) {
                 ok = pi_session_load(&ag->session, resolved);
+                if (ok) pi_js_ext_fire_session_event(&ag->js_ext, "session_tree", resolved);
             }
         }
         StrBuf sb; sb_init(&sb);
@@ -1209,8 +1210,11 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_free(&sum);
     } else if (strcmp(type, "fork") == 0) {
         char ferr[128] = {0};
-        bool ok = pi_js_ext_fire_session_before(&ag->js_ext, "session_before_fork", ag->session.session_id ? ag->session.session_id : "") &&
+        const char *sid_before = ag->session.session_id ? ag->session.session_id : "";
+        bool ok = pi_js_ext_fire_session_before(&ag->js_ext, "session_before_fork", sid_before) &&
+                  pi_js_ext_fire_session_before(&ag->js_ext, "session_before_tree", sid_before) &&
                   pi_session_fork(&ag->session, ag->model ? ag->model->id : "", ferr, sizeof(ferr));
+        if (ok) pi_js_ext_fire_session_event(&ag->js_ext, "session_tree", ag->session.session_id ? ag->session.session_id : "");
         StrBuf sb; sb_init(&sb);
         sb_puts(&sb, "{\"type\":\"response\",\"command\":\"fork\",\"id\":");
         json_write_escaped(&sb, id);
@@ -1235,6 +1239,17 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_free(&sb);
     } else if (strcmp(type, "get_messages") == 0) {
         emit_get_messages_response(rpc, id);
+    } else if (strcmp(type, "get_ui") == 0) {
+        char *snap = pi_js_ext_get_ui_snapshot_json(&ag->js_ext);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"get_ui\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_puts(&sb, ",\"success\":true,\"data\":");
+        sb_puts(&sb, snap ? snap : "{}");
+        sb_putc(&sb, '}');
+        free(snap);
+        rpc_emit_line(rpc, sb.data);
+        sb_free(&sb);
     } else if (strcmp(type, "new_session") == 0) {
         if (!pi_js_ext_fire_session_before(&ag->js_ext, "session_before_switch", "new_session")) {
             emit_simple_ack(rpc, "new_session", id, false, "cancelled by extension");
@@ -1322,6 +1337,36 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
     json_free(cmd);
 }
 
+static void rpc_on_ui_change(const char *kind, const char *key, const char *payload_json, void *ud) {
+    (void)key;
+    RpcState *rpc = (RpcState *)ud;
+    if (!rpc || !kind) return;
+    const char *ev_type = "ui_change";
+    if (strcmp(kind, "status") == 0) ev_type = "ui_status";
+    else if (strcmp(kind, "widget") == 0) ev_type = "ui_widget";
+    else if (strcmp(kind, "title") == 0) ev_type = "ui_title";
+    else if (strcmp(kind, "working_message") == 0) ev_type = "ui_working_message";
+    else if (strcmp(kind, "overlay") == 0) ev_type = "ui_overlay";
+
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"type\":");
+    json_write_escaped(&sb, ev_type);
+    char jerr[128];
+    JsonVal *pv = (payload_json && payload_json[0]) ? json_parse(payload_json, jerr, sizeof(jerr)) : NULL;
+    if (pv && pv->type == JSON_OBJ && pv->obj_len > 0) {
+        for (size_t i = 0; i < pv->obj_len; i++) {
+            sb_putc(&sb, ',');
+            json_write_escaped(&sb, pv->obj_pairs[i].key);
+            sb_putc(&sb, ':');
+            json_stringify(pv->obj_pairs[i].val, &sb);
+        }
+    }
+    json_free(pv);
+    sb_putc(&sb, '}');
+    rpc_emit_line(rpc, sb.data);
+    sb_free(&sb);
+}
+
 /* ---------- RPC mode (non-blocking JSONL stdin -> non-blocking JSONL stdout) ---------- */
 int pi_run_rpc(PiAgent *ag) {
     RpcState rpc;
@@ -1342,15 +1387,54 @@ int pi_run_rpc(PiAgent *ag) {
     void *old_host = ag->ext.ctx.host_ctx;
     char *(*old_steer)(void *) = ag->drain_steer;
     void *old_steer_ud = ag->steer_userdata;
+    void (*old_ui)(const char *, const char *, const char *, void *) = ag->on_ui_change;
+    void *old_ui_ud = ag->ui_change_userdata;
 
     ag->ext.ctx.confirm = rpc_ext_confirm;
     ag->ext.ctx.ask = rpc_ext_ask;
     ag->ext.ctx.host_ctx = &rpc;
     ag->drain_steer = rpc_drain_steer;
     ag->steer_userdata = &rpc;
+    ag->on_ui_change = rpc_on_ui_change;
+    ag->ui_change_userdata = &rpc;
     pi_set_poll_tick(rpc_poll_tick, &rpc);
 
     emit_session_event(&rpc, ag);
+
+    /* Replay any ctx.ui state populated during session_start before RPC started. */
+    for (size_t i = 0; i < ag->js_ext.ui_status_count; i++) {
+        StrBuf p; sb_init(&p);
+        sb_puts(&p, "{\"key\":"); json_write_escaped(&p, ag->js_ext.ui_statuses[i].key);
+        sb_puts(&p, ",\"text\":"); json_write_escaped(&p, ag->js_ext.ui_statuses[i].text);
+        sb_putc(&p, '}');
+        rpc_on_ui_change("status", ag->js_ext.ui_statuses[i].key, p.data, &rpc);
+        sb_free(&p);
+    }
+    for (size_t i = 0; i < ag->js_ext.ui_widget_count; i++) {
+        StrBuf p; sb_init(&p);
+        sb_puts(&p, "{\"key\":"); json_write_escaped(&p, ag->js_ext.ui_widgets[i].key);
+        sb_puts(&p, ",\"placement\":"); json_write_escaped(&p, ag->js_ext.ui_widgets[i].placement);
+        sb_puts(&p, ",\"lines\":[");
+        for (size_t j = 0; j < ag->js_ext.ui_widgets[i].line_count; j++) {
+            if (j > 0) sb_putc(&p, ',');
+            json_write_escaped(&p, ag->js_ext.ui_widgets[i].lines[j] ? ag->js_ext.ui_widgets[i].lines[j] : "");
+        }
+        sb_puts(&p, "]}");
+        rpc_on_ui_change("widget", ag->js_ext.ui_widgets[i].key, p.data, &rpc);
+        sb_free(&p);
+    }
+    if (ag->js_ext.ui_title[0]) {
+        StrBuf p; sb_init(&p);
+        sb_puts(&p, "{\"title\":"); json_write_escaped(&p, ag->js_ext.ui_title); sb_putc(&p, '}');
+        rpc_on_ui_change("title", "", p.data, &rpc);
+        sb_free(&p);
+    }
+    if (ag->js_ext.ui_working_msg[0]) {
+        StrBuf p; sb_init(&p);
+        sb_puts(&p, "{\"message\":"); json_write_escaped(&p, ag->js_ext.ui_working_msg); sb_putc(&p, '}');
+        rpc_on_ui_change("working_message", "", p.data, &rpc);
+        sb_free(&p);
+    }
 
     while (!rpc.quit && !rpc.stdout_broken) {
         char *queued = rpc_q_pop(&rpc.pending_cmds);
@@ -1375,6 +1459,8 @@ int pi_run_rpc(PiAgent *ag) {
     ag->ext.ctx.host_ctx = old_host;
     ag->drain_steer = old_steer;
     ag->steer_userdata = old_steer_ud;
+    ag->on_ui_change = old_ui;
+    ag->ui_change_userdata = old_ui_ud;
 
     if (rpc.stdout_flags_saved) {
         (void)fcntl(STDOUT_FILENO, F_SETFL, rpc.stdout_orig_flags);

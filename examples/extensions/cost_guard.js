@@ -82,8 +82,11 @@ export default function (pi) {
 
   pi.on("turn_end", (_ev, ctx) => {
     if (ctx && ctx.model) activeModel = ctx.model;
-    if (limitUsd <= 0) return;
     const s = snapshot(ctx);
+    if (ctx && ctx.ui && ctx.ui.setStatus) {
+      ctx.ui.setStatus("cost", "$" + s.estimatedUsd.toFixed(4));
+    }
+    if (limitUsd <= 0) return;
     const ratio = s.estimatedUsd / limitUsd;
     if (ratio >= 1.0) {
       pi.notify("error", `Budget reached: $${s.estimatedUsd.toFixed(4)} / $${limitUsd.toFixed(4)}`);

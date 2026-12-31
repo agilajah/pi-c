@@ -363,6 +363,7 @@ typedef struct TuiState {
     char *queued_prompts[16];
     size_t queued_count;
 
+    char last_ui_title[128];
     bool quit;
     int64_t last_ctrl_c_ms;
 } TuiState;
@@ -1505,9 +1506,22 @@ static void render_frame(TuiState *ts) {
     if (ts->ac_active) ac_h = (int)(ts->ac_match_count > 6 ? 6 : ts->ac_match_count);
     int mod_h = modal_height(ts);
 
+    const char *w_above[6];
+    size_t w_above_n = pi_js_ext_collect_widget_lines(&ts->ag->js_ext, "aboveEditor", w_above, 6);
+    const char *w_below[4];
+    size_t w_below_n = pi_js_ext_collect_widget_lines(&ts->ag->js_ext, "belowEditor", w_below, 4);
+
+    if (strcmp(ts->last_ui_title, ts->ag->js_ext.ui_title) != 0) {
+        snprintf(ts->last_ui_title, sizeof(ts->last_ui_title), "%s", ts->ag->js_ext.ui_title);
+        if (ts->last_ui_title[0]) {
+            fprintf(stdout, "\x1b]2;%s\x07", ts->last_ui_title);
+            fflush(stdout);
+        }
+    }
+
     int footer_h = 2;
     int editor_box_h = ed_vis + 2; /* top border + input lines + bottom border */
-    int view_h = rows - footer_h - editor_box_h - ac_h - mod_h;
+    int view_h = rows - footer_h - editor_box_h - ac_h - mod_h - (int)w_above_n - (int)w_below_n;
     if (view_h < 2) view_h = 2;
 
     size_t tr_n = 0;
@@ -1560,6 +1574,17 @@ static void render_frame(TuiState *ts) {
         sb_free(&ln);
     }
 
+    /* 3b. Extension widgets above editor */
+    if (w_above_n > 0) {
+        StrBuf wl; sb_init(&wl);
+        for (size_t wi = 0; wi < w_above_n; wi++) {
+            sb_reset(&wl);
+            sb_printf(&wl, "%s%s%s", PI_FG_CYAN, w_above[wi], PI_RST);
+            pi_screen_push_line(&ts->sc, wl.data);
+        }
+        sb_free(&wl);
+    }
+
     /* 4. Editor box with thinking-level border + spinner */
     const char *bcol = thinking_border_color(ts->ag->thinking);
     StrBuf top; sb_init(&top);
@@ -1567,7 +1592,8 @@ static void render_frame(TuiState *ts) {
     if (ts->busy) {
         int64_t elapsed = pi_now_ms() - ts->busy_start_ms;
         if (elapsed < 0) elapsed = 0;
-        const char *phase = ts->busy_phase ? ts->busy_phase : "Working";
+        const char *phase = ts->ag->js_ext.ui_working_msg[0] ? ts->ag->js_ext.ui_working_msg
+                          : (ts->busy_phase ? ts->busy_phase : "Working");
         char label[144];
         if (ts->queued_count > 0) {
             snprintf(label, sizeof(label), "── %s %s %.1fs [queued: %zu] (esc stop) ",
@@ -1623,6 +1649,17 @@ static void render_frame(TuiState *ts) {
     pi_screen_push_line(&ts->sc, bot.data);
     sb_free(&bot);
 
+    /* 4b. Extension widgets below editor */
+    if (w_below_n > 0) {
+        StrBuf wl; sb_init(&wl);
+        for (size_t wi = 0; wi < w_below_n; wi++) {
+            sb_reset(&wl);
+            sb_printf(&wl, "%s%s%s", PI_FG_DIM, w_below[wi], PI_RST);
+            pi_screen_push_line(&ts->sc, wl.data);
+        }
+        sb_free(&wl);
+    }
+
     /* 5. Two-line Pi Footer */
     StrBuf f1; sb_init(&f1);
     StrBuf left1; sb_init(&left1);
@@ -1631,13 +1668,24 @@ static void render_frame(TuiState *ts) {
     sb_puts(&left1, PI_RST);
 
     const char *toast = (pi_now_ms() < ts->toast_until_ms && ts->toast[0]) ? ts->toast : "";
-    int pad1 = cols - (int)pi_utf8_display_width(left1.data) - (int)pi_utf8_display_width(toast);
+    StrBuf ext_st; sb_init(&ext_st);
+    const char *right1 = toast;
+    const char *r1_col = PI_FG_AMBER;
+    if (!toast[0] && ts->ag->js_ext.ui_status_count > 0) {
+        pi_js_ext_format_status_bar(&ts->ag->js_ext, &ext_st);
+        right1 = ext_st.data ? ext_st.data : "";
+        r1_col = PI_FG_CYAN;
+    }
+    int pad1 = cols - (int)pi_utf8_display_width(left1.data) - (int)pi_utf8_display_width(right1);
     sb_puts(&f1, left1.data);
-    if (toast[0] && pad1 > 1) {
+    if (right1[0] && pad1 > 1) {
         for (int i = 0; i < pad1; i++) sb_putc(&f1, ' ');
-        sb_printf(&f1, "%s%s%s", PI_FG_AMBER, toast, PI_RST);
+        sb_printf(&f1, "%s%s%s", r1_col, right1, PI_RST);
+    } else if (right1[0]) {
+        sb_printf(&f1, " %s%s%s", r1_col, right1, PI_RST);
     }
     pi_screen_push_line(&ts->sc, f1.data);
+    sb_free(&ext_st);
     sb_free(&left1);
     sb_free(&f1);
 
@@ -2251,11 +2299,18 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
         else if (ev.kind == KEY_DOWN && ts->modal_sel + 1 < (int)ts->ag->session.msg_count) ts->modal_sel++;
         else if (ev.kind == KEY_ENTER && ts->ag->session.msg_count > 0) {
             size_t keep = (size_t)(ts->modal_sel + 1);
-            pi_session_rewind(&ts->ag->session, keep);
-            populate_items_from_session(ts);
-            char msg[64];
-            snprintf(msg, sizeof(msg), "Branched at message #%zu", keep);
-            set_toast(ts, msg);
+            char detail[32];
+            snprintf(detail, sizeof(detail), "%zu", keep);
+            if (pi_js_ext_fire_session_before(&ts->ag->js_ext, "session_before_tree", detail)) {
+                pi_session_rewind(&ts->ag->session, keep);
+                pi_js_ext_fire_session_event(&ts->ag->js_ext, "session_tree", detail);
+                populate_items_from_session(ts);
+                char msg[64];
+                snprintf(msg, sizeof(msg), "Branched at message #%zu", keep);
+                set_toast(ts, msg);
+            } else {
+                set_toast(ts, "Tree navigation cancelled by extension");
+            }
             ts->modal = MODAL_NONE;
         }
     } else if (ts->modal == MODAL_RESUME) {

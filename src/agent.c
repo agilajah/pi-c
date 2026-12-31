@@ -337,6 +337,11 @@ static void js_host_get_usage(int64_t *in_tok, int64_t *out_tok, int64_t *cache_
     if (cache_write) *cache_write = ag->session.total_usage.cache_write_tokens;
 }
 
+static void js_host_on_ui_change(const char *kind, const char *key, const char *payload_json, void *ud) {
+    PiAgent *ag = (PiAgent *)ud;
+    if (ag && ag->on_ui_change) ag->on_ui_change(kind, key, payload_json, ag->ui_change_userdata);
+}
+
 void pi_agent_load_js_ext(PiAgent *ag, const char *const *extra_files, size_t extra_count) {
     if (!ag) return;
     PiJsExtHost host = {
@@ -355,7 +360,8 @@ void pi_agent_load_js_ext(PiAgent *ag, const char *const *extra_files, size_t ex
         .ask = js_host_ask,
         .list_tools_json = js_host_list_tools_json,
         .list_commands_json = js_host_list_commands_json,
-        .get_usage = js_host_get_usage
+        .get_usage = js_host_get_usage,
+        .on_ui_change = js_host_on_ui_change
     };
     pi_js_ext_set_host(&ag->js_ext, &host);
     pi_js_ext_load_dirs_ex(&ag->js_ext, ag->cwd, extra_files, extra_count, ag->no_extensions);
@@ -727,9 +733,17 @@ bool pi_agent_set_model(PiAgent *ag, const char *provider_opt, const char *model
 }
 
 typedef struct StreamBridgeCtx {
+    PiAgent *ag;
     const PiAgentEvents *ev;
     StrBuf *last_text;
 } StreamBridgeCtx;
+
+static void bridge_raw_event(const char *event, const char *data, void *ud) {
+    StreamBridgeCtx *b = (StreamBridgeCtx *)ud;
+    if (b && b->ag && b->ag->model) {
+        pi_js_ext_fire_provider_stream_event(&b->ag->js_ext, b->ag->model->provider, b->ag->model->id, event, data);
+    }
+}
 
 static void bridge_text(const char *delta, void *ud) {
     StreamBridgeCtx *b = (StreamBridgeCtx *)ud;
@@ -964,12 +978,21 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
 
         StrBuf turn_text;
         sb_init(&turn_text);
-        StreamBridgeCtx sbc = { .ev = events, .last_text = &turn_text };
+        char **extra_hdrs = NULL;
+        size_t extra_hdr_n = 0;
+        (void)pi_js_ext_fire_cache_warming_decision(&ag->js_ext, ag->model->provider, ag->model->id, ag->session.msg_count, true);
+        pi_js_ext_fire_before_provider_headers(&ag->js_ext, ag->model->provider, ag->model->id, &extra_hdrs, &extra_hdr_n);
+        bool want_raw_sse = pi_js_ext_has_listener(&ag->js_ext, "provider_stream_event");
+
+        StreamBridgeCtx sbc = { .ag = ag, .ev = events, .last_text = &turn_text };
         PiStreamCallbacks cbs = {
             .on_text_delta = bridge_text,
             .on_thinking_delta = bridge_think,
             .on_tool_call_delta = NULL,
             .on_done = bridge_done,
+            .on_raw_event = want_raw_sse ? bridge_raw_event : NULL,
+            .extra_headers = (const char *const *)extra_hdrs,
+            .extra_header_count = extra_hdr_n,
             .userdata = &sbc
         };
 
@@ -1027,6 +1050,8 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             &call_err
         );
         pi_js_ext_fire_provider_event(&ag->js_ext, "after_provider_response", ag->model->provider, ag->model->id, ok);
+        for (size_t eh = 0; eh < extra_hdr_n; eh++) free(extra_hdrs[eh]);
+        free(extra_hdrs);
         free(turn_sys);
         pi_tools_free_defs(tool_defs);
 
@@ -1156,6 +1181,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                             is_err = jb->is_error;
                             elapsed = jb->elapsed_ms;
                             res = jb->result ? jb->result : pi_strdup("(no output)");
+                            if (pi_js_ext_has_listener(&ag->js_ext, "tool_execution_update")) {
+                                pi_js_ext_fire_tool_execution_update(&ag->js_ext, bk->id, bk->name, res);
+                            }
                             pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_end", bk->name, res, is_err);
                             if (inj[k].len > 0) {
                                 StrBuf merged;
@@ -1209,6 +1237,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             } else {
                 pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_start", b->name, b->args_json, false);
                 res = pi_agent_exec_tool(ag, b->name, b->args_json, &is_err);
+                if (pi_js_ext_has_listener(&ag->js_ext, "tool_execution_update")) {
+                    pi_js_ext_fire_tool_execution_update(&ag->js_ext, b->id, b->name, res);
+                }
                 pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_end", b->name, res, is_err);
                 if (t_inj.len > 0) {
                     StrBuf merged;

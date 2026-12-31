@@ -2925,6 +2925,154 @@ static void test_omp_extensions(void) {
     (void)system(rmcmd);
 }
 
+static char g_ui_log[1024];
+static void test_ui_change_cb(const char *kind, const char *key, const char *payload_json, void *ud) {
+    (void)ud;
+    size_t cur = strlen(g_ui_log);
+    if (cur + 128 < sizeof(g_ui_log)) {
+        snprintf(g_ui_log + cur, sizeof(g_ui_log) - cur, "%s:%s=%s|", kind ? kind : "", key ? key : "", payload_json ? payload_json : "");
+    }
+}
+
+static void test_parity_100(void) {
+    char tmpl[] = "/tmp/pi_c_p100_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "mkdtemp for parity 100");
+    g_ui_log[0] = '\0';
+
+    char *jfile = pi_path_join(dir, "p100_ext.js");
+    const char *js =
+        "export default function (pi) {\n"
+        "  const log = [];\n"
+        "  pi.on('before_provider_headers', (ev) => {\n"
+        "    ev.headers['X-Mut'] = 'mut-val';\n"
+        "    return { headers: { 'X-Ret': 'ret-val\\r\\ninjected' } };\n"
+        "  });\n"
+        "  pi.on('cache_warming_decision', () => ({ action: 'skip' }));\n"
+        "  pi.on('provider_stream_event', (ev) => log.push('sse:' + ev.event + ':' + (ev.data && ev.data.x)));\n"
+        "  pi.on('tool_execution_update', (ev) => log.push('upd:' + ev.toolName + ':' + ev.partialResult.content[0].text));\n"
+        "  pi.on('session_before_tree', (ev) => { log.push('btree:' + ev.detail); if (ev.detail === 'deny') return { cancel: true }; });\n"
+        "  pi.on('session_tree', (ev) => log.push('tree:' + ev.detail));\n"
+        "  pi.registerTool({\n"
+        "    name: 'streaming_demo',\n"
+        "    description: 'emits partial updates',\n"
+        "    parameters: { type: 'object', properties: {} },\n"
+        "    execute(_id, _params, _sig, onUpdate) {\n"
+        "      onUpdate({ content: [{ type: 'text', text: 'half-done' }] });\n"
+        "      return { content: [{ type: 'text', text: 'all-done' }] };\n"
+        "    }\n"
+        "  });\n"
+        "  pi.registerCommand('p100ui', {\n"
+        "    description: 'exercise ctx.ui',\n"
+        "    handler(_a, ctx) {\n"
+        "      ctx.ui.setStatus('k1', 'v1');\n"
+        "      ctx.ui.setStatus('k2', 'v2');\n"
+        "      ctx.ui.setStatus('k1', undefined);\n"
+        "      ctx.ui.setWidget('w1', ['lineA', 'lineB'], { placement: 'aboveEditor' });\n"
+        "      ctx.ui.setWidget('w2', () => ({ render: () => ['below1'] }), { placement: 'belowEditor' });\n"
+        "      ctx.ui.setTitle('Pi-C Title');\n"
+        "      ctx.ui.setWorkingMessage('Thinking hard');\n"
+        "      const d = ctx.ui.custom((_t, _th, _kb, done) => { done('picked-42'); return {}; });\n"
+        "      const ov = ctx.ui.custom(() => ({ render: () => ['OV1', 'OV2'] }));\n"
+        "      return d + '|' + ov;\n"
+        "    }\n"
+        "  });\n"
+        "  pi.registerCommand('p100log', { description: 'log', handler: () => log.join('|') });\n"
+        "}\n";
+    ASSERT_TRUE(pi_write_file(jfile, js, strlen(js)), "write p100_ext.js");
+
+    PiJsExtRuntime empty_rt;
+    pi_js_ext_init(&empty_rt);
+    ASSERT_TRUE(!pi_js_ext_has_listener(&empty_rt, "provider_stream_event"), "has_listener false when empty");
+    pi_js_ext_free(&empty_rt);
+
+    PiModelInfo custom_m;
+    PiThinkingLevel tl = PI_THINK_OFF;
+    char merr[128];
+    const PiModelInfo *m = pi_resolve_model("openai-compat", "mock", "k", &tl, &custom_m, merr, sizeof(merr));
+    PiAgent ag;
+    pi_agent_init(&ag, dir, m, "k", tl, false, false);
+    if (m == &custom_m) { ag.custom_model = custom_m; ag.model = &ag.custom_model; }
+    ag.no_extensions = true;
+    ag.on_ui_change = test_ui_change_cb;
+    const char *extras[1] = { jfile };
+    pi_agent_load_js_ext(&ag, extras, 1);
+    ASSERT_TRUE(pi_js_ext_has_listener(&ag.js_ext, "provider_stream_event"), "has_listener true when subscribed");
+
+    /* 1) before_provider_headers collects both returned & mutated headers and strips CRLF */
+    char **hdrs = NULL; size_t hn = 0;
+    pi_js_ext_fire_before_provider_headers(&ag.js_ext, "openai", "gpt-5", &hdrs, &hn);
+    ASSERT_TRUE(hn == 2 && hdrs != NULL, "before_provider_headers returns 2 headers");
+    bool saw_ret = false, saw_mut = false;
+    for (size_t i = 0; i < hn; i++) {
+        if (strcmp(hdrs[i], "X-Ret: ret-valinjected") == 0) saw_ret = true;
+        if (strcmp(hdrs[i], "X-Mut: mut-val") == 0) saw_mut = true;
+        free(hdrs[i]);
+    }
+    free(hdrs);
+    ASSERT_TRUE(saw_ret && saw_mut, "before_provider_headers sanitizes CRLF and keeps mutated+returned");
+
+    /* 2) cache_warming_decision */
+    ASSERT_TRUE(!pi_js_ext_fire_cache_warming_decision(&ag.js_ext, "openai", "gpt-5", 4, true),
+        "cache_warming_decision skip honored");
+
+    /* 3) provider_stream_event */
+    pi_js_ext_fire_provider_stream_event(&ag.js_ext, "openai", "gpt-5", "delta", "{\"x\":7}");
+
+    /* 4) tool_execution_update via JS tool 5-arg onUpdate */
+    bool terr = false;
+    char *tres = pi_js_ext_exec_tool(&ag.js_ext, "streaming_demo", "{}", &terr);
+    ASSERT_TRUE(!terr && tres && strcmp(tres, "all-done") == 0, "streaming_demo returns all-done");
+    free(tres);
+
+    /* 5) session_before_tree & session_tree */
+    ASSERT_TRUE(!pi_js_ext_fire_session_before(&ag.js_ext, "session_before_tree", "deny"), "session_before_tree cancels");
+    ASSERT_TRUE(pi_js_ext_fire_session_before(&ag.js_ext, "session_before_tree", "ok"), "session_before_tree allows");
+    pi_js_ext_fire_session_event(&ag.js_ext, "session_tree", "msg-3");
+
+    bool found = false, cerr = false;
+    char *lres = pi_js_ext_run_command(&ag.js_ext, "p100log", "", &found, &cerr);
+    ASSERT_TRUE(found && !cerr && lres &&
+        strstr(lres, "sse:delta:7") != NULL &&
+        strstr(lres, "upd:streaming_demo:half-done") != NULL &&
+        strstr(lres, "btree:deny") != NULL &&
+        strstr(lres, "tree:msg-3") != NULL,
+        "all 6 remaining JS ExtensionAPI events fired properly");
+    free(lres);
+
+    /* 6) ctx.ui status, widget (array + factory), title, working_message, custom */
+    char *ures = pi_js_ext_run_command(&ag.js_ext, "p100ui", "", &found, &cerr);
+    ASSERT_TRUE(found && !cerr && ures && strcmp(ures, "picked-42|OV1\nOV2") == 0, "ctx.ui.custom handles done() and render()");
+    free(ures);
+
+    StrBuf sb; sb_init(&sb);
+    pi_js_ext_format_status_bar(&ag.js_ext, &sb);
+    ASSERT_STREQ(sb.data, "v2", "ctx.ui.setStatus cleared k1 and kept k2");
+    sb_free(&sb);
+
+    const char *ab[6]; size_t abn = pi_js_ext_collect_widget_lines(&ag.js_ext, "aboveEditor", ab, 6);
+    const char *bl[4]; size_t bln = pi_js_ext_collect_widget_lines(&ag.js_ext, "belowEditor", bl, 4);
+    ASSERT_TRUE(abn == 2 && strcmp(ab[0], "lineA") == 0 && strcmp(ab[1], "lineB") == 0, "aboveEditor widget lines collected");
+    ASSERT_TRUE(bln == 1 && strcmp(bl[0], "below1") == 0, "belowEditor factory widget line collected");
+
+    char *snap = pi_js_ext_get_ui_snapshot_json(&ag.js_ext);
+    ASSERT_TRUE(snap &&
+        strstr(snap, "\"k2\":\"v2\"") != NULL &&
+        strstr(snap, "\"title\":\"Pi-C Title\"") != NULL &&
+        strstr(snap, "\"working_message\":\"Thinking hard\"") != NULL &&
+        strstr(snap, "OV1\\nOV2") != NULL,
+        "UI snapshot JSON contains all ctx.ui state");
+    free(snap);
+    ASSERT_TRUE(strstr(g_ui_log, "status:k2=") != NULL && strstr(g_ui_log, "widget:w1=") != NULL && strstr(g_ui_log, "overlay:") != NULL,
+        "on_ui_change callback fired for status, widget, and overlay");
+
+    pi_agent_free(&ag);
+    free(jfile);
+    char rmcmd[512];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+    (void)system(rmcmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -2949,6 +3097,7 @@ int main(void) {
     test_parity_wave1_new();
     test_parity_wave2_new();
     test_omp_extensions();
+    test_parity_100();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

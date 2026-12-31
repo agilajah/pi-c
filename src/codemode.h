@@ -52,7 +52,24 @@ typedef struct PiJsExtHost {
     char *(*list_tools_json)(void *userdata);
     char *(*list_commands_json)(void *userdata);
     void (*get_usage)(int64_t *in_tok, int64_t *out_tok, int64_t *cache_read, int64_t *cache_write, void *userdata);
+    void (*on_ui_change)(const char *kind, const char *key, const char *payload_json, void *userdata);
 } PiJsExtHost;
+
+#define PI_JS_MAX_UI_STATUS 16
+#define PI_JS_MAX_UI_WIDGET 8
+#define PI_JS_MAX_WIDGET_LINES 8
+
+typedef struct PiJsUiStatus {
+    char key[64];
+    char text[256];
+} PiJsUiStatus;
+
+typedef struct PiJsUiWidget {
+    char key[64];
+    char placement[24];
+    char **lines;
+    size_t line_count;
+} PiJsUiWidget;
 
 typedef struct PiJsToolEntry {
     char *name;
@@ -98,6 +115,15 @@ typedef struct PiJsExtRuntime {
     size_t rpc_cmd_count;
     size_t rpc_cmd_cap;
     size_t loaded_files;
+
+    PiJsUiStatus ui_statuses[PI_JS_MAX_UI_STATUS];
+    size_t ui_status_count;
+    PiJsUiWidget ui_widgets[PI_JS_MAX_UI_WIDGET];
+    size_t ui_widget_count;
+    char ui_title[128];
+    char ui_working_msg[128];
+    char ui_overlay_title[128];
+    char *ui_overlay_text;
 } PiJsExtRuntime;
 
 void pi_js_ext_init(PiJsExtRuntime *jrt);
@@ -148,6 +174,14 @@ void pi_js_ext_fire_context_with_system(PiJsExtRuntime *jrt, size_t msg_count, c
 void pi_js_ext_fire_provider_event(PiJsExtRuntime *jrt, const char *event_name, const char *provider, const char *model, bool ok);
 void pi_js_ext_fire_lifecycle_event(PiJsExtRuntime *jrt, const char *event_name, const char *detail);
 bool pi_js_ext_fire_project_trust(PiJsExtRuntime *jrt, const char *cwd, bool default_trusted);
+bool pi_js_ext_has_listener(const PiJsExtRuntime *jrt, const char *event_name);
+void pi_js_ext_fire_before_provider_headers(PiJsExtRuntime *jrt, const char *provider, const char *model, char ***extra_hdrs_out, size_t *extra_count_out);
+bool pi_js_ext_fire_cache_warming_decision(PiJsExtRuntime *jrt, const char *provider, const char *model, size_t msg_count, bool default_warm);
+void pi_js_ext_fire_provider_stream_event(PiJsExtRuntime *jrt, const char *provider, const char *model, const char *sse_event, const char *data_json);
+void pi_js_ext_fire_tool_execution_update(PiJsExtRuntime *jrt, const char *tool_call_id, const char *tool_name, const char *partial_text);
+void pi_js_ext_format_status_bar(const PiJsExtRuntime *jrt, StrBuf *out);
+size_t pi_js_ext_collect_widget_lines(const PiJsExtRuntime *jrt, const char *placement, const char **out_lines, size_t max_lines);
+char *pi_js_ext_get_ui_snapshot_json(const PiJsExtRuntime *jrt);
 char *pi_js_ext_run_command(PiJsExtRuntime *jrt, const char *name, const char *args, bool *found_out, bool *is_error_out);
 
 #endif /* PI_CODEMODE_H */

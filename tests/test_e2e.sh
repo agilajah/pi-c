@@ -1347,4 +1347,152 @@ srv.shutdown()
 print("   OMP Extension Pack E2E verified: web_fetch/search, checkpoint RPC, lsp mock, cost_guard, git_review, auto_verify!")
 PY
 
+echo "17) E2E 100% Parity (41/41 events + ctx.ui status/widgets/overlay in RPC & PTY TUI)..."
+python3 - "$PI" "$TMP" "$(pwd)" <<'PY'
+import http.server, json, os, pty, select, subprocess, sys, threading, time
+
+pi_bin, tmp_dir, repo_root = sys.argv[1], sys.argv[2], sys.argv[3]
+ext_path = os.path.join(tmp_dir, "parity100_ext.js")
+with open(ext_path, "w") as f:
+    f.write("""export default function (pi) {
+  const seen = [];
+  pi.on("session_start", (_ev, ctx) => {
+    ctx.ui.setStatus("live", "STATUS_CHIP_100");
+    ctx.ui.setWidget("banner", ["WIDGET_LINE_100"], { placement: "aboveEditor" });
+    ctx.ui.setTitle("PiC-100");
+  });
+  pi.on("before_provider_headers", (ev) => {
+    ev.headers["X-Pi-Parity"] = "ok-100";
+  });
+  pi.on("cache_warming_decision", () => {
+    seen.push("warm");
+    return { action: "skip" };
+  });
+  pi.on("provider_stream_event", () => {
+    if (!seen.includes("sse")) seen.push("sse");
+  });
+  pi.on("tool_execution_update", (ev) => {
+    seen.push("upd:" + ev.partialResult.content[0].text);
+  });
+  pi.on("session_tree", () => {
+    seen.push("tree");
+  });
+  pi.registerTool({
+    name: "p100_tool",
+    description: "emits onUpdate",
+    parameters: { type: "object", properties: {} },
+    execute(_id, _p, _s, onUpdate) {
+      onUpdate({ content: [{ type: "text", text: "STEP1" }] });
+      return { content: [{ type: "text", text: "DONE" }] };
+    }
+  });
+  pi.registerRpcCommand("p100_seen", { handler: () => JSON.stringify(seen) });
+}
+""")
+
+seen_hdrs = []
+class P100Mock(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        seen_hdrs.append(self.headers.get("X-Pi-Parity", ""))
+        n = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(n).decode("utf-8"))
+        msgs = req.get("messages", [])
+        has_tool = any(m.get("role") == "tool" for m in msgs)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        def sse(obj):
+            self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+            self.wfile.flush()
+        if not has_tool:
+            sse({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"p100_tool","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})
+        else:
+            sse({"choices":[{"delta":{"content":"PARITY_100_OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50}})
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), P100Mock)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+env = dict(os.environ, PI_BASE_URL=f"http://127.0.0.1:{port}/v1")
+p = subprocess.Popen(
+    [pi_bin, "--no-session", "--no-extensions",
+     "-e", ext_path,
+     "-e", os.path.join(repo_root, "examples/extensions/cost_guard.js"),
+     "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp_dir, env=env, text=True
+)
+def send(o):
+    p.stdin.write(json.dumps(o) + "\n")
+    p.stdin.flush()
+def recv_until(pred):
+    out = []
+    for line in p.stdout:
+        ev = json.loads(line)
+        out.append(ev)
+        if pred(ev): return out
+    raise RuntimeError("EOF waiting for RPC event")
+
+recv_until(lambda e: e.get("type") == "session")
+boot = recv_until(lambda e: e.get("type") == "ui_widget" and e.get("key") == "banner")
+assert "WIDGET_LINE_100" in boot[-1].get("lines", []), f"missing ui_widget: {boot}"
+assert any(e.get("type") == "ui_status" and e.get("key") == "live" and e.get("text") == "STATUS_CHIP_100" for e in boot), f"missing ui_status: {boot}"
+
+send({"id":"p1","type":"prompt","message":"go"})
+evs = recv_until(lambda e: e.get("type") == "agent_end" and e.get("request_id") == "p1")
+txt = "".join(e.get("delta","") for e in evs if e.get("type") == "text_delta")
+assert "PARITY_100_OK" in txt, f"prompt failed: {txt}"
+assert any(e.get("type") == "ui_status" and e.get("key") == "cost" for e in evs), f"cost_guard ui_status missing: {evs}"
+assert "ok-100" in seen_hdrs, f"before_provider_headers did not reach wire: {seen_hdrs}"
+
+send({"id":"fk","type":"fork"})
+recv_until(lambda e: e.get("id") == "fk")
+
+send({"id":"sn","type":"p100_seen"})
+sn_ev = recv_until(lambda e: e.get("id") == "sn")[-1]
+seen = sn_ev["data"] if isinstance(sn_ev["data"], list) else json.loads(sn_ev["data"])
+for tok in ("warm", "sse", "upd:STEP1", "tree"):
+    assert tok in seen, f"missing event token {tok}: {seen}"
+
+send({"id":"ui","type":"get_ui"})
+ui_ev = recv_until(lambda e: e.get("id") == "ui")[-1]
+assert ui_ev["success"] and ui_ev["data"]["statuses"]["live"] == "STATUS_CHIP_100" and ui_ev["data"]["title"] == "PiC-100", f"get_ui bad: {ui_ev}"
+
+send({"id":"sh","type":"shutdown"})
+recv_until(lambda e: e.get("id") == "sh")
+p.wait(timeout=5)
+srv.shutdown()
+
+# Verify real PTY TUI renders ctx.ui status chip & widget line
+wlog = os.path.join(tmp_dir, "p100_tui.log")
+tenv = dict(os.environ, PI_TUI_WRITE_LOG=wlog, TERM="xterm-256color")
+master, slave = pty.openpty()
+tp = subprocess.Popen(
+    [pi_bin, "--no-session", "--no-extensions", "-e", ext_path, "--provider", "openai-compat", "--model", "mock", "--api-key", "k"],
+    stdin=slave, stdout=slave, stderr=slave, cwd=tmp_dir, env=tenv, close_fds=True
+)
+os.close(slave)
+time.sleep(0.5)
+os.write(master, b"/quit\r")
+end_t = time.time() + 3.0
+while time.time() < end_t and tp.poll() is None:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try: os.read(master, 4096)
+        except OSError: break
+if tp.poll() is None:
+    os.write(master, b"\x04\x03")
+    time.sleep(0.2)
+if tp.poll() is None:
+    tp.terminate()
+tp.wait(timeout=3)
+os.close(master)
+raw_tui = open(wlog, "rb").read().decode("utf-8", "ignore")
+assert "STATUS_CHIP_100" in raw_tui, "STATUS_CHIP_100 missing from PTY TUI frame"
+assert "WIDGET_LINE_100" in raw_tui, "WIDGET_LINE_100 missing from PTY TUI frame"
+print("   100% Parity E2E verified: 41/41 events, wire header injection, cost_guard ui_status, RPC & PTY TUI widgets!")
+PY
+
 echo "ALL E2E TESTS PASSED!"

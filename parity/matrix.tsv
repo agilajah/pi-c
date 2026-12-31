@@ -30,15 +30,15 @@ auth	Official ACP CLIs (agy-acp, gemini-acp)	done	tests/test_main.c#test_acp_t3c
 settings	Shared ~/.pi/agent/auth.json & settings.json	done	tests/test_main.c#test_settings_auth_and_screen	Uses c-settings.json for pi-c UI prefs
 settings	thinkingBudgets & project-trusted settings	done	tests/test_e2e.sh#15	~/.pi/agent/settings.json + trusted .pi/settings.json
 extensions	JS factory export default function(pi)	done	tests/test_e2e.sh#12	QuickJS-ng, 0 cost when unused
-extensions	Lifecycle events (35/41 upstream events wired)	done	tests/test_parity_wave2_new	Only 6 low-level/tree/header events remain
+extensions	Lifecycle events (41/41 upstream events wired)	done	tests/test_e2e.sh#17	Zero-cost listener guard when unused
 extensions	pi.exec(cmd, args?, opts?)	done	tests/test_main.c#test_parity_wave1	Safe fork/execvp + timeout + 256 KiB cap
 extensions	pi.getCommands(), pi.getAllTools()	done	tests/test_main.c#test_parity_wave1	Returns live tools & commands with source
 extensions	ctx.ui (notify, confirm, select, input)	done	tests/test_main.c#test_parity_wave1	Bridges to terminal & RPC ask/confirm
 extensions	pi.registerTool (5-arg + content[] + readonly)	done	tests/test_main.c#test_v3_sessions_and_ext_parity	Supports 1-arg and 5-arg execute
 extensions	pi.registerCommand (2-arg) & registerRpcCommand	done	tests/test_e2e.sh#12	Full RPC round-trip
 extensions	Compile-in C extensions API v2 (pi rebuild)	done	tests/test_e2e.sh#4	Rebuilds in <1s via FTLC
-extensions	Extension custom renderers / overlays / widgets	missing	-	Planned for Wave 2/3
-extensions	Remaining 6 upstream events (provider_stream_event, etc.)	partial	scripts/sync_upstream.py	Tracked via make sync-upstream
+extensions	Extension custom UI (setStatus, setWidget, setTitle, custom overlay + RPC)	done	tests/test_e2e.sh#17	Lightweight TUI + RPC ui_* events + get_ui
+extensions	Remaining 6 upstream events (provider_stream_event, etc.)	done	tests/test_e2e.sh#17	All 41/41 upstream ExtensionAPI events wired
 mcp	stdio + HTTP + resource tools + prompts + auth headers	done	tests/test_e2e.sh#9	Timeout-guarded subprocesses
 rpc	Warm daemon (abort, steer, follow_up, set_cwd, set_tools)	done	tests/test_e2e.sh#10-11	SIGPIPE-safe non-blocking I/O
 rpc	thinking_level_changed event before response	done	tests/test_e2e.sh#14	Emitted on set_thinking & set_mode

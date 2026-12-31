@@ -66,6 +66,8 @@ typedef struct PiAgent {
     bool no_mcp;
     char *(*drain_steer)(void *userdata);
     void *steer_userdata;
+    void (*on_ui_change)(const char *kind, const char *key, const char *payload_json, void *userdata);
+    void *ui_change_userdata;
     const char *pending_approval_tool;
     const char *pending_approval_args;
     volatile sig_atomic_t *abort_ptr;
