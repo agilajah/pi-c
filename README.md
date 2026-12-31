@@ -10,7 +10,7 @@
 
 A native C port of [earendil-works/pi](https://github.com/earendil-works/pi), compiled with [FTLC](https://github.com/rysana-os/ftlc).
 
-It compiles the coding agent into a single 2.4 MB executable: fullscreen TUI, warm `--mode rpc` daemon, upstream Pi v3 JSONL sessions, 1,606 models across 46 providers, MCP client, Swarm mode, and two extension tiers (plain JS via embedded QuickJS-ng, or compile-in C extensions rebuilt in under a second).
+It compiles the coding agent into a single ~2.5 MB executable: fullscreen TUI, warm `--mode rpc` daemon, upstream Pi v3 JSONL sessions, 2,015 built-in models across 50+ providers, MCP client, Swarm mode, `ask`, and two extension tiers (plain JS via embedded QuickJS-ng, or compile-in C extensions rebuilt in under a second).
 
 [Architecture](ARCHITECTURE.md) · [Launch video (18s)](assets/pi-c-launch.mp4)
 
@@ -77,7 +77,7 @@ Caveats:
 - `pi-c` uses native POSIX sockets with keep-alive for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library). On the HTTPS row, `PI_OFFLINE` was unset for all ports so `pi-c` hit `https://example.com` directly (`70.7 ms`, `68.1–73.9 ms`).
 - `pi-rust` (`844 ms`) and `pi-blood` (`970 ms`) beat `pi-c` (`1,105 ms`) on the 20M QuickJS CPU loop because FTLC compiles QuickJS with lighter codegen than LLVM/clang `-O2`. `rpi` (`51.7 ms`) and `pi-blood` (`62.9 ms`) edge out `pi-c` (`70.7 ms`) on the single HTTPS request.
 - Streaming bash capture uses a bounded head/tail ring buffer, keeping peak RAM on the 6.9 MB bash output test at `2.05 MB` (down from `8.86 MB`).
-- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 453 unit tests and 14 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent`, Swarm mode, `ask`, and bidirectional RPC). See [`parity/matrix.tsv`](parity/matrix.tsv) or run `make parity`.
+- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 479 unit tests and 15 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent`, Swarm mode, `ask`, `pi config`, project-trusted `thinkingBudgets`, and bidirectional RPC). See [`parity/matrix.tsv`](parity/matrix.tsv) or run `make parity` (44/46 done, 95.7%).
 
 </details>
 
@@ -134,7 +134,7 @@ PI_EXTENSION(hello) {
 |---|---|
 | `pi-c` / `--tui-mode regular` | Fullscreen TUI or inline REPL |
 | `-p` / `--mode json` / `--mode rpc` | One-shot print, JSONL event stream, or warm RPC daemon |
-| `Ctrl+L` / `/model` | Fuzzy model picker (1,606 models, 46 providers) |
+| `Ctrl+L` / `/model` | Fuzzy model picker (2,015 built-in models, in sync with upstream `pi-ai`) |
 | `Shift+Tab` / `/thinking` | Cycle reasoning level (`off` to `xhigh`) |
 | `/login` / `/logout` | Account OAuth, ACP CLI login, or API keys |
 | `/mode` | Switch mode (`default`, `plan`, `review`, `fast`) |

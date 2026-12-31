@@ -30,5 +30,7 @@ void pi_theme_list_names(const char *cwd, StrBuf *out);
 
 const PiTheme *pi_theme_active(void);
 void pi_theme_set_active(const PiTheme *t);
+bool pi_theme_check_reload(void);
+void pi_theme_track_file(const char *path);
 
 #endif /* PI_THEME_H */

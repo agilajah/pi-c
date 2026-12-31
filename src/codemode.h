@@ -143,6 +143,10 @@ void pi_js_ext_fire_model_select(PiJsExtRuntime *jrt, const char *prov, const ch
 void pi_js_ext_fire_thinking_select(PiJsExtRuntime *jrt, const char *level, const char *prev_level);
 bool pi_js_ext_fire_session_before(PiJsExtRuntime *jrt, const char *event_name, const char *detail);
 void pi_js_ext_fire_session_event(PiJsExtRuntime *jrt, const char *event_name, const char *detail);
+void pi_js_ext_fire_context_with_system(PiJsExtRuntime *jrt, size_t msg_count, const char *sys_prompt, char **sys_override_out);
+void pi_js_ext_fire_provider_event(PiJsExtRuntime *jrt, const char *event_name, const char *provider, const char *model, bool ok);
+void pi_js_ext_fire_lifecycle_event(PiJsExtRuntime *jrt, const char *event_name, const char *detail);
+bool pi_js_ext_fire_project_trust(PiJsExtRuntime *jrt, const char *cwd, bool default_trusted);
 char *pi_js_ext_run_command(PiJsExtRuntime *jrt, const char *name, const char *args, bool *found_out, bool *is_error_out);
 
 #endif /* PI_CODEMODE_H */

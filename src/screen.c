@@ -1,4 +1,5 @@
 #include "screen.h"
+#include "settings.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,10 +90,18 @@ void pi_screen_push_line(PiScreen *sc, const char *line) {
     sc->lines[sc->line_count++] = pi_strdup(line ? line : "");
 }
 
+static size_t g_prev_flush_lines = 0;
+
 void pi_screen_flush(const PiScreen *sc, int cursor_row, int cursor_col, bool show_cursor) {
     StrBuf frame;
     sb_init(&frame);
-    sb_puts(&frame, "\x1b[?2026h\x1b[?25l\x1b[H");
+    bool hw_cur = show_cursor || pi_settings_show_hardware_cursor();
+    bool do_clear = pi_settings_clear_on_shrink() && (sc->line_count < g_prev_flush_lines);
+    g_prev_flush_lines = sc->line_count;
+
+    sb_puts(&frame, "\x1b[?2026h\x1b[?25l");
+    if (do_clear) sb_puts(&frame, "\x1b[2J");
+    sb_puts(&frame, "\x1b[H");
     int max_rows = sc->rows > 0 ? sc->rows : 24;
     for (int r = 0; r < max_rows; r++) {
         if (r > 0) sb_puts(&frame, "\r\n");
@@ -102,13 +111,22 @@ void pi_screen_flush(const PiScreen *sc, int cursor_row, int cursor_col, bool sh
         }
         sb_puts(&frame, "\x1b[K");
     }
-    if (show_cursor) {
+    if (hw_cur) {
         int cr = cursor_row < 1 ? 1 : (cursor_row > max_rows ? max_rows : cursor_row);
         int cc = cursor_col < 1 ? 1 : (cursor_col > sc->cols ? sc->cols : cursor_col);
         sb_printf(&frame, "\x1b[%d;%dH\x1b[?25h", cr, cc);
     }
     sb_puts(&frame, "\x1b[?2026l");
     write_all(frame.data, frame.len);
+
+    const char *wlog = getenv("PI_TUI_WRITE_LOG");
+    if (wlog && wlog[0]) {
+        FILE *lf = fopen(wlog, "ab");
+        if (lf) {
+            (void)fwrite(frame.data, 1, frame.len, lf);
+            fclose(lf);
+        }
+    }
     sb_free(&frame);
 }
 

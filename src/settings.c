@@ -12,6 +12,9 @@
 static char *g_agent_dir_override = NULL;
 static char *g_session_dir_override = NULL;
 static bool g_offline_override = false;
+static int g_active_budgets[6] = {0, 0, 0, 0, 0, 0};
+static bool g_active_hw_cursor = false;
+static bool g_active_clear_shrink = false;
 
 void pi_settings_set_agent_dir(const char *dir) {
     free(g_agent_dir_override);
@@ -90,30 +93,219 @@ void pi_settings_defaults(PiSettings *st) {
     st->show_thinking = true;
 }
 
-bool pi_settings_load(PiSettings *st) {
-    pi_settings_defaults(st);
-    char *path = settings_path();
-    char *raw = pi_read_file(path, NULL);
-    free(path);
-    if (!raw) return false;
+static void apply_upstream_settings_json(PiSettings *st, JsonVal *root) {
+    if (!st || !root || root->type != JSON_OBJ) return;
+    const char *th = json_get_str(root, "theme", NULL);
+    if (th && th[0]) snprintf(st->theme, sizeof(st->theme), "%s", th);
+    const char *dt = json_get_str(root, "default_thinking", NULL);
+    if (!dt) dt = json_get_str(root, "defaultThinkingLevel", NULL);
+    if (dt && dt[0]) snprintf(st->default_thinking, sizeof(st->default_thinking), "%s", dt);
+
+    if (json_obj_get(root, "showHardwareCursor")) {
+        st->show_hardware_cursor = json_get_bool(root, "showHardwareCursor", st->show_hardware_cursor);
+    }
+    JsonVal *term = json_obj_get(root, "terminal");
+    if (term && term->type == JSON_OBJ && json_obj_get(term, "clearOnShrink")) {
+        st->clear_on_shrink = json_get_bool(term, "clearOnShrink", st->clear_on_shrink);
+    }
+    if (json_obj_get(root, "clearOnShrink")) {
+        st->clear_on_shrink = json_get_bool(root, "clearOnShrink", st->clear_on_shrink);
+    }
+    JsonVal *tb = json_obj_get(root, "thinkingBudgets");
+    if (tb && tb->type == JSON_OBJ) {
+        static const char *const kNames[6] = { "off", "minimal", "low", "medium", "high", "xhigh" };
+        for (int i = 1; i < 6; i++) {
+            JsonVal *v = json_obj_get(tb, kNames[i]);
+            if (v && v->type == JSON_NUM && v->num_val > 0) {
+                st->thinking_budgets[i] = (int)v->num_val;
+            }
+        }
+    }
+}
+
+static char *trusted_projects_path(void) {
+    char *adir = pi_settings_agent_dir();
+    char *p = pi_path_join(adir, "trusted-projects.json");
+    free(adir);
+    return p;
+}
+
+static char *canon_dir_path(const char *cwd) {
+    if (!cwd || !cwd[0]) return NULL;
+    char buf[4096];
+    if (realpath(cwd, buf)) return pi_strdup(buf);
+    return pi_strdup(cwd);
+}
+
+bool pi_settings_is_project_trusted(const char *cwd) {
+    char *canon = canon_dir_path(cwd);
+    if (!canon) return false;
+    char *tp = trusted_projects_path();
+    char *raw = pi_read_file(tp, NULL);
+    free(tp);
+    if (!raw) { free(canon); return false; }
     char err[128];
     JsonVal *root = json_parse(raw, err, sizeof(err));
     free(raw);
-    if (!root) return false;
-
-    const char *dp = json_get_str(root, "default_provider", "");
-    const char *dm = json_get_str(root, "default_model", "");
-    const char *dt = json_get_str(root, "default_thinking", "off");
-    const char *th = json_get_str(root, "theme", "dark");
-    if (dp[0]) snprintf(st->default_provider, sizeof(st->default_provider), "%s", dp);
-    if (dm[0]) snprintf(st->default_model, sizeof(st->default_model), "%s", dm);
-    if (dt[0]) snprintf(st->default_thinking, sizeof(st->default_thinking), "%s", dt);
-    if (th[0]) snprintf(st->theme, sizeof(st->theme), "%s", th);
-    st->expand_tools = json_get_bool(root, "expand_tools", false);
-    st->show_thinking = json_get_bool(root, "show_thinking", true);
-
+    if (!root) { free(canon); return false; }
+    JsonVal *arr = json_obj_get(root, "trusted");
+    bool trusted = false;
+    if (arr && arr->type == JSON_ARR) {
+        size_t n = json_arr_len(arr);
+        for (size_t i = 0; i < n; i++) {
+            JsonVal *it = json_arr_get(arr, i);
+            if (it && it->type == JSON_STR && it->str_val && strcmp(it->str_val, canon) == 0) {
+                trusted = true;
+                break;
+            }
+        }
+    }
     json_free(root);
-    return true;
+    free(canon);
+    return trusted;
+}
+
+bool pi_settings_set_project_trusted(const char *cwd, bool trusted) {
+    char *canon = canon_dir_path(cwd);
+    if (!canon) return false;
+    char *tp = trusted_projects_path();
+    char *raw = pi_read_file(tp, NULL);
+    JsonVal *root = NULL;
+    if (raw) {
+        char err[128];
+        root = json_parse(raw, err, sizeof(err));
+        free(raw);
+    }
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"trusted\":[");
+    bool first = true;
+    bool already = false;
+    if (root) {
+        JsonVal *arr = json_obj_get(root, "trusted");
+        if (arr && arr->type == JSON_ARR) {
+            size_t n = json_arr_len(arr);
+            for (size_t i = 0; i < n; i++) {
+                JsonVal *it = json_arr_get(arr, i);
+                if (!it || it->type != JSON_STR || !it->str_val) continue;
+                if (strcmp(it->str_val, canon) == 0) {
+                    already = true;
+                    if (!trusted) continue;
+                }
+                if (!first) sb_putc(&sb, ',');
+                first = false;
+                json_write_escaped(&sb, it->str_val);
+            }
+        }
+        json_free(root);
+    }
+    if (trusted && !already) {
+        if (!first) sb_putc(&sb, ',');
+        json_write_escaped(&sb, canon);
+    }
+    sb_puts(&sb, "]}\n");
+    bool ok = pi_write_file_atomic(tp, sb.data, sb.len, 0600);
+    sb_free(&sb);
+    free(tp);
+    free(canon);
+    return ok;
+}
+
+void pi_settings_set_active_budgets(const int budgets[6]) {
+    for (int i = 0; i < 6; i++) g_active_budgets[i] = budgets ? budgets[i] : 0;
+}
+
+int pi_settings_thinking_budget(int level) {
+    if (level < 0 || level >= 6) return 0;
+    return g_active_budgets[level];
+}
+
+static bool env_is_truthy(const char *name) {
+    const char *v = getenv(name);
+    return v && (strcmp(v, "1") == 0 || pi_strcasecmp(v, "true") == 0 || pi_strcasecmp(v, "yes") == 0);
+}
+
+bool pi_settings_show_hardware_cursor(void) {
+    if (env_is_truthy("PI_HARDWARE_CURSOR")) return true;
+    return g_active_hw_cursor;
+}
+
+bool pi_settings_clear_on_shrink(void) {
+    if (env_is_truthy("PI_CLEAR_ON_SHRINK")) return true;
+    return g_active_clear_shrink;
+}
+
+bool pi_settings_load(PiSettings *st) {
+    pi_settings_defaults(st);
+    bool loaded_any = false;
+
+    /* 1) Upstream global ~/.pi/agent/settings.json */
+    char *adir = pi_settings_agent_dir();
+    char *upath = pi_path_join(adir, "settings.json");
+    free(adir);
+    char *uraw = pi_read_file(upath, NULL);
+    free(upath);
+    if (uraw) {
+        char uerr[128];
+        JsonVal *uroot = json_parse(uraw, uerr, sizeof(uerr));
+        free(uraw);
+        if (uroot) {
+            apply_upstream_settings_json(st, uroot);
+            json_free(uroot);
+            loaded_any = true;
+        }
+    }
+
+    /* 2) pi-c UI prefs (~/.pi/c-settings.json) */
+    char *path = settings_path();
+    char *raw = pi_read_file(path, NULL);
+    free(path);
+    if (raw) {
+        char err[128];
+        JsonVal *root = json_parse(raw, err, sizeof(err));
+        free(raw);
+        if (root) {
+            const char *dp = json_get_str(root, "default_provider", "");
+            const char *dm = json_get_str(root, "default_model", "");
+            const char *dt = json_get_str(root, "default_thinking", "");
+            const char *th = json_get_str(root, "theme", "");
+            if (dp[0]) snprintf(st->default_provider, sizeof(st->default_provider), "%s", dp);
+            if (dm[0]) snprintf(st->default_model, sizeof(st->default_model), "%s", dm);
+            if (dt[0]) snprintf(st->default_thinking, sizeof(st->default_thinking), "%s", dt);
+            if (th[0]) snprintf(st->theme, sizeof(st->theme), "%s", th);
+            st->expand_tools = json_get_bool(root, "expand_tools", false);
+            st->show_thinking = json_get_bool(root, "show_thinking", true);
+            apply_upstream_settings_json(st, root);
+            json_free(root);
+            loaded_any = true;
+        }
+    }
+
+    pi_settings_set_active_budgets(st->thinking_budgets);
+    g_active_hw_cursor = st->show_hardware_cursor;
+    g_active_clear_shrink = st->clear_on_shrink;
+    return loaded_any;
+}
+
+void pi_settings_load_for_cwd(PiSettings *st, const char *cwd, bool force_trust, bool force_untrust) {
+    (void)pi_settings_load(st);
+    bool trusted = !force_untrust && (force_trust || (cwd && cwd[0] && pi_settings_is_project_trusted(cwd)));
+    if (trusted && cwd && cwd[0]) {
+        char *pp = pi_path_join(cwd, ".pi/settings.json");
+        char *raw = pi_read_file(pp, NULL);
+        free(pp);
+        if (raw) {
+            char err[128];
+            JsonVal *root = json_parse(raw, err, sizeof(err));
+            free(raw);
+            if (root) {
+                apply_upstream_settings_json(st, root);
+                json_free(root);
+            }
+        }
+    }
+    pi_settings_set_active_budgets(st->thinking_budgets);
+    g_active_hw_cursor = st->show_hardware_cursor;
+    g_active_clear_shrink = st->clear_on_shrink;
 }
 
 bool pi_settings_save(const PiSettings *st) {

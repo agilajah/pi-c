@@ -1057,4 +1057,91 @@ assert "staging" in "".join(ask_texts), f"ask answer missing from reply: {ask_te
 print("   C) RPC thinking_level_changed, get_commands, and bidirectional ask_request/ask_response verified")
 PY
 
+echo "15) E2E Parity Wave 2 (pi config toggle, project-trusted thinkingBudgets, PI_TUI_WRITE_LOG)..."
+python3 - "$PI" "$TMP" <<'PY'
+import http.server, json, os, pty, select, subprocess, sys, threading, time
+
+pi_bin, tmp_dir = sys.argv[1], sys.argv[2]
+proj = os.path.join(tmp_dir, "w2_proj")
+pkg_dir = os.path.join(proj, "sample_pkg")
+os.makedirs(os.path.join(proj, ".pi"), exist_ok=True)
+os.makedirs(os.path.join(pkg_dir, "extensions"), exist_ok=True)
+fake_home = os.path.join(tmp_dir, "w2_home")
+os.makedirs(os.path.join(fake_home, ".pi", "agent"), exist_ok=True)
+
+# A) pi config -l toggle enables/disables local package
+r_ins = subprocess.run([pi_bin, "install", pkg_dir, "-l"], cwd=proj, env=dict(os.environ, HOME=fake_home), capture_output=True, text=True, timeout=10)
+assert r_ins.returncode == 0, f"install failed: {r_ins.stdout} {r_ins.stderr}"
+r_tog1 = subprocess.run([pi_bin, "config", "-l", "toggle", "sample_pkg"], cwd=proj, env=dict(os.environ, HOME=fake_home), capture_output=True, text=True, timeout=10)
+assert r_tog1.returncode == 0 and "disabled" in r_tog1.stdout, f"config toggle disable failed: {r_tog1.stdout} {r_tog1.stderr}"
+r_ls = subprocess.run([pi_bin, "config", "-l"], cwd=proj, env=dict(os.environ, HOME=fake_home), capture_output=True, text=True, timeout=10)
+assert r_ls.returncode == 0 and "[ ] sample_pkg" in r_ls.stdout, f"config list bad: {r_ls.stdout}"
+r_tog2 = subprocess.run([pi_bin, "config", "-l", "enable", "sample_pkg"], cwd=proj, env=dict(os.environ, HOME=fake_home), capture_output=True, text=True, timeout=10)
+assert r_tog2.returncode == 0 and "enabled" in r_tog2.stdout
+print("   A) pi config -l toggle/enable/list verified")
+
+# B) Project .pi/settings.json thinkingBudgets ignored untrusted, applied with --approve
+with open(os.path.join(proj, ".pi", "settings.json"), "w") as f:
+    json.dump({"thinkingBudgets": {"low": 5555}}, f)
+
+seen_budgets = []
+class W2Mock(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(n).decode("utf-8"))
+        th = req.get("thinking") or {}
+        seen_budgets.append(th.get("budget_tokens"))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}\n\n')
+        self.wfile.write(b'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+        self.wfile.flush()
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), W2Mock)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+env = dict(os.environ, HOME=fake_home, PI_BASE_URL=f"http://127.0.0.1:{port}")
+# Untrusted: should use default 2048 for low
+r1 = subprocess.run([pi_bin, "--no-session", "--provider", "anthropic", "--model", "claude-sonnet-4-5", "--api-key", "k", "--thinking", "low", "-p", "hi"],
+                    cwd=proj, env=env, capture_output=True, text=True, timeout=10)
+assert r1.returncode == 0
+# Trusted via --approve: should send 5555
+r2 = subprocess.run([pi_bin, "--no-session", "--approve", "--provider", "anthropic", "--model", "claude-sonnet-4-5", "--api-key", "k", "--thinking", "low", "-p", "hi"],
+                    cwd=proj, env=env, capture_output=True, text=True, timeout=10)
+assert r2.returncode == 0
+srv.shutdown()
+assert seen_budgets == [2048, 5555], f"thinkingBudgets trust gate failed: {seen_budgets}"
+print("   B) Project-trusted thinkingBudgets verified (untrusted=2048, trusted=5555)")
+
+# C) PI_TUI_WRITE_LOG receives rendered TUI frame bytes
+wlog = os.path.join(tmp_dir, "tui_write.log")
+tenv = dict(os.environ, HOME=fake_home, PI_TUI_WRITE_LOG=wlog, TERM="xterm-256color")
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    [pi_bin, "--no-session", "--provider", "openai-compat", "--model", "mock", "--api-key", "k"],
+    stdin=slave, stdout=slave, stderr=slave, cwd=proj, env=tenv, close_fds=True
+)
+os.close(slave)
+time.sleep(0.4)
+os.write(master, b"/quit\r")
+end_t = time.time() + 3.0
+while time.time() < end_t and proc.poll() is None:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try: os.read(master, 4096)
+        except OSError: break
+if proc.poll() is None:
+    os.write(master, b"\x04\x03")
+    time.sleep(0.2)
+if proc.poll() is None:
+    proc.terminate()
+proc.wait(timeout=3)
+os.close(master)
+assert os.path.exists(wlog) and os.path.getsize(wlog) > 50, "PI_TUI_WRITE_LOG missing or empty"
+print(f"   C) PI_TUI_WRITE_LOG captured {os.path.getsize(wlog)} bytes")
+PY
+
 echo "ALL E2E TESTS PASSED!"

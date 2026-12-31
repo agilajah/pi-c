@@ -601,7 +601,10 @@ static JSValue js_ext_ui_confirm(JSContext *ctx, JSValueConst this_val, int argc
 
 static char *js_ext_call_ask_json(PiJsExtRuntime *jrt, const char *req_json) {
     if (!jrt || !jrt->has_host || !jrt->host.ask) return NULL;
-    return jrt->host.ask(req_json, jrt->host.userdata);
+    pi_js_ext_fire_lifecycle_event(jrt, "ui_prompt_start", "ask");
+    char *res = jrt->host.ask(req_json, jrt->host.userdata);
+    pi_js_ext_fire_lifecycle_event(jrt, "ui_prompt_end", "ask");
+    return res;
 }
 
 static JSValue js_ext_ui_select(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -2002,6 +2005,98 @@ void pi_js_ext_fire_session_event(PiJsExtRuntime *jrt, const char *event_name, c
     else if (strcmp(event_name, "user_bash") == 0) fire_simple_event(jrt, "user_bash", ev);
     else fire_simple_event(jrt, event_name, ev);
     JS_FreeValue(ctx, ev);
+}
+
+void pi_js_ext_fire_context_with_system(PiJsExtRuntime *jrt, size_t msg_count, const char *sys_prompt, char **sys_override_out) {
+    if (sys_override_out) *sys_override_out = NULL;
+    if (!jrt || !jrt->ctx || jrt->hook_count == 0) return;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ectx = build_js_ext_ctx(ctx, jrt);
+    for (size_t i = 0; i < jrt->hook_count; i++) {
+        if (!jrt->hooks[i].active || !jrt->hooks[i].event || strcmp(jrt->hooks[i].event, "context_with_system") != 0) continue;
+        JSValue ev = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "context_with_system"));
+        JS_SetPropertyStr(ctx, ev, "messageCount", JS_NewInt32(ctx, (int32_t)msg_count));
+        JS_SetPropertyStr(ctx, ev, "systemPrompt", JS_NewString(ctx, sys_prompt ? sys_prompt : ""));
+        JSValue *fn = (JSValue *)jrt->hooks[i].js_fn_opaque;
+        JSValue argv2[2] = { ev, ectx };
+        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 2, argv2);
+        JS_FreeValue(ctx, ev);
+        if (JS_IsException(res)) {
+            char *e = format_exception(ctx);
+            fprintf(stderr, "js-ext context_with_system error: %s\n", e);
+            free(e);
+        } else if (JS_IsObject(res) && sys_override_out) {
+            JSValue js = JS_GetPropertyStr(ctx, res, "systemPrompt");
+            if (JS_IsString(js)) {
+                free(*sys_override_out);
+                *sys_override_out = js_val_to_cstr(ctx, js);
+            }
+            JS_FreeValue(ctx, js);
+        }
+        JS_FreeValue(ctx, res);
+    }
+    JS_FreeValue(ctx, ectx);
+}
+
+void pi_js_ext_fire_provider_event(PiJsExtRuntime *jrt, const char *event_name, const char *provider, const char *model, bool ok) {
+    if (!jrt || !jrt->ctx || jrt->hook_count == 0 || !event_name) return;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, event_name));
+    JS_SetPropertyStr(ctx, ev, "provider", JS_NewString(ctx, provider ? provider : ""));
+    JS_SetPropertyStr(ctx, ev, "model", JS_NewString(ctx, model ? model : ""));
+    JS_SetPropertyStr(ctx, ev, "ok", JS_NewBool(ctx, ok ? 1 : 0));
+    if (strcmp(event_name, "before_provider_request") == 0) fire_simple_event(jrt, "before_provider_request", ev);
+    else if (strcmp(event_name, "after_provider_response") == 0) fire_simple_event(jrt, "after_provider_response", ev);
+    else fire_simple_event(jrt, event_name, ev);
+    JS_FreeValue(ctx, ev);
+}
+
+void pi_js_ext_fire_lifecycle_event(PiJsExtRuntime *jrt, const char *event_name, const char *detail) {
+    if (!jrt || !jrt->ctx || jrt->hook_count == 0 || !event_name) return;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, event_name));
+    JS_SetPropertyStr(ctx, ev, "detail", JS_NewString(ctx, detail ? detail : ""));
+    if (strcmp(event_name, "agent_before_settle") == 0) fire_simple_event(jrt, "agent_before_settle", ev);
+    else if (strcmp(event_name, "agent_settled") == 0) fire_simple_event(jrt, "agent_settled", ev);
+    else if (strcmp(event_name, "ui_prompt_start") == 0) fire_simple_event(jrt, "ui_prompt_start", ev);
+    else if (strcmp(event_name, "ui_prompt_end") == 0) fire_simple_event(jrt, "ui_prompt_end", ev);
+    else if (strcmp(event_name, "resources_discover") == 0) fire_simple_event(jrt, "resources_discover", ev);
+    else if (strcmp(event_name, "mcp_servers_change") == 0) fire_simple_event(jrt, "mcp_servers_change", ev);
+    else fire_simple_event(jrt, event_name, ev);
+    JS_FreeValue(ctx, ev);
+}
+
+bool pi_js_ext_fire_project_trust(PiJsExtRuntime *jrt, const char *cwd, bool default_trusted) {
+    if (!jrt || !jrt->ctx || jrt->hook_count == 0) return default_trusted;
+    bool trusted = default_trusted;
+    JSContext *ctx = (JSContext *)jrt->ctx;
+    JSValue ectx = build_js_ext_ctx(ctx, jrt);
+    for (size_t i = 0; i < jrt->hook_count; i++) {
+        if (!jrt->hooks[i].active || !jrt->hooks[i].event || strcmp(jrt->hooks[i].event, "project_trust") != 0) continue;
+        JSValue ev = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "project_trust"));
+        JS_SetPropertyStr(ctx, ev, "cwd", JS_NewString(ctx, cwd ? cwd : ""));
+        JS_SetPropertyStr(ctx, ev, "trusted", JS_NewBool(ctx, trusted ? 1 : 0));
+        JSValue *fn = (JSValue *)jrt->hooks[i].js_fn_opaque;
+        JSValue argv2[2] = { ev, ectx };
+        JSValue res = JS_Call(ctx, *fn, JS_UNDEFINED, 2, argv2);
+        JS_FreeValue(ctx, ev);
+        if (JS_IsException(res)) {
+            char *e = format_exception(ctx);
+            fprintf(stderr, "js-ext project_trust error: %s\n", e);
+            free(e);
+        } else if (JS_IsObject(res)) {
+            JSValue jt = JS_GetPropertyStr(ctx, res, "trusted");
+            if (JS_IsBool(jt)) trusted = (JS_ToBool(ctx, jt) == 1);
+            JS_FreeValue(ctx, jt);
+        }
+        JS_FreeValue(ctx, res);
+    }
+    JS_FreeValue(ctx, ectx);
+    return trusted;
 }
 
 char *pi_js_ext_run_command(PiJsExtRuntime *jrt, const char *name, const char *args, bool *found_out, bool *is_error_out) {

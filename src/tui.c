@@ -1486,6 +1486,7 @@ static int modal_height(const TuiState *ts) {
 
 /* ---------- Full Frame Render ---------- */
 static void render_frame(TuiState *ts) {
+    (void)pi_theme_check_reload();
     if (g_resized) {
         g_resized = 0;
         pi_screen_refresh_size(&ts->sc);

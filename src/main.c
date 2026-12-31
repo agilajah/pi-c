@@ -29,7 +29,7 @@ static void print_usage(void) {
         "  pi rebuild [--no-default-ext] [--with <file.c>]\n"
         "  pi update-models   (sync 600+ models from models.dev & rebuild)\n"
         "  pi install <source> [-l]  |  pi remove|uninstall <name> [-l]\n"
-        "  pi list  |  pi update [name]\n"
+        "  pi list  |  pi update [name]  |  pi config [-l] [enable|disable|toggle <name>]\n"
         "  pi auth <status|list|check <provider>|print-api-key [--provider <p>]|print-bearer-token [--provider <p>]|login <provider> [--api-key]|logout <provider>>\n"
         "  pi mcp <list|add <name> [-l] (--url <url> | -- <cmd> [args])|remove <name> [-l]>\n"
         "  pi ext <list|new <name>|add <file.c>> [--global]\n\n"
@@ -354,6 +354,12 @@ int main(int argc, char **argv) {
         return rc;
     }
 
+    if (argc >= 2 && strcmp(argv[1], "config") == 0) {
+        int rc = pi_packages_config_cli(argc, argv, cwd);
+        free(cwd);
+        return rc;
+    }
+
     if (argc >= 2 && (strcmp(argv[1], "install") == 0 ||
                       strcmp(argv[1], "remove") == 0 ||
                       strcmp(argv[1], "uninstall") == 0 ||
@@ -641,7 +647,7 @@ int main(int argc, char **argv) {
     }
 
     PiSettings settings;
-    pi_settings_load(&settings);
+    pi_settings_load_for_cwd(&settings, cwd, approve_set && require_approve, approve_set && !require_approve);
     if (!provider_opt && settings.default_provider[0]) provider_opt = settings.default_provider;
     if (!model_opt && settings.default_model[0]) model_opt = settings.default_model;
     if (!thinking_set && settings.default_thinking[0]) {

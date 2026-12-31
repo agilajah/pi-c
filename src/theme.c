@@ -9,9 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static PiTheme g_active_theme;
 static bool g_theme_inited = false;
+static char g_active_theme_path[1024] = {0};
+static time_t g_active_theme_mtime = 0;
 
 static int hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -148,6 +151,7 @@ bool pi_theme_load_file(const char *path, PiTheme *out) {
     apply_json_color(src, "fg_blue",     false, out->fg_blue,     sizeof(out->fg_blue));
     apply_json_color(src, "fg_border",   false, out->fg_border,   sizeof(out->fg_border));
     json_free(root);
+    pi_theme_track_file(path);
     return true;
 }
 
@@ -265,4 +269,33 @@ void pi_theme_set_active(const PiTheme *t) {
     if (!t) return;
     g_active_theme = *t;
     g_theme_inited = true;
+}
+
+void pi_theme_track_file(const char *path) {
+    if (!path || !path[0]) {
+        g_active_theme_path[0] = '\0';
+        g_active_theme_mtime = 0;
+        return;
+    }
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        snprintf(g_active_theme_path, sizeof(g_active_theme_path), "%s", path);
+        g_active_theme_mtime = st.st_mtime;
+    }
+}
+
+bool pi_theme_check_reload(void) {
+    if (!g_active_theme_path[0]) return false;
+    struct stat st;
+    if (stat(g_active_theme_path, &st) != 0) return false;
+    if (st.st_mtime == g_active_theme_mtime) return false;
+    PiTheme tmp;
+    if (!pi_theme_load_file(g_active_theme_path, &tmp)) {
+        /* Half-written or invalid JSON: wait for the next frame. */
+        return false;
+    }
+    g_active_theme = tmp;
+    g_theme_inited = true;
+    g_active_theme_mtime = st.st_mtime;
+    return true;
 }

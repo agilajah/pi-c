@@ -2561,6 +2561,134 @@ static void test_parity_wave1_new(void) {
     (void)system(rmcmd);
 }
 
+static void test_parity_wave2_new(void) {
+    char tmpl[] = "/tmp/pi_c_pw2_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "mkdtemp for parity wave2");
+
+    /* 1) thinkingBudgets & project-trusted .pi/settings.json */
+    char *old_adir = pi_settings_agent_dir();
+    char *fake_adir = pi_path_join(dir, "agent");
+    char *proj = pi_path_join(dir, "proj");
+    char *proj_pi = pi_path_join(proj, ".pi");
+    pi_mkdir_p(fake_adir);
+    pi_mkdir_p(proj_pi);
+    pi_settings_set_agent_dir(fake_adir);
+
+    char *pset = pi_path_join(proj_pi, "settings.json");
+    const char *pjson = "{\"thinkingBudgets\":{\"low\":4321,\"high\":24000},\"showHardwareCursor\":true,\"terminal\":{\"clearOnShrink\":true}}";
+    ASSERT_TRUE(pi_write_file(pset, pjson, strlen(pjson)), "write project settings.json");
+
+    PiSettings st;
+    pi_settings_load_for_cwd(&st, proj, false, false);
+    ASSERT_TRUE(st.thinking_budgets[PI_THINK_LOW] == 0 && pi_settings_thinking_budget(PI_THINK_LOW) == 0,
+        "untrusted project settings ignored");
+
+    pi_settings_load_for_cwd(&st, proj, true, false);
+    ASSERT_TRUE(st.thinking_budgets[PI_THINK_LOW] == 4321 && pi_settings_thinking_budget(PI_THINK_LOW) == 4321,
+        "force-trusted project thinkingBudgets applied");
+    ASSERT_TRUE(st.show_hardware_cursor && pi_settings_show_hardware_cursor(), "showHardwareCursor setting applied");
+    ASSERT_TRUE(st.clear_on_shrink && pi_settings_clear_on_shrink(), "clearOnShrink setting applied");
+
+    ASSERT_TRUE(pi_settings_set_project_trusted(proj, true), "persist trusted project");
+    ASSERT_TRUE(pi_settings_is_project_trusted(proj), "project reported trusted");
+    pi_settings_load_for_cwd(&st, proj, false, false);
+    ASSERT_TRUE(pi_settings_thinking_budget(PI_THINK_HIGH) == 24000, "persisted trusted project settings loaded");
+    pi_settings_load_for_cwd(&st, proj, false, true);
+    ASSERT_TRUE(pi_settings_thinking_budget(PI_THINK_HIGH) == 0, "force_untrust overrides saved trust");
+
+    ASSERT_TRUE(pi_settings_set_project_trusted(proj, false), "untrust project");
+    ASSERT_TRUE(!pi_settings_is_project_trusted(proj), "project reported untrusted");
+
+    setenv("PI_HARDWARE_CURSOR", "1", 1);
+    setenv("PI_CLEAR_ON_SHRINK", "1", 1);
+    ASSERT_TRUE(pi_settings_show_hardware_cursor() && pi_settings_clear_on_shrink(), "env overrides terminal flags");
+    unsetenv("PI_HARDWARE_CURSOR");
+    unsetenv("PI_CLEAR_ON_SHRINK");
+
+    pi_settings_set_agent_dir(old_adir);
+    free(old_adir); free(fake_adir); free(proj); free(proj_pi); free(pset);
+
+    /* 2) Theme hot-reload skips half-written JSON and loads valid update */
+    {
+        char *tpath = pi_path_join(dir, "live.json");
+        const char *v1 = "{\"name\":\"live\",\"colors\":{\"fg_cyan\":\"#112233\"}}";
+        ASSERT_TRUE(pi_write_file(tpath, v1, strlen(v1)), "write theme v1");
+        PiTheme t;
+        ASSERT_TRUE(pi_theme_load_file(tpath, &t), "load theme v1");
+        pi_theme_set_active(&t);
+        ASSERT_TRUE(strstr(pi_theme_active()->fg_cyan, "17;34;51") != NULL, "theme v1 color applied");
+
+        /* Half-written update with newer mtime must be ignored */
+        sleep(1);
+        const char *bad = "{\"name\":\"live\",\"colors\":{\"fg_cyan\":\"#44";
+        ASSERT_TRUE(pi_write_file(tpath, bad, strlen(bad)), "write half-written theme");
+        ASSERT_TRUE(!pi_theme_check_reload(), "half-written theme rejected");
+        ASSERT_TRUE(strstr(pi_theme_active()->fg_cyan, "17;34;51") != NULL, "previous active theme preserved");
+
+        /* Complete valid update reloads cleanly */
+        sleep(1);
+        const char *v2 = "{\"name\":\"live\",\"colors\":{\"fg_cyan\":\"#445566\"}}";
+        ASSERT_TRUE(pi_write_file(tpath, v2, strlen(v2)), "write theme v2");
+        ASSERT_TRUE(pi_theme_check_reload(), "valid theme update reloaded");
+        ASSERT_TRUE(strstr(pi_theme_active()->fg_cyan, "68;85;102") != NULL, "theme v2 color active");
+        pi_theme_track_file(NULL);
+        free(tpath);
+    }
+
+    /* 3) Wave 2 JS ExtensionAPI events (10 more -> 35/41) */
+    {
+        char *jfile = pi_path_join(dir, "wave2_ext.js");
+        const char *js =
+            "export default function (pi) {\n"
+            "  const log = [];\n"
+            "  pi.on('context_with_system', (ev) => ({ systemPrompt: 'OVERRIDDEN:' + ev.messageCount }));\n"
+            "  pi.on('project_trust', () => ({ trusted: true }));\n"
+            "  for (const e of ['before_provider_request', 'after_provider_response', 'agent_before_settle', 'agent_settled', 'ui_prompt_start', 'ui_prompt_end', 'resources_discover', 'mcp_servers_change']) {\n"
+            "    pi.on(e, (ev) => log.push(e + ':' + (ev.provider || ev.detail || '')));\n"
+            "  }\n"
+            "  pi.registerCommand('w2log', { description: 'log', handler: () => log.join('|') });\n"
+            "}\n";
+        ASSERT_TRUE(pi_write_file(jfile, js, strlen(js)), "write wave2_ext.js");
+        PiJsExtRuntime jrt;
+        pi_js_ext_init(&jrt);
+        const char *ex[1] = { jfile };
+        pi_js_ext_load_dirs_ex(&jrt, dir, ex, 1, true);
+        char *sys_ov = NULL;
+        pi_js_ext_fire_context_with_system(&jrt, 5, "BASE", &sys_ov);
+        ASSERT_STREQ(sys_ov, "OVERRIDDEN:5", "context_with_system overrides systemPrompt");
+        free(sys_ov);
+        ASSERT_TRUE(pi_js_ext_fire_project_trust(&jrt, dir, false), "project_trust handler returns true");
+        pi_js_ext_fire_provider_event(&jrt, "before_provider_request", "openai", "gpt-5", true);
+        pi_js_ext_fire_provider_event(&jrt, "after_provider_response", "openai", "gpt-5", true);
+        pi_js_ext_fire_lifecycle_event(&jrt, "agent_before_settle", "stop");
+        pi_js_ext_fire_lifecycle_event(&jrt, "agent_settled", "stop");
+        pi_js_ext_fire_lifecycle_event(&jrt, "ui_prompt_start", "ask");
+        pi_js_ext_fire_lifecycle_event(&jrt, "ui_prompt_end", "ask");
+        pi_js_ext_fire_lifecycle_event(&jrt, "resources_discover", "ok");
+        pi_js_ext_fire_lifecycle_event(&jrt, "mcp_servers_change", "ok");
+        bool found = false, cerr = false;
+        char *lres = pi_js_ext_run_command(&jrt, "w2log", "", &found, &cerr);
+        ASSERT_TRUE(found && !cerr && lres &&
+            strstr(lres, "before_provider_request:openai") != NULL &&
+            strstr(lres, "after_provider_response:openai") != NULL &&
+            strstr(lres, "agent_before_settle:stop") != NULL &&
+            strstr(lres, "agent_settled:stop") != NULL &&
+            strstr(lres, "ui_prompt_start:ask") != NULL &&
+            strstr(lres, "ui_prompt_end:ask") != NULL &&
+            strstr(lres, "resources_discover:ok") != NULL &&
+            strstr(lres, "mcp_servers_change:ok") != NULL,
+            "all Wave 2 JS extension events fired");
+        free(lres);
+        pi_js_ext_free(&jrt);
+        free(jfile);
+    }
+
+    char rmcmd[512];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+    (void)system(rmcmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -2583,6 +2711,7 @@ int main(void) {
     test_v3_sessions_and_ext_parity();
     test_swarm_extension();
     test_parity_wave1_new();
+    test_parity_wave2_new();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

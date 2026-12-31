@@ -1032,6 +1032,8 @@ const PiModelInfo *pi_resolve_model(
 }
 
 static int thinking_budget(PiThinkingLevel level) {
+    int custom = pi_settings_thinking_budget((int)level);
+    if (custom > 0) return custom;
     switch (level) {
         case PI_THINK_MINIMAL: return 1024;
         case PI_THINK_LOW: return 2048;

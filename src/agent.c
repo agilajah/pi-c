@@ -216,6 +216,7 @@ void pi_agent_load_mcp(PiAgent *ag, bool disabled) {
     if (!ag) return;
     ag->no_mcp = disabled;
     pi_mcp_load_and_connect(&ag->mcp, ag->cwd, disabled);
+    pi_js_ext_fire_lifecycle_event(&ag->js_ext, "mcp_servers_change", disabled ? "disabled" : "loaded");
 }
 
 static const char *js_host_get_cwd(void *ud) { PiAgent *ag = (PiAgent *)ud; return ag ? ag->cwd : ""; }
@@ -351,6 +352,7 @@ void pi_agent_load_templates(PiAgent *ag, const char *const *extra_paths, size_t
     char **pdirs = pi_packages_dirs(ag->cwd, &pn);
     pi_templates_load(&ag->templates, ag->cwd, extra_paths, extra_count, (const char *const *)pdirs, pn, false);
     pi_packages_free_dirs(pdirs, pn);
+    pi_js_ext_fire_lifecycle_event(&ag->js_ext, "resources_discover", ag->cwd ? ag->cwd : "");
 }
 
 static const PiToolDef kGoalTools[] = {
@@ -976,7 +978,18 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         }
         sb_free(&ctx_inj);
 
+        char *cws_override = NULL;
+        pi_js_ext_fire_context_with_system(&ag->js_ext, ag->session.msg_count, use_sys, &cws_override);
+        if (cws_override && cws_override[0]) {
+            free(turn_sys);
+            turn_sys = cws_override;
+            use_sys = turn_sys;
+        } else {
+            free(cws_override);
+        }
+
         pi_js_ext_fire_message_event(&ag->js_ext, "message_start", "assistant", "");
+        pi_js_ext_fire_provider_event(&ag->js_ext, "before_provider_request", ag->model->provider, ag->model->id, true);
         ok = pi_provider_stream(
             ag->model,
             ag->api_key_override,
@@ -994,6 +1007,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             agent_abort_ptr(ag),
             &call_err
         );
+        pi_js_ext_fire_provider_event(&ag->js_ext, "after_provider_response", ag->model->provider, ag->model->id, ok);
         free(turn_sys);
         pi_tools_free_defs(tool_defs);
 
@@ -1041,8 +1055,10 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 free(steer_msg);
             }
             if (final_text_out) sb_puts(final_text_out, turn_text.data ? turn_text.data : "");
+            pi_js_ext_fire_lifecycle_event(&ag->js_ext, "agent_before_settle", stop_reason ? stop_reason : "stop");
             pi_ext_fire_assistant_done(&ag->ext, turn_text.data ? turn_text.data : "");
             pi_js_ext_fire_assistant_done(&ag->js_ext, turn_text.data ? turn_text.data : "");
+            pi_js_ext_fire_lifecycle_event(&ag->js_ext, "agent_settled", stop_reason ? stop_reason : "stop");
             sb_free(&turn_text);
             free(stop_reason);
             pi_msg_free(&amsg);

@@ -12,6 +12,9 @@ typedef struct PiSettings {
     char theme[64];
     bool expand_tools;
     bool show_thinking;
+    int thinking_budgets[6];
+    bool show_hardware_cursor;
+    bool clear_on_shrink;
 } PiSettings;
 
 typedef enum PiAuthStatus {
@@ -40,7 +43,14 @@ typedef struct PiCredential {
 
 void pi_settings_defaults(PiSettings *st);
 bool pi_settings_load(PiSettings *st);
+void pi_settings_load_for_cwd(PiSettings *st, const char *cwd, bool force_trust, bool force_untrust);
 bool pi_settings_save(const PiSettings *st);
+int pi_settings_thinking_budget(int level);
+void pi_settings_set_active_budgets(const int budgets[6]);
+bool pi_settings_is_project_trusted(const char *cwd);
+bool pi_settings_set_project_trusted(const char *cwd, bool trusted);
+bool pi_settings_show_hardware_cursor(void);
+bool pi_settings_clear_on_shrink(void);
 
 void pi_settings_set_agent_dir(const char *dir);
 char *pi_settings_agent_dir(void);

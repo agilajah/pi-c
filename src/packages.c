@@ -16,6 +16,7 @@ typedef struct PkgEntry {
     char *source;
     char *path;
     bool managed; /* true if cloned/copied into packages/<name> */
+    bool enabled; /* default true; false disables resource loading via pi config */
 } PkgEntry;
 
 static void free_entries(PkgEntry *list, size_t n) {
@@ -71,6 +72,7 @@ static PkgEntry *load_manifest(const char *cwd, bool local, size_t *out_count) {
         list[n].source = pi_strdup(source ? source : path);
         list[n].path = pi_strdup(path);
         list[n].managed = json_get_bool(it, "managed", false);
+        list[n].enabled = json_get_bool(it, "enabled", true);
         n++;
     }
     json_free(root);
@@ -91,7 +93,9 @@ static bool save_manifest(const char *cwd, bool local, const PkgEntry *list, siz
         json_write_escaped(&sb, list[i].source);
         sb_puts(&sb, ",\"path\":");
         json_write_escaped(&sb, list[i].path);
-        sb_printf(&sb, ",\"managed\":%s}", list[i].managed ? "true" : "false");
+        sb_printf(&sb, ",\"managed\":%s,\"enabled\":%s}",
+            list[i].managed ? "true" : "false",
+            list[i].enabled ? "true" : "false");
     }
     sb_puts(&sb, "\n  ]\n}\n");
     bool ok = pi_write_file(mp, sb.data, sb.len);
@@ -173,6 +177,7 @@ char **pi_packages_dirs(const char *cwd, size_t *out_count) {
         size_t ec = 0;
         PkgEntry *list = load_manifest(cwd, local == 1, &ec);
         for (size_t i = 0; i < ec; i++) {
+            if (!list[i].enabled) continue;
             if (!pi_is_dir(list[i].path)) continue;
             bool dup = false;
             for (size_t k = 0; k < n; k++) {
@@ -298,6 +303,7 @@ int pi_packages_cli(int argc, char **argv, const char *cwd) {
             list[ec].source = pi_strdup(arg);
             list[ec].path = pi_strdup(final_path);
             list[ec].managed = managed;
+            list[ec].enabled = true;
             ec++;
         }
         bool ok = save_manifest(cwd, local, list, ec);
@@ -374,6 +380,84 @@ int pi_packages_cli(int argc, char **argv, const char *cwd) {
         return 0;
     }
 
-    fprintf(stderr, "Usage: pi <install|remove|uninstall|list|update> ...\n");
+    fprintf(stderr, "Usage: pi <install|remove|uninstall|list|update|config> ...\n");
     return 1;
+}
+
+int pi_packages_config_cli(int argc, char **argv, const char *cwd) {
+    bool local = false;
+    const char *action = NULL;
+    const char *target = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--local") == 0) {
+            local = true;
+        } else if (!action) {
+            action = argv[i];
+        } else if (!target) {
+            target = argv[i];
+        }
+    }
+
+    size_t ec = 0;
+    PkgEntry *list = load_manifest(cwd, local, &ec);
+
+    if (action && (strcmp(action, "enable") == 0 || strcmp(action, "disable") == 0 || strcmp(action, "toggle") == 0)) {
+        if (!target || !target[0]) {
+            fprintf(stderr, "Usage: pi config [-l] %s <name>\n", action);
+            free_entries(list, ec);
+            return 1;
+        }
+        bool found = false;
+        for (size_t i = 0; i < ec; i++) {
+            if (strcmp(list[i].name, target) == 0 || strcmp(list[i].source, target) == 0) {
+                found = true;
+                if (strcmp(action, "enable") == 0) list[i].enabled = true;
+                else if (strcmp(action, "disable") == 0) list[i].enabled = false;
+                else list[i].enabled = !list[i].enabled;
+                printf("%s: %s (%s)\n", list[i].name, list[i].enabled ? "enabled" : "disabled", local ? "local" : "global");
+                break;
+            }
+        }
+        if (!found) {
+            fprintf(stderr, "error: package '%s' not found (%s)\n", target, local ? "local" : "global");
+            free_entries(list, ec);
+            return 1;
+        }
+        bool ok = save_manifest(cwd, local, list, ec);
+        free_entries(list, ec);
+        return ok ? 0 : 1;
+    }
+
+    if (ec == 0) {
+        printf("No %s packages configured.\n", local ? "local" : "global");
+        free_entries(list, ec);
+        return 0;
+    }
+
+    if (isatty(STDIN_FILENO)) {
+        for (;;) {
+            printf("\n%s packages (%s):\n", local ? "Local" : "Global", local ? ".pi/packages.json" : "~/.pi/agent/packages.json");
+            for (size_t i = 0; i < ec; i++) {
+                printf("  %zu) [%c] %s  (%s)\n", i + 1, list[i].enabled ? 'x' : ' ', list[i].name, list[i].path);
+            }
+            printf("Enter number to toggle (or q to quit): ");
+            fflush(stdout);
+            char buf[64] = {0};
+            if (!fgets(buf, sizeof(buf), stdin)) break;
+            char *t = pi_trim_inplace(buf);
+            if (!t[0] || t[0] == 'q' || t[0] == 'Q') break;
+            int idx = atoi(t);
+            if (idx >= 1 && (size_t)idx <= ec) {
+                list[idx - 1].enabled = !list[idx - 1].enabled;
+                (void)save_manifest(cwd, local, list, ec);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < ec; i++) {
+            printf("[%c] %s  (%s)\n", list[i].enabled ? 'x' : ' ', list[i].name, list[i].path);
+        }
+    }
+
+    free_entries(list, ec);
+    return 0;
 }
