@@ -969,9 +969,15 @@ static bool run_curl_request(
     if (redirect_url_out) *redirect_url_out = NULL;
     if (truncated_out) *truncated_out = false;
 
+    bool need_body = !(method && (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0));
+
     /* Keep credentials off disk by streaming curl config via stdin pipe (-K -). */
     StrBuf cfg_sb;
     build_curl_config_buf(url, headers, &cfg_sb);
+    if (need_body) {
+        /* Suppress curl's automatic "Expect: 100-continue" so >1 KB payloads never stall. */
+        sb_puts(&cfg_sb, "header = \"Expect:\"\n");
+    }
 
     char hdr_path[64];
     snprintf(hdr_path, sizeof(hdr_path), "/tmp/pi_hdr_XXXXXX");
@@ -985,7 +991,6 @@ static bool run_curl_request(
     close(hfd);
     int hdr_slot = curl_tmp_register(hdr_path);
 
-    bool need_body = !(method && strcmp(method, "GET") == 0);
     char body_path[64] = {0};
     int body_slot = -1;
     if (need_body) {
@@ -1002,13 +1007,27 @@ static bool run_curl_request(
         body_slot = curl_tmp_register(body_path);
         size_t blen = body ? strlen(body) : 0;
         size_t off = 0;
+        bool body_write_failed = false;
         while (off < blen) {
             ssize_t w = write(bfd, body + off, blen - off);
             if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) break;
+            if (w <= 0) {
+                body_write_failed = true;
+                break;
+            }
             off += (size_t)w;
         }
-        close(bfd);
+        if (off != blen) body_write_failed = true;
+        if (close(bfd) != 0) body_write_failed = true;
+        if (body_write_failed) {
+            unlink(hdr_path);
+            curl_tmp_unregister(hdr_slot);
+            unlink(body_path);
+            curl_tmp_unregister(body_slot);
+            sb_free(&cfg_sb);
+            if (err_buf) sb_puts(err_buf, "failed to write complete request body");
+            return false;
+        }
     }
 
     int in_pipe[2];

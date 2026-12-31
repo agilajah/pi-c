@@ -1712,4 +1712,145 @@ finally:
     shutil.rmtree(tmp_dir, ignore_errors=True)
 PY
 
+echo "19) Luma 104-Agent Feedback E2E: --max-turns exit 2, cached_tokens, spill dir, batch_read, burst tok/s..."
+python3 - "$PI" "$PWD" <<'PY'
+import http.server, json, os, re, shutil, subprocess, sys, tempfile, threading
+
+pi_bin = sys.argv[1]
+repo_root = sys.argv[2]
+tmp_dir = tempfile.mkdtemp(prefix="pi_luma_e2e_")
+seen_affinity = []
+try:
+    def send_sse(handler, delta=None, tool_call=None, usage=None):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        if tool_call is not None:
+            tc_id, name, args_str = tool_call
+            obj = {"choices":[{"delta":{"tool_calls":[{"index":0,"id":tc_id,"function":{"name":name,"arguments":args_str}}]},"finish_reason":"tool_calls"}]}
+        else:
+            obj = {"choices":[{"delta":{"content":delta or "ok"},"finish_reason":"stop"}]}
+        if usage:
+            obj["usage"] = usage
+        handler.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+        handler.wfile.write(b"data: [DONE]\n\n")
+        handler.wfile.flush()
+
+    class MockSrv(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            aff = self.headers.get("x-session-affinity", "")
+            if aff:
+                seen_affinity.append(aff)
+            n = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            msgs = req.get("messages", [])
+            joined = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "user")
+            tool_cnt = sum(1 for m in msgs if m.get("role") == "tool")
+
+            if "SPILL_WORKER_" in joined:
+                send_sse(self, delta="X" * 5000, usage={"prompt_tokens": 20, "completion_tokens": 50})
+                return
+
+            if "LOOP_FOREVER" in joined:
+                send_sse(self, tool_call=(f"lp{tool_cnt}", "ls", "{}"), usage={"prompt_tokens": 50, "completion_tokens": 12})
+                return
+
+            if "CHECK_CACHE_AND_BURST" in joined:
+                send_sse(self, delta="CACHE_OK", usage={"prompt_tokens": 100, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 80}})
+                return
+
+            if "RUN_SPILL_BATCH" in joined:
+                if tool_cnt == 0:
+                    tasks = [{"role": f"w{i}", "task": f"SPILL_WORKER_{i}", "tools": "readonly"} for i in range(10)]
+                    send_sse(self, tool_call=("sb1", "subagent", json.dumps({"tasks": tasks, "concurrency": 5})))
+                else:
+                    send_sse(self, delta="SPILL_DONE", usage={"prompt_tokens": 50, "completion_tokens": 10})
+                return
+
+            if "RUN_BATCH_READ" in joined:
+                if tool_cnt == 0:
+                    send_sse(self, tool_call=("br1", "batch_read", json.dumps({"reads": [{"path": "f1.txt"}, {"path": "f2.txt"}, {"path": "f3.txt"}]})))
+                else:
+                    last_tool = [str(m.get("content", "")) for m in msgs if m.get("role") == "tool"][-1]
+                    ok = ("VAL_1" in last_tool and "VAL_2" in last_tool and "VAL_3" in last_tool)
+                    send_sse(self, delta=("BATCH_READ_OK" if ok else "BATCH_READ_BAD"))
+                return
+
+            send_sse(self, delta="OK")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockSrv)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    env = dict(os.environ, PI_BASE_URL=f"http://127.0.0.1:{port}/v1")
+
+    # A) --max-turns 2 exits with code 2 and emits hit_max_turns=true
+    r = subprocess.run(
+        [pi_bin, "--no-session", "--no-extensions", "--max-turns", "2",
+         "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+         "--mode", "json", "-p", "LOOP_FOREVER"],
+        cwd=tmp_dir, env=env, text=True, capture_output=True
+    )
+    assert r.returncode == 2, f"expected exit code 2 on max_turns, got {r.returncode}: {r.stdout} {r.stderr}"
+    evs = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
+    end_ev = [e for e in evs if e.get("type") == "agent_end"][-1]
+    assert end_ev.get("hit_max_turns") is True, f"missing hit_max_turns=true: {end_ev}"
+
+    # B) PI_MAX_TURNS env override also exits 2
+    env_mt = dict(env, PI_MAX_TURNS="1")
+    r2 = subprocess.run(
+        [pi_bin, "--no-session", "--no-extensions",
+         "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+         "--mode", "json", "-p", "LOOP_FOREVER"],
+        cwd=tmp_dir, env=env_mt, text=True, capture_output=True
+    )
+    assert r2.returncode == 2, f"expected exit code 2 with PI_MAX_TURNS=1, got {r2.returncode}"
+
+    # C) cached_tokens surfaces in turn_end.usage.cache_read and burst tok/s does not print 100k+
+    r3 = subprocess.run(
+        [pi_bin, "--no-session", "--no-extensions", "--verbose",
+         "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+         "--mode", "json", "-p", "CHECK_CACHE_AND_BURST"],
+        cwd=tmp_dir, env=env, text=True, capture_output=True
+    )
+    assert r3.returncode == 0, f"cache/burst test failed: {r3.stderr}"
+    evs3 = [json.loads(l) for l in r3.stdout.splitlines() if l.strip()]
+    te = [e for e in evs3 if e.get("type") == "turn_end"][-1]
+    assert te["usage"]["cache_read"] == 80, f"expected cache_read=80, got {te}"
+    assert "decode=burst" in r3.stderr, f"expected decode=burst in verbose stderr, got: {r3.stderr}"
+
+    # D) 10-worker subagent batch auto-scales output cap, spills full output to /tmp/pi_sub_*, prints summary
+    r4 = subprocess.run(
+        [pi_bin, "--no-session", "--no-extensions", "--verbose",
+         "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+         "--mode", "json", "-p", "RUN_SPILL_BATCH"],
+        cwd=tmp_dir, env=env, text=True, capture_output=True
+    )
+    assert r4.returncode == 0, f"spill batch failed: {r4.stderr}"
+    assert "[subagent batch: 10/10 ok" in r4.stderr, f"missing batch summary line: {r4.stderr}"
+    m = re.search(r"saved to (/tmp/pi_sub_[^\]\s]+)", r4.stdout)
+    assert m is not None, f"expected spill file pointer in tool_call_end: {r4.stdout}"
+    spill_path = m.group(1)
+    assert os.path.exists(spill_path) and os.path.getsize(spill_path) >= 5000, f"spill file missing/short: {spill_path}"
+    shutil.rmtree(os.path.dirname(spill_path), ignore_errors=True)
+
+    # E) batch_read.js reads 3 files in 1 turn
+    for i in (1, 2, 3):
+        with open(os.path.join(tmp_dir, f"f{i}.txt"), "w") as f:
+            f.write(f"VAL_{i}\n")
+    r5 = subprocess.run(
+        [pi_bin, "--no-session", "--no-extensions",
+         "-e", os.path.join(repo_root, "examples/extensions/batch_read.js"),
+         "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+         "--mode", "json", "-p", "RUN_BATCH_READ"],
+        cwd=tmp_dir, env=env, text=True, capture_output=True
+    )
+    assert r5.returncode == 0 and "BATCH_READ_OK" in r5.stdout, f"batch_read E2E failed: {r5.stdout} {r5.stderr}"
+
+    srv.shutdown()
+    print("   Luma 104-Agent Feedback E2E verified: max_turns exit 2, cache_read, decode=burst, spill dir, batch summary, batch_read.js!")
+finally:
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+PY
+
 echo "ALL E2E TESTS PASSED!"

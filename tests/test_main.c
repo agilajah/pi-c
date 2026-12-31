@@ -3616,6 +3616,96 @@ static void test_js_ext_calltool_and_settle_gate(void) {
     free(sfmt);
     pi_subagent_log_free(&slog);
 
+    /* 5) OpenAI SSE prompt_tokens_details.cached_tokens parsing */
+    {
+        PiStreamAccumulator acc;
+        pi_stream_acc_init(&acc, PI_WIRE_OPENAI, NULL);
+        const char *sse =
+            "{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],"
+            "\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":750}}}";
+        pi_stream_acc_feed_sse(&acc, "message", sse);
+        ASSERT_TRUE(acc.usage.input_tokens == 1000 &&
+                    acc.usage.output_tokens == 20 &&
+                    acc.usage.cache_read_tokens == 750,
+                    "feed_openai_sse parses prompt_tokens_details.cached_tokens");
+        pi_stream_acc_free(&acc);
+    }
+
+    /* 6) PI_WRITE_SCOPE enforcement in pi_tool_write and pi_tool_edit */
+    {
+        char *allowed = pi_path_join(dir, "allowed.txt");
+        char *denied = pi_path_join(dir, "denied.txt");
+        ASSERT_TRUE(pi_write_file(allowed, "ORIG\n", 5), "seed allowed.txt");
+        ASSERT_TRUE(pi_write_file(denied, "KEEP\n", 5), "seed denied.txt");
+        setenv("PI_WRITE_SCOPE", allowed, 1);
+
+        char args[512];
+        bool terr = false;
+        snprintf(args, sizeof(args), "{\"path\":\"%s\",\"content\":\"OK\\n\"}", allowed);
+        char *wr_ok = pi_tool_write(dir, args, &terr);
+        ASSERT_TRUE(!terr && wr_ok, "PI_WRITE_SCOPE allows write to scoped file");
+        free(wr_ok);
+
+        snprintf(args, sizeof(args), "{\"path\":\"%s\",\"content\":\"BAD\\n\"}", denied);
+        char *wr_bad = pi_tool_write(dir, args, &terr);
+        ASSERT_TRUE(terr && wr_bad && strstr(wr_bad, "write_paths scope violation") != NULL,
+                    "PI_WRITE_SCOPE blocks write outside scope");
+        free(wr_bad);
+
+        snprintf(args, sizeof(args), "{\"path\":\"%s\",\"old_text\":\"KEEP\",\"new_text\":\"BAD\"}", denied);
+        char *ed_bad = pi_tool_edit(dir, args, &terr);
+        ASSERT_TRUE(terr && ed_bad && strstr(ed_bad, "write_paths scope violation") != NULL,
+                    "PI_WRITE_SCOPE blocks edit outside scope");
+        free(ed_bad);
+
+        unsetenv("PI_WRITE_SCOPE");
+        free(allowed);
+        free(denied);
+    }
+
+    /* 7) Subagent disjoint write_paths conflict detection */
+    {
+        PiAgent wag;
+        pi_agent_init(&wag, dir, m1, "k", tl, false, false);
+        bool serr = false;
+        char *sres = pi_subagent_exec(
+            &wag,
+            "{\"tasks\":[{\"task\":\"a\",\"write_paths\":[\"src/foo.c\"]},{\"task\":\"b\",\"write_paths\":[\"src\"]}]}",
+            &serr
+        );
+        ASSERT_TRUE(serr && sres && strstr(sres, "write_paths conflict") != NULL,
+                    "subagent rejects overlapping write_paths before launch");
+        free(sres);
+        pi_agent_free(&wag);
+    }
+
+    /* 8) batch_read.js loads and reads 2 files in 1 call */
+    {
+        char *f1 = pi_path_join(dir, "br1.txt");
+        char *f2 = pi_path_join(dir, "br2.txt");
+        ASSERT_TRUE(pi_write_file(f1, "FIRST_BR\n", 9), "write br1.txt");
+        ASSERT_TRUE(pi_write_file(f2, "SECOND_BR\n", 10), "write br2.txt");
+        char *cwd2 = pi_get_cwd();
+        char *br_path = pi_path_join(cwd2, "examples/extensions/batch_read.js");
+        free(cwd2);
+        PiAgent bag;
+        pi_agent_init(&bag, dir, m1, "k", tl, false, false);
+        bag.no_extensions = true;
+        const char *bexts[1] = { br_path };
+        pi_agent_load_js_ext(&bag, bexts, 1);
+        ASSERT_TRUE(pi_js_ext_has_tool(&bag.js_ext, "batch_read"), "batch_read tool registered");
+        ASSERT_TRUE(pi_js_ext_tool_is_readonly(&bag.js_ext, "batch_read"), "batch_read tool is readonly");
+        bool berr = false;
+        char *bres = pi_agent_exec_tool(&bag, "batch_read", "{\"reads\":[{\"path\":\"br1.txt\"},{\"path\":\"br2.txt\"}]}", &berr);
+        ASSERT_TRUE(!berr && bres && strstr(bres, "FIRST_BR") != NULL && strstr(bres, "SECOND_BR") != NULL,
+                    "batch_read reads multiple files in one call");
+        free(bres);
+        pi_agent_free(&bag);
+        free(br_path);
+        free(f1);
+        free(f2);
+    }
+
     free(av_path);
     free(sm_path);
     free(mk);

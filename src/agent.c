@@ -663,6 +663,15 @@ void pi_agent_init(
     ag->model = model;
     ag->thinking = thinking;
     ag->max_turns = 64;
+    {
+        char *aff = pi_rand_id();
+        if (aff) {
+            snprintf(ag->session_affinity, sizeof(ag->session_affinity), "%s", aff);
+            free(aff);
+        } else {
+            ag->session_affinity[0] = '\0';
+        }
+    }
     snprintf(ag->mode_name, sizeof(ag->mode_name), "default");
     pi_templates_init(&ag->templates);
     ag->api_key_override = (api_key_override && api_key_override[0]) ? pi_strdup(api_key_override) : NULL;
@@ -755,6 +764,7 @@ typedef struct StreamBridgeCtx {
     StrBuf *last_text;
     int64_t turn_start_ms;
     int64_t first_tok_ms;
+    int64_t last_tok_ms;
     size_t think_chars;
 } StreamBridgeCtx;
 
@@ -768,6 +778,7 @@ static void bridge_raw_event(const char *event, const char *data, void *ud) {
 static void bridge_text(const char *delta, void *ud) {
     StreamBridgeCtx *b = (StreamBridgeCtx *)ud;
     if (b->first_tok_ms == 0) b->first_tok_ms = pi_now_ms();
+    b->last_tok_ms = pi_now_ms();
     if (b->last_text) sb_puts(b->last_text, delta);
     if (b->ev && b->ev->on_text_delta) b->ev->on_text_delta(delta, b->ev->userdata);
 }
@@ -775,8 +786,20 @@ static void bridge_text(const char *delta, void *ud) {
 static void bridge_think(const char *delta, void *ud) {
     StreamBridgeCtx *b = (StreamBridgeCtx *)ud;
     if (b->first_tok_ms == 0) b->first_tok_ms = pi_now_ms();
+    b->last_tok_ms = pi_now_ms();
     if (delta) b->think_chars += strlen(delta);
     if (b->ev && b->ev->on_thinking_delta) b->ev->on_thinking_delta(delta, b->ev->userdata);
+}
+
+static void bridge_tool_delta(int idx, const char *id, const char *name, const char *args_delta, void *ud) {
+    StreamBridgeCtx *b = (StreamBridgeCtx *)ud;
+    (void)idx;
+    (void)id;
+    (void)name;
+    (void)args_delta;
+    if (!b) return;
+    if (b->first_tok_ms == 0) b->first_tok_ms = pi_now_ms();
+    b->last_tok_ms = pi_now_ms();
 }
 
 static void bridge_done(const PiUsage *usage, const char *stop_reason, void *ud) {
@@ -785,13 +808,21 @@ static void bridge_done(const PiUsage *usage, const char *stop_reason, void *ud)
         int64_t now = pi_now_ms();
         int64_t elapsed = (b->turn_start_ms > 0 && now >= b->turn_start_ms) ? (now - b->turn_start_ms) : 0;
         int64_t ttft = (b->first_tok_ms > 0 && b->first_tok_ms >= b->turn_start_ms) ? (b->first_tok_ms - b->turn_start_ms) : elapsed;
-        int64_t decode_ms = (elapsed > ttft) ? (elapsed - ttft) : 1;
+        int64_t decode_ms = (b->last_tok_ms > b->first_tok_ms)
+            ? (b->last_tok_ms - b->first_tok_ms)
+            : ((elapsed > ttft) ? (elapsed - ttft) : 0);
         b->ag->last_turn_elapsed_ms = elapsed;
         b->ag->last_turn_ttft_ms = ttft;
         b->ag->last_turn_think_chars = b->think_chars;
-        b->ag->last_turn_tok_per_sec = (usage && usage->output_tokens > 0)
-            ? ((double)usage->output_tokens * 1000.0 / (double)decode_ms)
-            : 0.0;
+        if (usage && usage->output_tokens >= 16 && decode_ms >= 15) {
+            b->ag->last_turn_decode_burst = false;
+            b->ag->last_turn_tok_per_sec = (double)usage->output_tokens * 1000.0 / (double)decode_ms;
+        } else {
+            b->ag->last_turn_decode_burst = true;
+            b->ag->last_turn_tok_per_sec = (usage && usage->output_tokens > 0 && elapsed > 0)
+                ? ((double)usage->output_tokens * 1000.0 / (double)elapsed)
+                : 0.0;
+        }
     }
     if (b->ev && b->ev->on_turn_end) b->ev->on_turn_end(usage, stop_reason, b->ev->userdata);
 }
@@ -1007,6 +1038,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     bool ok = true;
     int goal_nudges = 0;
     int ext_settle_nudges = 0;
+    bool settled = false;
+    bool budget_warned = false;
+    ag->hit_max_turns = false;
     for (int turn = 1; turn <= ag->max_turns; turn++) {
         size_t tool_count = 0;
         PiToolDef *tool_defs = pi_agent_build_tools(ag, &tool_count);
@@ -1026,6 +1060,21 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         size_t extra_hdr_n = 0;
         (void)pi_js_ext_fire_cache_warming_decision(&ag->js_ext, ag->model->provider, ag->model->id, ag->session.msg_count, true);
         pi_js_ext_fire_before_provider_headers(&ag->js_ext, ag->model->provider, ag->model->id, &extra_hdrs, &extra_hdr_n);
+        if (ag->model && strcmp(ag->model->provider, "fireworks-ai") == 0) {
+            const char *aff = (ag->session.session_id && ag->session.session_id[0])
+                ? ag->session.session_id
+                : ag->session_affinity;
+            if (aff && aff[0]) {
+                char **nh = (char **)realloc(extra_hdrs, (extra_hdr_n + 1) * sizeof(char *));
+                if (nh) {
+                    extra_hdrs = nh;
+                    StrBuf hline;
+                    sb_init(&hline);
+                    sb_printf(&hline, "x-session-affinity: %s", aff);
+                    extra_hdrs[extra_hdr_n++] = sb_take(&hline);
+                }
+            }
+        }
         bool want_raw_sse = pi_js_ext_has_listener(&ag->js_ext, "provider_stream_event");
 
         StreamBridgeCtx sbc = {
@@ -1034,12 +1083,13 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             .last_text = &turn_text,
             .turn_start_ms = pi_now_ms(),
             .first_tok_ms = 0,
+            .last_tok_ms = 0,
             .think_chars = 0
         };
         PiStreamCallbacks cbs = {
             .on_text_delta = bridge_text,
             .on_thinking_delta = bridge_think,
-            .on_tool_call_delta = NULL,
+            .on_tool_call_delta = bridge_tool_delta,
             .on_done = bridge_done,
             .on_raw_event = want_raw_sse ? bridge_raw_event : NULL,
             .extra_headers = (const char *const *)extra_hdrs,
@@ -1119,14 +1169,20 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             break;
         }
         if (ag->verbose) {
-            fprintf(stderr, "[pi-c] turn=%d ttft=%lldms total=%lldms in=%lld out=%lld cache_r=%lld decode=%.0f tok/s think=%zuch\n",
+            char decode_buf[64];
+            if (ag->last_turn_decode_burst) {
+                snprintf(decode_buf, sizeof(decode_buf), "burst(eff=%.0f tok/s)", ag->last_turn_tok_per_sec);
+            } else {
+                snprintf(decode_buf, sizeof(decode_buf), "%.0f tok/s", ag->last_turn_tok_per_sec);
+            }
+            fprintf(stderr, "[pi-c] turn=%d ttft=%lldms total=%lldms in=%lld out=%lld cache_r=%lld decode=%s think=%zuch\n",
                 turn,
                 (long long)ag->last_turn_ttft_ms,
                 (long long)ag->last_turn_elapsed_ms,
                 (long long)usage.input_tokens,
                 (long long)usage.output_tokens,
                 (long long)usage.cache_read_tokens,
-                ag->last_turn_tok_per_sec,
+                decode_buf,
                 ag->last_turn_think_chars);
         }
         sb_free(&call_err);
@@ -1201,6 +1257,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             pi_ext_fire_assistant_done(&ag->ext, turn_text.data ? turn_text.data : "");
             pi_js_ext_fire_assistant_done(&ag->js_ext, turn_text.data ? turn_text.data : "");
             pi_js_ext_fire_lifecycle_event(&ag->js_ext, "agent_settled", stop_reason ? stop_reason : "stop");
+            settled = true;
             sb_free(&turn_text);
             free(stop_reason);
             pi_msg_free(&amsg);
@@ -1377,6 +1434,43 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 pi_msg_free(&sm);
             }
             free(steer_msg);
+        }
+
+        /* Warn once when the turn budget is nearly exhausted. */
+        if (ag->depth == 0 && ag->max_turns >= 10 && !budget_warned &&
+            turn >= (ag->max_turns * 4) / 5 && turn < ag->max_turns) {
+            budget_warned = true;
+            PiMessage bm;
+            pi_msg_init(&bm, PI_ROLE_USER);
+            char *btext = NULL;
+            {
+                StrBuf bs;
+                sb_init(&bs);
+                sb_printf(&bs, "Turn budget notice: %d turns remaining out of %d. Stop reading extra files, finish applying remaining edits, and verify now.",
+                    ag->max_turns - turn, ag->max_turns);
+                btext = sb_take(&bs);
+            }
+            if (btext) {
+                pi_msg_add_text(&bm, btext);
+                pi_session_append_msg(&ag->session, &bm, NULL);
+                free(btext);
+            }
+            pi_msg_free(&bm);
+        }
+    }
+
+    if (ok && !settled && !agent_is_aborted(ag)) {
+        ag->hit_max_turns = true;
+        ok = false;
+        fprintf(stderr, "warning: max_turns (%d) reached before task finished\n", ag->max_turns);
+        if (err_buf) {
+            if (err_buf->len > 0) sb_putc(err_buf, '\n');
+            sb_printf(err_buf, "max_turns (%d) reached before task finished", ag->max_turns);
+        }
+        if (events && events->on_error) {
+            char emsg[128];
+            snprintf(emsg, sizeof(emsg), "max_turns (%d) reached before task finished", ag->max_turns);
+            events->on_error(emsg, events->userdata);
         }
     }
 

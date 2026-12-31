@@ -42,7 +42,7 @@ int pi_run_print(PiAgent *ag, const char *prompt) {
     putchar('\n');
     fflush(stdout);
     sb_free(&err);
-    return ok ? 0 : 1;
+    return ag->hit_max_turns ? 2 : (ok ? 0 : 1);
 }
 
 /* ---------- JSONL Event helpers (shared by --mode json & --mode rpc) ---------- */
@@ -378,11 +378,12 @@ int pi_run_json(PiAgent *ag, const char *prompt) {
     sb_free(&err);
 
     StrBuf end; sb_init(&end);
-    sb_printf(&end, "{\"type\":\"agent_end\",\"ok\":%s,\"aborted\":%s}",
-        ok ? "true" : "false", ag->abort_flag ? "true" : "false");
+    sb_printf(&end, "{\"type\":\"agent_end\",\"ok\":%s,\"aborted\":%s,\"hit_max_turns\":%s}",
+        ok ? "true" : "false", ag->abort_flag ? "true" : "false",
+        ag->hit_max_turns ? "true" : "false");
     json_emit_line(end.data);
     sb_free(&end);
-    return ok ? 0 : 1;
+    return ag->hit_max_turns ? 2 : (ok ? 0 : 1);
 }
 
 /* ---------- RPC State & Serialization ---------- */
@@ -985,8 +986,9 @@ static void rpc_exec_single_prompt(RpcState *rpc, const char *req_id, const char
     sb_free(&err);
 
     StrBuf end; sb_init(&end);
-    sb_printf(&end, "{\"type\":\"agent_end\",\"ok\":%s,\"aborted\":%s",
-        ok ? "true" : "false", ag->abort_flag ? "true" : "false");
+    sb_printf(&end, "{\"type\":\"agent_end\",\"ok\":%s,\"aborted\":%s,\"hit_max_turns\":%s",
+        ok ? "true" : "false", ag->abort_flag ? "true" : "false",
+        ag->hit_max_turns ? "true" : "false");
     append_req_id(&end, rpc);
     sb_putc(&end, '}');
     rpc_emit_line(rpc, end.data);

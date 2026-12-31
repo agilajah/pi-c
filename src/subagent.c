@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -19,6 +20,113 @@
 #define PI_SUBAGENT_DEFAULT_TIMEOUT_MS 300000
 #define PI_SUBAGENT_CAP_MAX (512 * 1024)
 #define PI_SUBAGENT_BATCH_CAP_DEFAULT 4096
+/* Auto-scaled inline cap for large batches: total inline budget split across workers. */
+#define PI_SUBAGENT_BATCH_TOTAL_CAP 65536
+#define PI_SUBAGENT_BATCH_PER_MIN 512
+#define PI_SUBAGENT_BATCH_PER_MAX 4096
+/* Tool profile used when a task declares write_paths but no explicit tools. */
+#define PI_WRITE_SCOPE_DEFAULT_TOOLS "read,edit,write,grep,find,ls"
+
+/* ---------- write_paths scope helpers ---------- */
+
+static void free_write_paths(char **wp, size_t n) {
+    if (!wp) return;
+    for (size_t i = 0; i < n; i++) free(wp[i]);
+    free(wp);
+}
+
+/* Normalize a resolved path: drop trailing slashes except for root "/". */
+static void strip_trailing_slashes(char *p) {
+    if (!p) return;
+    size_t l = strlen(p);
+    while (l > 1 && p[l - 1] == '/') p[--l] = '\0';
+}
+
+/* True when a and b are equal or one is a parent-directory prefix of the other. */
+static bool paths_overlap(const char *a, const char *b) {
+    if (!a || !b) return false;
+    size_t la = strlen(a), lb = strlen(b);
+    if (la == lb) return strcmp(a, b) == 0;
+    const char *shorter = la < lb ? a : b;
+    const char *longer = la < lb ? b : a;
+    size_t ls = la < lb ? la : lb;
+    if (strncmp(longer, shorter, ls) != 0) return false;
+    if (shorter[ls - 1] == '/') return true; /* shorter is "/" */
+    return longer[ls] == '/';
+}
+
+static char *build_write_scope_env(char **wp, size_t count) {
+    if (!wp || count == 0) return NULL;
+    StrBuf sb;
+    sb_init(&sb);
+    for (size_t i = 0; i < count; i++) {
+        if (!wp[i] || !wp[i][0]) continue;
+        if (sb.len > 0) sb_putc(&sb, '\n');
+        sb_puts(&sb, wp[i]);
+    }
+    if (sb.len == 0) {
+        sb_free(&sb);
+        return NULL;
+    }
+    return sb_take(&sb);
+}
+
+/* ---------- output spill helpers ---------- */
+
+static void sanitize_role_component(const char *role, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    if (!role || !role[0]) role = "worker";
+    size_t j = 0;
+    for (const char *p = role; *p && j + 1 < out_cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out[j++] = (char)c;
+        } else {
+            out[j++] = '_';
+        }
+    }
+    out[j] = '\0';
+}
+
+/* Lazily create a private (0700) spill directory for this batch. */
+static bool ensure_spill_dir(char *spill_dir, size_t cap) {
+    if (!spill_dir || cap < 8) return false;
+    if (spill_dir[0]) return true;
+    char tmpl[] = "/tmp/pi_sub_XXXXXX";
+    if (!mkdtemp(tmpl)) return false;
+    (void)chmod(tmpl, 0700);
+    snprintf(spill_dir, cap, "%s", tmpl);
+    return true;
+}
+
+/* Write the full worker output to <spill_dir>/<idx+1>_<safe_role>.txt and return
+ * a truncated inline copy with a pointer to the spill file appended. */
+static char *spill_and_truncate(const char *text, size_t per_cap, size_t idx, const char *role, char *spill_dir, size_t spill_cap) {
+    size_t total = text ? strlen(text) : 0;
+    if (!ensure_spill_dir(spill_dir, spill_cap)) {
+        StrBuf out;
+        sb_init(&out);
+        sb_putn(&out, text ? text : "", per_cap < total ? per_cap : total);
+        sb_puts(&out, "\n[output truncated]");
+        return sb_take(&out);
+    }
+    char safe_role[64];
+    sanitize_role_component(role, safe_role, sizeof(safe_role));
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%zu_%.40s.txt", spill_dir, idx + 1, safe_role);
+    bool wrote = pi_write_file(path, text ? text : "", total);
+
+    StrBuf out;
+    sb_init(&out);
+    sb_putn(&out, text ? text : "", per_cap < total ? per_cap : total);
+    if (wrote) {
+        sb_printf(&out, "\n[truncated; full output (%zu bytes) saved to %s]", total, path);
+    } else {
+        sb_printf(&out, "\n[truncated; full output (%zu bytes) could not be saved]", total);
+    }
+    return sb_take(&out);
+}
 
 static size_t resolve_subagent_concurrency(const JsonVal *args) {
     int c = (int)json_get_num(args, "concurrency", 0);
@@ -388,11 +496,25 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         if (n > PI_MAX_PARALLEL_SUBAGENTS) n = PI_MAX_PARALLEL_SUBAGENTS;
         size_t max_conc = resolve_subagent_concurrency(args);
         int req_cap = (int)json_get_num(args, "max_output_chars", 0);
-        size_t per_cap = (req_cap > 0)
-            ? (size_t)req_cap
-            : (n > 8 ? PI_SUBAGENT_BATCH_CAP_DEFAULT : PI_SUBAGENT_CAP_MAX);
-        if (per_cap < 256) per_cap = 256;
-        if (per_cap > PI_SUBAGENT_CAP_MAX) per_cap = PI_SUBAGENT_CAP_MAX;
+        /* Auto-scale the inline cap for large batches: split a 64 KB inline budget
+         * across workers, clamped to 512..4096 (64 workers -> 1024 chars each).
+         * The full worker output is spilled to a private /tmp/pi_sub_XXXXXX dir. */
+        size_t per_cap = 0;
+        if (req_cap > 0) {
+            per_cap = (size_t)req_cap;
+            if (per_cap < 256) per_cap = 256;
+            if (per_cap > PI_SUBAGENT_CAP_MAX) per_cap = PI_SUBAGENT_CAP_MAX;
+        } else if (n > 8) {
+            per_cap = PI_SUBAGENT_BATCH_TOTAL_CAP / n;
+            if (per_cap < PI_SUBAGENT_BATCH_PER_MIN) per_cap = PI_SUBAGENT_BATCH_PER_MIN;
+            if (per_cap > PI_SUBAGENT_BATCH_PER_MAX) per_cap = PI_SUBAGENT_BATCH_PER_MAX;
+        } else {
+            per_cap = PI_SUBAGENT_CAP_MAX;
+        }
+        /* Wire budget: how much the child sends / the parent buffers before spilling. */
+        size_t wire_cap = (req_cap > 0)
+            ? per_cap
+            : (n > 8 ? PI_SUBAGENT_BATCH_TOTAL_CAP : PI_SUBAGENT_CAP_MAX);
 
         char **task_strs = (char **)calloc(n, sizeof(char *));
         char **roles = (char **)calloc(n, sizeof(char *));
@@ -400,6 +522,8 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         char **models = (char **)calloc(n, sizeof(char *));
         char **thinkings = (char **)calloc(n, sizeof(char *));
         char **tools_arr = (char **)calloc(n, sizeof(char *));
+        char ***write_paths = (char ***)calloc(n, sizeof(char **));
+        size_t *write_path_counts = (size_t *)calloc(n, sizeof(size_t));
         int *turns = (int *)calloc(n, sizeof(int));
         int *timeouts = (int *)calloc(n, sizeof(int));
         char **results = (char **)calloc(n, sizeof(char *));
@@ -426,11 +550,75 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             tools_arr[i] = tl_opt ? pi_strdup(tl_opt) : NULL;
             turns[i] = (int)json_get_num(it, "max_turns", 15);
             timeouts[i] = tm;
+
+            /* Optional per-task write_paths: resolved absolute paths this worker may write. */
+            JsonVal *wpv = json_obj_get(it, "write_paths");
+            if (wpv && wpv->type == JSON_ARR && json_arr_len(wpv) > 0) {
+                size_t wn = json_arr_len(wpv);
+                char **wlist = (char **)calloc(wn, sizeof(char *));
+                size_t wcount = 0;
+                for (size_t k = 0; k < wn; k++) {
+                    JsonVal *el = json_arr_get(wpv, k);
+                    if (!el || el->type != JSON_STR) continue;
+                    const char *raw = el->str_val;
+                    if (!raw || !raw[0]) continue;
+                    char *resolved = pi_path_resolve(parent->cwd, raw);
+                    if (!resolved) continue;
+                    strip_trailing_slashes(resolved);
+                    wlist[wcount++] = resolved;
+                }
+                if (wcount > 0) {
+                    write_paths[i] = wlist;
+                    write_path_counts[i] = wcount;
+                } else {
+                    free(wlist);
+                }
+            }
         }
         json_free(args);
 
+        /* Reject overlapping write_paths across tasks before launching any worker. */
+        for (size_t i = 0; i < n; i++) {
+            if (!write_paths[i]) continue;
+            for (size_t j = i + 1; j < n; j++) {
+                if (!write_paths[j]) continue;
+                const char *conflict = NULL;
+                for (size_t a = 0; a < write_path_counts[i] && !conflict; a++) {
+                    for (size_t b = 0; b < write_path_counts[j]; b++) {
+                        if (paths_overlap(write_paths[i][a], write_paths[j][b])) {
+                            conflict = write_paths[i][a];
+                            break;
+                        }
+                    }
+                }
+                if (conflict) {
+                    StrBuf msg;
+                    sb_init(&msg);
+                    sb_printf(&msg, "subagent write_paths conflict between task #%zu and task #%zu on '%s'",
+                        i + 1, j + 1, conflict);
+                    for (size_t k = 0; k < n; k++) {
+                        free(task_strs[k]);
+                        free(roles[k]);
+                        free(providers[k]);
+                        free(models[k]);
+                        free(thinkings[k]);
+                        free(tools_arr[k]);
+                        free_write_paths(write_paths[k], write_path_counts[k]);
+                    }
+                    free(task_strs); free(roles); free(providers); free(models); free(thinkings);
+                    free(tools_arr); free(write_paths); free(write_path_counts);
+                    free(turns); free(timeouts); free(results); free(oks);
+                    free(elapsed_arr); free(stats_arr);
+                    if (is_error) *is_error = true;
+                    return sb_take(&msg);
+                }
+            }
+        }
+
         /* When approval gating is active, run tasks sequentially in-process so interactive RPC approvals work safely. */
         size_t done_count = 0, ok_count = 0, err_count = 0;
+        char spill_dir[64] = {0};
+        int64_t batch_t0 = pi_now_ms();
         if (parent->require_approve) {
             for (size_t i = 0; i < n; i++) {
                 if (parent_aborted(parent)) {
@@ -442,7 +630,38 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                 }
                 int64_t t0 = pi_now_ms();
                 bool serr = false;
-                results[i] = run_single_subagent(parent, task_strs[i], roles[i], providers[i], models[i], thinkings[i], tools_arr[i], turns[i], &stats_arr[i], &serr);
+                /* Save/restore PI_WRITE_SCOPE around the in-process worker. */
+                char *prev_scope = NULL;
+                const char *old_scope = getenv("PI_WRITE_SCOPE");
+                if (old_scope) prev_scope = pi_strdup(old_scope);
+                char *scope_env = build_write_scope_env(write_paths[i], write_path_counts[i]);
+                if (scope_env) setenv("PI_WRITE_SCOPE", scope_env, 1);
+                else if (write_paths[i]) unsetenv("PI_WRITE_SCOPE");
+                const char *tools_for_task = tools_arr[i];
+                if (write_paths[i] && (!tools_for_task || !tools_for_task[0])) {
+                    tools_for_task = PI_WRITE_SCOPE_DEFAULT_TOOLS;
+                }
+                char *task_for_child = task_strs[i];
+                StrBuf scoped_task;
+                sb_init(&scoped_task);
+                if (write_paths[i]) {
+                    sb_puts(&scoped_task, "[write_paths: ");
+                    for (size_t k = 0; k < write_path_counts[i]; k++) {
+                        if (k > 0) sb_puts(&scoped_task, ", ");
+                        sb_puts(&scoped_task, write_paths[i][k]);
+                    }
+                    sb_puts(&scoped_task, "]\n");
+                    sb_puts(&scoped_task, task_strs[i] ? task_strs[i] : "");
+                    task_for_child = scoped_task.data ? scoped_task.data : task_strs[i];
+                }
+                results[i] = run_single_subagent(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], &stats_arr[i], &serr);
+                sb_free(&scoped_task);
+                if (scope_env || write_paths[i]) {
+                    if (prev_scope) setenv("PI_WRITE_SCOPE", prev_scope, 1);
+                    else unsetenv("PI_WRITE_SCOPE");
+                }
+                free(scope_env);
+                free(prev_scope);
                 elapsed_arr[i] = pi_now_ms() - t0;
                 oks[i] = !serr;
                 done_count++;
@@ -505,17 +724,41 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         pi_set_poll_tick(NULL, NULL);
                         close_inherited_parent_fds(parent);
 
+                        /* Apply per-task write_paths scope + default tool profile (no bash). */
+                        char *scope_env = build_write_scope_env(write_paths[i], write_path_counts[i]);
+                        if (scope_env) setenv("PI_WRITE_SCOPE", scope_env, 1);
+                        else unsetenv("PI_WRITE_SCOPE");
+                        const char *tools_for_task = tools_arr[i];
+                        if (write_paths[i] && (!tools_for_task || !tools_for_task[0])) {
+                            tools_for_task = PI_WRITE_SCOPE_DEFAULT_TOOLS;
+                        }
+                        char *task_for_child = task_strs[i];
+                        StrBuf scoped_task;
+                        sb_init(&scoped_task);
+                        if (write_paths[i]) {
+                            sb_puts(&scoped_task, "[write_paths: ");
+                            for (size_t k = 0; k < write_path_counts[i]; k++) {
+                                if (k > 0) sb_puts(&scoped_task, ", ");
+                                sb_puts(&scoped_task, write_paths[i][k]);
+                            }
+                            sb_puts(&scoped_task, "]\n");
+                            sb_puts(&scoped_task, task_strs[i] ? task_strs[i] : "");
+                            task_for_child = scoped_task.data ? scoped_task.data : task_strs[i];
+                        }
+
                         bool serr = false;
                         PiSubagentStats cst;
                         memset(&cst, 0, sizeof(cst));
-                        char *sr = run_single_subagent(parent, task_strs[i], roles[i], providers[i], models[i], thinkings[i], tools_arr[i], turns[i], &cst, &serr);
+                        char *sr = run_single_subagent(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], &cst, &serr);
+                        sb_free(&scoped_task);
+                        free(scope_env);
                         unsigned char status_byte = serr ? 1 : 0;
                         ssize_t w0 = write(fds[1], &status_byte, 1);
                         (void)w0;
                         ssize_t w1 = write(fds[1], &cst, sizeof(cst));
                         (void)w1;
                         size_t slen = sr ? strlen(sr) : 0;
-                        if (slen > per_cap) slen = per_cap;
+                        if (slen > wire_cap) slen = wire_cap;
                         size_t off = 0;
                         while (off < slen) {
                             ssize_t w = write(fds[1], sr + off, slen - off);
@@ -565,8 +808,8 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         ssize_t r;
                         size_t hdr_sz = 1 + sizeof(PiSubagentStats);
                         while ((r = read(procs[i].fd, buf, sizeof(buf))) > 0) {
-                            if (procs[i].cap.len < per_cap + hdr_sz) {
-                                size_t room = (per_cap + hdr_sz) - procs[i].cap.len;
+                            if (procs[i].cap.len < wire_cap + hdr_sz) {
+                                size_t room = (wire_cap + hdr_sz) - procs[i].cap.len;
                                 size_t take = (size_t)r < room ? (size_t)r : room;
                                 sb_putn(&procs[i].cap, buf, take);
                                 if ((size_t)r > take) procs[i].truncated = true;
@@ -599,8 +842,15 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                             StrBuf out;
                             sb_init(&out);
                             sb_putn(&out, procs[i].cap.data + hdr_sz, procs[i].cap.len - hdr_sz);
-                            if (procs[i].truncated) sb_puts(&out, "\n[output truncated]");
-                            results[idx] = sb_take(&out);
+                            if (out.len > per_cap) {
+                                /* Spill the full worker output and truncate the inline copy. */
+                                char *spilled = spill_and_truncate(out.data ? out.data : "", per_cap, idx, roles[idx], spill_dir, sizeof(spill_dir));
+                                sb_free(&out);
+                                results[idx] = spilled;
+                            } else {
+                                if (procs[i].truncated) sb_puts(&out, "\n[output truncated]");
+                                results[idx] = sb_take(&out);
+                            }
                         } else {
                             oks[idx] = false;
                             results[idx] = pi_strdup("subagent produced no output");
@@ -632,6 +882,8 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             }
         }
 
+        int64_t wall_ms = pi_now_ms() - batch_t0;
+
         StrBuf merged;
         sb_init(&merged);
         bool any_err = false;
@@ -646,10 +898,54 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             free(models[i]);
             free(thinkings[i]);
             free(tools_arr[i]);
+            free_write_paths(write_paths[i], write_path_counts[i]);
             free(results[i]);
         }
-        free(task_strs); free(roles); free(providers); free(models); free(thinkings); free(tools_arr); free(turns); free(timeouts);
+        if (parent->verbose) {
+            double ttft_sum = 0.0;
+            size_t ttft_n = 0;
+            double tok_sum = 0.0;
+            double tok_vals[PI_MAX_PARALLEL_SUBAGENTS];
+            size_t tok_n = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (!oks[i]) continue;
+                if (stats_arr[i].ttft_ms > 0) {
+                    ttft_sum += (double)stats_arr[i].ttft_ms;
+                    ttft_n++;
+                }
+                if (stats_arr[i].tok_per_sec > 0.0) {
+                    tok_sum += stats_arr[i].tok_per_sec;
+                    tok_vals[tok_n++] = stats_arr[i].tok_per_sec;
+                }
+            }
+            double avg_ttft = ttft_n > 0 ? ttft_sum / (double)ttft_n : 0.0;
+            double median_tps = 0.0;
+            if (tok_n > 0) {
+                /* Insertion sort: tok_n <= PI_MAX_PARALLEL_SUBAGENTS (128). */
+                for (size_t si = 1; si < tok_n; si++) {
+                    double v = tok_vals[si];
+                    size_t sj = si;
+                    while (sj > 0 && tok_vals[sj - 1] > v) {
+                        tok_vals[sj] = tok_vals[sj - 1];
+                        sj--;
+                    }
+                    tok_vals[sj] = v;
+                }
+                median_tps = (tok_n % 2 == 1)
+                    ? tok_vals[tok_n / 2]
+                    : (tok_vals[tok_n / 2 - 1] + tok_vals[tok_n / 2]) / 2.0;
+            }
+            fprintf(stderr,
+                "[subagent batch: %zu/%zu ok, %zu err, wall=%lldms, avg_ttft=%lldms, median=%.0f tok/s, sum=%.0f tok/s]\n",
+                ok_count, n, err_count, (long long)wall_ms,
+                (long long)avg_ttft, median_tps, tok_sum);
+        }
+
+        free(task_strs); free(roles); free(providers); free(models); free(thinkings); free(tools_arr);
+        free(write_paths); free(write_path_counts);
+        free(turns); free(timeouts);
         free(results); free(oks); free(elapsed_arr); free(stats_arr);
+
         if (any_err && is_error) *is_error = true;
         return sb_take(&merged);
     }

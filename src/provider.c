@@ -2029,6 +2029,15 @@ static void feed_openai_sse(PiStreamAccumulator *acc, const char *data) {
     if (u) {
         acc->usage.input_tokens = (int64_t)json_get_num(u, "prompt_tokens", (double)acc->usage.input_tokens);
         acc->usage.output_tokens = (int64_t)json_get_num(u, "completion_tokens", (double)acc->usage.output_tokens);
+        JsonVal *det = json_obj_get(u, "prompt_tokens_details");
+        if (det) {
+            acc->usage.cache_read_tokens = (int64_t)json_get_num(det, "cached_tokens", 0);
+        }
+        if (acc->usage.cache_read_tokens == 0) {
+            int64_t cached = (int64_t)json_get_num(u, "cached_tokens", 0);
+            if (cached == 0) cached = (int64_t)json_get_num(u, "cache_read_input_tokens", 0);
+            if (cached > 0) acc->usage.cache_read_tokens = cached;
+        }
     }
 
     JsonVal *choices = json_obj_get(root, "choices");
@@ -2647,8 +2656,13 @@ bool pi_provider_stream(
         bool retryable = (!ok && !aborted && !streamed_any &&
                           (status == 0 || status == 429 || status == 500 ||
                            status == 502 || status == 503 || status == 504 || status == 529));
+        /* Fireworks occasionally 400s with "model_required" on a transient router glitch. */
+        bool fw_model_required_retry = (!ok && !aborted && !streamed_any && status == 400 &&
+                                        model->provider && strcmp(model->provider, "fireworks-ai") == 0 &&
+                                        attempt_err.data && strstr(attempt_err.data, "model_required") != NULL);
 
-        if (retryable && attempt < max_retries) {
+        if ((retryable || fw_model_required_retry) &&
+            attempt < (fw_model_required_retry ? 2 : max_retries)) {
             pi_stream_acc_free(&acc);
             sb_free(&attempt_err);
             int wait_ms = backoff_ms[attempt];

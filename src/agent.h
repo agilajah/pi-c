@@ -71,6 +71,9 @@ typedef struct PiAgent {
     int64_t last_turn_elapsed_ms;
     size_t last_turn_think_chars;
     double last_turn_tok_per_sec;
+    bool hit_max_turns;
+    bool last_turn_decode_burst;
+    char session_affinity[48];
     char *(*drain_steer)(void *userdata);
     void *steer_userdata;
     void (*on_ui_change)(const char *kind, const char *key, const char *payload_json, void *userdata);

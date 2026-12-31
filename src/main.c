@@ -54,6 +54,7 @@ static void print_usage(void) {
         "  -a, --approve                   Require confirmation before mutating tools\n"
         " -na, --no-approve                Disable confirmation prompts (default)\n"
         "      --goal <objective>          Set an active goal with goal_update/goal_complete\n"
+        "      --max-turns <N>             Max agent turns per prompt (1..500, env PI_MAX_TURNS)\n"
         "  -e, --extension <file.js>       Load a plain JS extension in embedded QuickJS\n"
         " -ne, --no-extensions             Disable auto-discovered extensions\n"
         "      --skill <path>              Load an additional skill directory or SKILL.md\n"
@@ -491,6 +492,8 @@ int main(int argc, char **argv) {
     const char *tpl_opts[32];
     size_t tpl_count = 0;
     const char *goal_opt = NULL;
+    int max_turns_opt = 0;
+    bool max_turns_set = false;
     const char *js_exts[32];
     size_t js_ext_count = 0;
     const char *export_in = NULL;
@@ -604,6 +607,11 @@ int main(int argc, char **argv) {
             verbose = true;
         } else if (!stop_opts && strcmp(a, "--goal") == 0 && i + 1 < argc) {
             goal_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--max-turns") == 0 && i + 1 < argc) {
+            max_turns_opt = atoi(argv[++i]);
+            if (max_turns_opt < 1) max_turns_opt = 1;
+            if (max_turns_opt > 500) max_turns_opt = 500;
+            max_turns_set = true;
         } else if (!stop_opts && (strcmp(a, "-e") == 0 || strcmp(a, "--extension") == 0) && i + 1 < argc && js_ext_count < 32) {
             js_exts[js_ext_count++] = argv[++i];
         } else if (!stop_opts && strcmp(a, "--export") == 0 && i + 1 < argc) {
@@ -730,6 +738,17 @@ int main(int argc, char **argv) {
         free(cwd);
         return 1;
     }
+    if (!max_turns_set) {
+        const char *env_mt = getenv("PI_MAX_TURNS");
+        if (env_mt && env_mt[0]) {
+            max_turns_opt = atoi(env_mt);
+            if (max_turns_opt < 1) max_turns_opt = 1;
+            if (max_turns_opt > 500) max_turns_opt = 500;
+            max_turns_set = true;
+        }
+    }
+    if (max_turns_set) ag.max_turns = max_turns_opt;
+    else if (goal_opt && goal_opt[0]) ag.max_turns = 128;
     if (goal_opt && goal_opt[0]) {
         pi_goal_start(&ag.goal, goal_opt);
     }

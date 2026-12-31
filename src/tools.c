@@ -36,6 +36,46 @@ static char *err_str(const char *fmt, const char *arg) {
     return sb_take(&sb);
 }
 
+/* ---------- write scope (PI_WRITE_SCOPE) ---------- */
+
+/* When PI_WRITE_SCOPE is set (newline-separated allowed paths, set by the
+ * subagent write_paths feature), allow a write only when resolved_full equals
+ * an entry or lives underneath one. Returns true when allowed. */
+static bool check_write_scope(const char *resolved_full, char **err_out) {
+    if (err_out) *err_out = NULL;
+    const char *scope = getenv("PI_WRITE_SCOPE");
+    if (!scope || !scope[0]) return true;
+    if (!resolved_full || !resolved_full[0]) return true;
+
+    bool allowed = false;
+    const char *p = scope;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t elen = nl ? (size_t)(nl - p) : strlen(p);
+        if (elen > 0) {
+            size_t flen = strlen(resolved_full);
+            if (flen == elen && strncmp(resolved_full, p, elen) == 0) {
+                allowed = true;
+                break;
+            }
+            if (flen > elen && strncmp(resolved_full, p, elen) == 0 && resolved_full[elen] == '/') {
+                allowed = true;
+                break;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (allowed) return true;
+    if (err_out) {
+        StrBuf sb;
+        sb_init(&sb);
+        sb_printf(&sb, "write_paths scope violation: '%s' is outside allowed write_paths", resolved_full);
+        *err_out = sb_take(&sb);
+    }
+    return false;
+}
+
 /* ---------- read ---------- */
 char *pi_tool_read(const char *cwd, const char *args_json, bool *is_error) {
     if (is_error) *is_error = false;
@@ -160,6 +200,13 @@ char *pi_tool_write(const char *cwd, const char *args_json, bool *is_error) {
     }
 
     char *full = pi_path_resolve(cwd, raw_path);
+    char *scope_err = NULL;
+    if (!check_write_scope(full, &scope_err)) {
+        free(full);
+        json_free(args);
+        if (is_error) *is_error = true;
+        return scope_err ? scope_err : pi_strdup("write_paths scope violation");
+    }
     size_t len = strlen(content);
     bool ok = pi_write_file(full, content, len);
     int lines = 0;
@@ -236,6 +283,13 @@ char *pi_tool_edit(const char *cwd, const char *args_json, bool *is_error) {
     JsonVal *edits_arr = json_obj_get(args, "edits");
     if (edits_arr && edits_arr->type == JSON_ARR && json_arr_len(edits_arr) > 0) {
         char *full = pi_path_resolve(cwd, raw_path);
+        char *scope_err = NULL;
+        if (!check_write_scope(full, &scope_err)) {
+            free(full);
+            json_free(args);
+            if (is_error) *is_error = true;
+            return scope_err ? scope_err : pi_strdup("write_paths scope violation");
+        }
         size_t len = 0;
         char *content = pi_read_file(full, &len);
         if (!content) {
@@ -295,6 +349,13 @@ char *pi_tool_edit(const char *cwd, const char *args_json, bool *is_error) {
     }
 
     char *full = pi_path_resolve(cwd, raw_path);
+    char *scope_err = NULL;
+    if (!check_write_scope(full, &scope_err)) {
+        free(full);
+        json_free(args);
+        if (is_error) *is_error = true;
+        return scope_err ? scope_err : pi_strdup("write_paths scope violation");
+    }
     size_t len = 0;
     char *content = pi_read_file(full, &len);
     if (!content) {
@@ -902,7 +963,7 @@ static const PiToolDef kBuiltinTools[] = {
     {
         "subagent",
         "Delegate a task (or parallel 'tasks' array) to isolated child agent(s) with fresh context.",
-        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"provider\":{\"type\":\"string\",\"description\":\"Optional provider override (e.g. fireworks-ai)\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override (provider/model or alias, e.g. fireworks/fw-deepseek-ultrafast, nexus)\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level (off|minimal|low|medium|high|xhigh; defaults to off for ultrafast models)\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional tool scope: readonly (read,grep,find,ls), all, or comma list (default: core 7 tools)\"},\"concurrency\":{\"type\":\"integer\",\"description\":\"Max concurrent workers (1..64, default 8 or PI_SUBAGENT_CONCURRENCY; auto-throttles on 429)\"},\"max_output_chars\":{\"type\":\"integer\",\"description\":\"Per-worker output cap (default 4096 when >8 tasks)\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 128 subagents via adaptive sliding pool\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"thinking\":{\"type\":\"string\"},\"tools\":{\"type\":\"string\"},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
+        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"provider\":{\"type\":\"string\",\"description\":\"Optional provider override (e.g. fireworks-ai)\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override (provider/model or alias, e.g. fireworks/fw-deepseek-ultrafast, nexus)\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level (off|minimal|low|medium|high|xhigh; defaults to off for ultrafast models)\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional tool scope: readonly (read,grep,find,ls), all, or comma list (default: core 7 tools; tasks with write_paths default to read,edit,write,grep,find,ls)\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Optional per-task list of paths this worker may write (enforced via PI_WRITE_SCOPE). Must be disjoint across tasks in a batch; defaults tools to read,edit,write,grep,find,ls (no bash)\",\"items\":{\"type\":\"string\"}},\"concurrency\":{\"type\":\"integer\",\"description\":\"Max concurrent workers (1..64, default 8 or PI_SUBAGENT_CONCURRENCY; auto-throttles on 429)\"},\"max_output_chars\":{\"type\":\"integer\",\"description\":\"Per-worker inline output cap (default: auto-scaled 65536/n clamped 512..4096 when >8 tasks; full output is spilled to a private /tmp dir)\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 128 subagents via adaptive sliding pool\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"thinking\":{\"type\":\"string\"},\"tools\":{\"type\":\"string\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Paths this task may write; must not overlap other tasks' write_paths\",\"items\":{\"type\":\"string\"}},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
     }
 };
 
