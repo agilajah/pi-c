@@ -30,7 +30,7 @@ static void print_usage(void) {
         "  pi update-models   (sync 600+ models from models.dev & rebuild)\n"
         "  pi install <source> [-l]  |  pi remove|uninstall <name> [-l]\n"
         "  pi list  |  pi update [name]\n"
-        "  pi auth <status|list|check <provider>|print-bearer-token [--provider <p>]|login <provider> [--api-key]|logout <provider>>\n"
+        "  pi auth <status|list|check <provider>|print-api-key [--provider <p>]|print-bearer-token [--provider <p>]|login <provider> [--api-key]|logout <provider>>\n"
         "  pi mcp <list|add <name> [-l] (--url <url> | -- <cmd> [args])|remove <name> [-l]>\n"
         "  pi ext <list|new <name>|add <file.c>> [--global]\n\n"
         "Options:\n"
@@ -188,6 +188,28 @@ static int run_auth_cmd(int argc, char **argv) {
         printf("%s: configured (%s)\n", cp, pi_auth_status_label(st));
         return 0;
     }
+    if (strcmp(sub, "print-api-key") == 0) {
+        const char *prov = NULL;
+        for (int i = 3; i < argc; i++) {
+            if (strcmp(argv[i], "--provider") == 0 && i + 1 < argc) prov = argv[++i];
+            else if (argv[i][0] != '-' && !prov) prov = argv[i];
+        }
+        if (!prov || !prov[0]) {
+            PiSettings st;
+            pi_settings_load(&st);
+            prov = st.default_provider[0] ? st.default_provider : "anthropic";
+        }
+        if (strcmp(prov, "vertex") == 0) prov = "google-vertex";
+        char *key = pi_get_api_key(prov, NULL);
+        if (key && key[0]) {
+            puts(key);
+            free(key);
+            return 0;
+        }
+        free(key);
+        fprintf(stderr, "error: no API key configured for '%s'\n", prov);
+        return 1;
+    }
     if (strcmp(sub, "print-bearer-token") == 0) {
         const char *prov = NULL;
         for (int i = 3; i < argc; i++) {
@@ -317,6 +339,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     const char *argv0 = argv[0];
     init_self_bin_env(argv0);
+    setenv("PI_CODING_AGENT", "true", 0);
     char *cwd = pi_get_cwd();
 
     if (argc >= 2 && strcmp(argv[1], "auth") == 0) {

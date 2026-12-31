@@ -1,4 +1,5 @@
 #include "tools.h"
+#include "json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,110 @@ static void default_append_note(const char *note, void *host_ctx) {
     if (!rt || !note || !note[0]) return;
     if (rt->system_notes.len > 0) sb_putc(&rt->system_notes, '\n');
     sb_puts(&rt->system_notes, note);
+}
+
+static char *default_ask(const char *question_json, void *host_ctx) {
+    PiExtRuntime *rt = (PiExtRuntime *)host_ctx;
+    char err[128];
+    JsonVal *q = json_parse(question_json && question_json[0] ? question_json : "{}", err, sizeof(err));
+    if (!q) return NULL;
+    const char *title = json_get_str(q, "title", "Question");
+    const char *question = json_get_str(q, "question", "");
+    const char *def_ans = json_get_str(q, "default", "");
+    bool multi = json_get_bool(q, "multi_select", false);
+    JsonVal *opts = json_obj_get(q, "options");
+    size_t opt_n = (opts && opts->type == JSON_ARR) ? json_arr_len(opts) : 0;
+
+    if (!rt || !rt->ctx.interactive) {
+        if (def_ans[0]) {
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"answer\":");
+            json_write_escaped(&sb, def_ans);
+            sb_putc(&sb, '}');
+            json_free(q);
+            return sb_take(&sb);
+        }
+        json_free(q);
+        return NULL;
+    }
+
+    fprintf(stderr, "\n\x1b[36m[%s]\x1b[0m %s\n", title[0] ? title : "Question", question);
+    for (size_t i = 0; i < opt_n; i++) {
+        JsonVal *it = json_arr_get(opts, i);
+        const char *lbl = (it && it->type == JSON_STR && it->str_val) ? it->str_val : "";
+        fprintf(stderr, "  %zu) %s\n", i + 1, lbl);
+    }
+    if (multi && opt_n > 0) {
+        fprintf(stderr, "Select numbers (comma-separated) or type answer: ");
+    } else if (def_ans[0]) {
+        fprintf(stderr, "Answer [%s]: ", def_ans);
+    } else {
+        fprintf(stderr, "Answer: ");
+    }
+    fflush(stderr);
+
+    char buf[1024] = {0};
+    if (!fgets(buf, sizeof(buf), stdin)) {
+        json_free(q);
+        return pi_strdup("{\"cancelled\":true}");
+    }
+    char *line = pi_trim_inplace(buf);
+    if (!line[0]) {
+        if (def_ans[0]) {
+            StrBuf sb; sb_init(&sb);
+            sb_puts(&sb, "{\"answer\":");
+            json_write_escaped(&sb, def_ans);
+            sb_putc(&sb, '}');
+            json_free(q);
+            return sb_take(&sb);
+        }
+        json_free(q);
+        return pi_strdup("{\"cancelled\":true}");
+    }
+
+    StrBuf out; sb_init(&out);
+    if (multi && opt_n > 0) {
+        sb_puts(&out, "{\"answers\":[");
+        char *copy = pi_strdup(line);
+        char *p = copy;
+        bool first = true;
+        while (*p) {
+            char *comma = strchr(p, ',');
+            if (comma) *comma = '\0';
+            char *tok = pi_trim_inplace(p);
+            if (tok[0]) {
+                if (!first) sb_putc(&out, ',');
+                first = false;
+                char *endp = NULL;
+                long idx = strtol(tok, &endp, 10);
+                if (endp && *endp == '\0' && idx >= 1 && (size_t)idx <= opt_n) {
+                    JsonVal *it = json_arr_get(opts, (size_t)(idx - 1));
+                    json_write_escaped(&out, (it && it->str_val) ? it->str_val : tok);
+                } else {
+                    json_write_escaped(&out, tok);
+                }
+            }
+            if (!comma) break;
+            p = comma + 1;
+        }
+        free(copy);
+        sb_puts(&out, "]}");
+    } else {
+        const char *chosen = line;
+        if (opt_n > 0) {
+            char *endp = NULL;
+            long idx = strtol(line, &endp, 10);
+            if (endp && *endp == '\0' && idx >= 1 && (size_t)idx <= opt_n) {
+                JsonVal *it = json_arr_get(opts, (size_t)(idx - 1));
+                if (it && it->type == JSON_STR && it->str_val) chosen = it->str_val;
+            }
+        }
+        sb_puts(&out, "{\"answer\":");
+        json_write_escaped(&out, chosen);
+        sb_putc(&out, '}');
+    }
+    json_free(q);
+    return sb_take(&out);
 }
 
 static void api_set_metadata(PiExtApi *api, const char *name, const char *version, const char *description) {
@@ -80,6 +185,7 @@ void pi_ext_runtime_init(PiExtRuntime *rt, const char *cwd, bool interactive) {
     rt->ctx.interactive = interactive;
     rt->ctx.notify = default_notify;
     rt->ctx.confirm = default_confirm;
+    rt->ctx.ask = default_ask;
     rt->ctx.append_system_note = default_append_note;
     rt->ctx.host_ctx = rt;
 }

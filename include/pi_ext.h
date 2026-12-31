@@ -31,6 +31,12 @@ typedef struct PiExtContext {
 
     /* Optional pointer to the owning agent's abort flag (non-zero when aborted). */
     volatile sig_atomic_t *abort_flag;
+
+    /* Optional callback to ask the user a question or pick from options.
+     * Receives JSON {question, title?, options?, multi_select?, default?}.
+     * Returns heap-allocated JSON ({"answer":"..."} | {"answers":[...]} | {"cancelled":true})
+     * or NULL when non-interactive with no default. */
+    char *(*ask)(const char *question_json, void *host_ctx);
 } PiExtContext;
 
 typedef struct PiExtHookResult {

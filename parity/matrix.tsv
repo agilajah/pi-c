@@ -1,0 +1,47 @@
+area	feature	status	test_ref	notes
+cli	--print, --mode text|json|rpc	done	tests/test_e2e.sh#1-3	Streaming print, JSONL events, warm RPC daemon
+cli	--provider, --model, --models, --thinking	done	tests/test_main.c#test_model_resolution	Supports provider/id:thinking and max alias
+cli	--tools, --exclude-tools, --no-tools, --no-builtin-tools	done	tests/test_main.c#test_wave1_parity	Glob + +/- syntax
+cli	--extension/-e, --no-extensions, builtin:* skip	done	tests/test_main.c#test_parity_wave1	builtin:codemode ignored cleanly (compiled in)
+cli	--skill, --no-skills, --no-context-files, --prompt-template	done	tests/test_main.c#test_wave1_parity	AGENTS.md/CLAUDE.md/SYSTEM.md + SKILL.md
+cli	--session, --session-id, --fork, --continue, --resume, --export	done	tests/test_e2e.sh#10	HTML and Markdown export
+cli	--agent-dir, --session-dir, --offline	done	tests/test_main.c#test_wave1_parity	PI_CODING_AGENT_DIR / PI_OFFLINE supported
+cli	PI_CODING_AGENT=true in child env	done	tests/test_e2e.sh#14	Inherited by bash and extension subprocesses
+cli	pi auth print-api-key & print-bearer-token	done	tests/test_e2e.sh#14	Shares ~/.pi/agent/auth.json
+cli	pi install / remove / list / update	done	tests/test_main.c#test_wave1_parity	Package manager parity
+cli	pi config TUI	missing	-	Planned for Wave 2
+tools	read, write, edit, bash, grep, find, ls	done	tests/test_main.c#test_tools_and_extensions	Parallel bash batching + bounded ring buffer
+tools	ask (interactive terminal + RPC ask_request/ask_response)	done	tests/test_e2e.sh#14	ext/ask_tool.c (is_readonly=true)
+tools	codemode (embedded QuickJS-ng)	done	tests/test_main.c#test_parity_features	Zero alloc when unused
+tools	subagent (parallel fork + approval inherit)	done	tests/test_main.c#test_audit_hardening	Max depth 3, bounded capture
+tools	goal (goal_update, goal_complete)	done	tests/test_main.c#test_parity_features	Injected only when goal active
+tools	swarm (isolated git worktrees + board + model mixing)	done	tests/test_e2e.sh#13	ext/swarm.c + 5 RPC controls
+sessions	Upstream pi v3 JSONL format	done	tests/test_e2e.sh#12	Round-trip verified by @earendil-works/pi
+sessions	Reads legacy v1 + v3 sessions	done	tests/test_main.c#test_v3_sessions_and_ext_parity	Rejects arbitrary non-session files
+sessions	Auto-compaction at 85% + manual /compact	done	tests/test_main.c#test_audit_hardening	Fires session_before_compact/compact/failed
+models	1,606 models across 46 providers	done	tests/test_main.c#test_multiprovider_upstream_parity	Synced from models.dev + upstream pi-ai
+models	Dual-mode Google Vertex AI (Express + ADC)	done	tests/test_main.c#test_google_vertex_adc	Zero-subprocess gcloud ADC
+models	Amazon Bedrock pure-C SigV4	done	tests/test_main.c#test_wave2_parity	Zero external SDK deps
+auth	OAuth (openai-codex, github-copilot, kimi-coding, anthropic)	done	tests/test_main.c#test_oauth_and_pi_auth_compat	Shared auth.json (0600 atomic write)
+auth	Official ACP CLIs (agy-acp, gemini-acp)	done	tests/test_main.c#test_acp_t3code_route	Ban-safe JSON-RPC stdio
+settings	Shared ~/.pi/agent/auth.json & settings.json	done	tests/test_main.c#test_settings_auth_and_screen	Uses c-settings.json for pi-c UI prefs
+settings	thinkingBudgets & project-trusted settings	partial	-	Planned for Wave 2
+extensions	JS factory export default function(pi)	done	tests/test_e2e.sh#12	QuickJS-ng, 0 cost when unused
+extensions	Lifecycle events (25/41 upstream events wired)	done	tests/test_main.c#test_parity_wave1	input, message_*, tool_execution_*, context, model_select, thinking_level_select, session_*
+extensions	pi.exec(cmd, args?, opts?)	done	tests/test_main.c#test_parity_wave1	Safe fork/execvp + timeout + 256 KiB cap
+extensions	pi.getCommands(), pi.getAllTools()	done	tests/test_main.c#test_parity_wave1	Returns live tools & commands with source
+extensions	ctx.ui (notify, confirm, select, input)	done	tests/test_main.c#test_parity_wave1	Bridges to terminal & RPC ask/confirm
+extensions	pi.registerTool (5-arg + content[] + readonly)	done	tests/test_main.c#test_v3_sessions_and_ext_parity	Supports 1-arg and 5-arg execute
+extensions	pi.registerCommand (2-arg) & registerRpcCommand	done	tests/test_e2e.sh#12	Full RPC round-trip
+extensions	Compile-in C extensions API v2 (pi rebuild)	done	tests/test_e2e.sh#4	Rebuilds in <1s via FTLC
+extensions	Extension custom renderers / overlays / widgets	missing	-	Planned for Wave 2/3
+extensions	Remaining 16 upstream events (provider_stream_event, etc.)	partial	scripts/sync_upstream.py	Tracked via make sync-upstream
+mcp	stdio + HTTP + resource tools + prompts + auth headers	done	tests/test_e2e.sh#9	Timeout-guarded subprocesses
+rpc	Warm daemon (abort, steer, follow_up, set_cwd, set_tools)	done	tests/test_e2e.sh#10-11	SIGPIPE-safe non-blocking I/O
+rpc	thinking_level_changed event before response	done	tests/test_e2e.sh#14	Emitted on set_thinking & set_mode
+rpc	get_commands with source	done	tests/test_e2e.sh#14	extension, template, skill
+rpc	tool_approval_request/response & ask_request/response	done	tests/test_e2e.sh#10,14	Bidirectional approval & question flow
+tui	Fullscreen TUI + inline REPL + model picker + themes	done	tests/test_e2e.sh#5	Verified in real PTY
+tui	Custom keybindings.json + prompt templates	done	tests/test_main.c#test_wave1_parity	Hot-reload themes in Wave 2
+tui	Inline images / showHardwareCursor / clearOnShrink	missing	-	Planned for Wave 2
+mode	default, plan, review, fast	done	tests/test_main.c#test_wave1_parity	fast sets thinking=off

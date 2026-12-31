@@ -940,4 +940,121 @@ srv.shutdown()
 print("   Swarm worktrees, model mixing, board, and cleanup E2E verified!")
 PY
 
+echo "14) E2E Parity Wave 1 (print-api-key, PI_CODING_AGENT, compare.py ext, RPC ask & thinking_level_changed & get_commands)..."
+python3 - "$PI" "$TMP" <<'PY'
+import http.server, json, os, subprocess, sys, threading
+
+pi_bin, tmp_dir = sys.argv[1], sys.argv[2]
+fake_home = os.path.join(tmp_dir, "w1_home")
+os.makedirs(os.path.join(fake_home, ".pi", "agent"), exist_ok=True)
+with open(os.path.join(fake_home, ".pi", "agent", "auth.json"), "w") as f:
+    json.dump({"openai": {"type": "api_key", "key": "sk-parity-test-123"}}, f)
+
+# A) pi auth print-api-key
+r_key = subprocess.run([pi_bin, "auth", "print-api-key", "--provider", "openai"],
+                       env=dict(os.environ, HOME=fake_home), capture_output=True, text=True, timeout=10)
+assert r_key.returncode == 0 and r_key.stdout.strip() == "sk-parity-test-123", f"print-api-key failed: {r_key.returncode} {r_key.stdout!r} {r_key.stderr!r}"
+print("   A) pi auth print-api-key verified")
+
+# B) Upstream compare.py-style listening JS extension + builtin:codemode + PI_CODING_AGENT=true + RPC ask + thinking_level_changed + get_commands
+seen_tool_results = []
+class W1Mock(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(n).decode("utf-8"))
+        msgs = req.get("messages", [])
+        tool_msgs = [m.get("content", "") for m in msgs if m.get("role") == "tool"]
+        for tm in tool_msgs:
+            seen_tool_results.append(str(tm))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        def send(obj):
+            self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+            self.wfile.flush()
+        user_txt = " ".join(str(m.get("content", "")) for m in msgs if m.get("role") == "user")
+        if "DO_BASH_ENV" in user_txt:
+            if not tool_msgs:
+                send({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "cb1", "function": {"name": "bash", "arguments": json.dumps({"command": "echo PCA=$PI_CODING_AGENT"})}}]}, "finish_reason": "tool_calls"}]})
+            else:
+                send({"choices": [{"delta": {"content": "GOT:" + str(tool_msgs[-1]).strip()}, "finish_reason": "stop"}]})
+        elif "DO_ASK" in user_txt:
+            if not tool_msgs:
+                send({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "ca1", "function": {"name": "ask", "arguments": json.dumps({"title": "Deploy?", "question": "Pick env", "options": ["staging", "prod"]})}}]}, "finish_reason": "tool_calls"}]})
+            else:
+                send({"choices": [{"delta": {"content": "ASKED:" + str(tool_msgs[-1]).strip()}, "finish_reason": "stop"}]})
+        else:
+            send({"choices": [{"delta": {"content": "OK"}, "finish_reason": "stop"}]})
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), W1Mock)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+ext_path = os.path.join(tmp_dir, "cmp_ext.js")
+with open(ext_path, "w") as f:
+    f.write('''export default (pi) => {
+  for (const e of ["message_start", "message_end", "turn_start", "turn_end", "tool_call", "tool_execution_start", "tool_execution_end"]) pi.on(e, () => {});
+  pi.on("tool_result", (event) => ({ content: [...event.content, { type: "text", text: "SEEN" }] }));
+};
+''')
+
+env = dict(os.environ, HOME=fake_home, PI_BASE_URL=f"http://127.0.0.1:{port}/v1")
+r_env = subprocess.run(
+    [pi_bin, "--no-session", "-e", "builtin:codemode", "-e", ext_path, "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "-p", "DO_BASH_ENV"],
+    cwd=tmp_dir, env=env, capture_output=True, text=True, timeout=15
+)
+assert r_env.returncode == 0 and "PCA=true" in r_env.stdout and "SEEN" in r_env.stdout, f"env/ext failed: rc={r_env.returncode} out={r_env.stdout!r} err={r_env.stderr!r}"
+assert any("SEEN" in s and "PCA=true" in s for s in seen_tool_results)
+print("   B) PI_CODING_AGENT=true, builtin:codemode skip, and compare.py JS ext verified")
+
+# C) RPC set_thinking -> thinking_level_changed BEFORE response, get_commands, and bidirectional ask_request/ask_response
+p = subprocess.Popen(
+    [pi_bin, "--no-session", "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp_dir, env=env, text=True
+)
+_ = p.stdout.readline()  # session event
+
+p.stdin.write(json.dumps({"id": "st1", "type": "set_thinking", "level": "high"}) + "\n")
+p.stdin.write(json.dumps({"id": "gc1", "type": "get_commands"}) + "\n")
+p.stdin.write(json.dumps({"id": "ap1", "type": "prompt", "message": "DO_ASK"}) + "\n")
+p.stdin.flush()
+
+seen_types_for_st = []
+got_gc = None
+got_ask_req = None
+ask_texts = []
+while True:
+    line = p.stdout.readline()
+    assert line, "RPC stdout closed unexpectedly"
+    ev = json.loads(line)
+    if ev.get("type") == "thinking_level_changed":
+        seen_types_for_st.append(("evt", ev["level"], ev["previous_level"]))
+    if ev.get("id") == "st1":
+        seen_types_for_st.append(("resp", ev["success"], ev["level"]))
+    if ev.get("id") == "gc1":
+        got_gc = ev
+    if ev.get("type") == "ask_request":
+        got_ask_req = ev
+        p.stdin.write(json.dumps({"id": "ar1", "type": "ask_response", "ask_id": ev["ask_id"], "answer": "staging"}) + "\n")
+        p.stdin.flush()
+    if ev.get("type") == "text_delta":
+        ask_texts.append(ev["delta"])
+    if ev.get("type") == "agent_end" and ev.get("request_id") == "ap1":
+        break
+
+p.stdin.write(json.dumps({"id": "sh", "type": "shutdown"}) + "\n")
+p.stdin.flush()
+p.wait(timeout=5)
+srv.shutdown()
+
+assert len(seen_types_for_st) == 2 and seen_types_for_st[0] == ("evt", "high", "off") and seen_types_for_st[1][0] == "resp", f"thinking_level_changed order wrong: {seen_types_for_st}"
+assert got_gc and got_gc["success"] and any(c["name"] == "swarm" and c["source"] == "extension" for c in got_gc["commands"]), f"get_commands failed: {got_gc}"
+assert got_ask_req and got_ask_req["question"] == "Pick env" and got_ask_req["options"] == ["staging", "prod"], f"ask_request bad: {got_ask_req}"
+assert "staging" in "".join(ask_texts), f"ask answer missing from reply: {ask_texts}"
+print("   C) RPC thinking_level_changed, get_commands, and bidirectional ask_request/ask_response verified")
+PY
+
 echo "ALL E2E TESTS PASSED!"

@@ -39,9 +39,9 @@ def parse_upstream_events(types_path: Path) -> list[str]:
 
 def parse_pic_events(codemode_path: Path) -> set[str]:
     text = codemode_path.read_text(encoding="utf-8", errors="ignore")
-    return set(re.findall(r'fire_simple_event\([^,]+,\s*"([^"]+)"', text)) | set(
-        re.findall(r'strcmp\([^,]+,\s*"(session_start|session_shutdown|before_agent_start|before_turn|agent_start|agent_end|assistant_done|turn_start|turn_end|tool_call|tool_result)"\)', text)
-    )
+    found = set(re.findall(r'fire_simple_event\([^,]+,\s*"([^"]+)"', text))
+    found |= set(re.findall(r'strcmp\([^,]+,\s*"([a-z][a-z0-9_]+)"\)\s*[!=]=\s*0', text))
+    return found
 
 
 def parse_pic_catalog(inc_path: Path) -> set[tuple[str, str]]:
@@ -55,14 +55,26 @@ def fetch_upstream_models(pi_ai_pkg: Path) -> tuple[str, set[tuple[str, str]]]:
     pkg = json.loads((pi_ai_pkg / "package.json").read_text(encoding="utf-8"))
     ver = pkg.get("version", "unknown")
     models_js = pi_ai_pkg / "dist" / "models.js"
-    if not models_js.exists():
+    gen_js = pi_ai_pkg / "dist" / "models.generated.js"
+    target = models_js if models_js.exists() else gen_js
+    if not target.exists():
         return ver, set()
     js = (
-        f'import({json.dumps(str(models_js))}).then(m => {{'
+        f'import({json.dumps(str(models_js))}).then(async m => {{'
         'const out = [];'
-        'const prods = m.getProviders ? m.getProviders() : [];'
-        'for (const p of prods) {'
-        '  for (const x of (m.getModels(p) || [])) out.push([p, x.id]);'
+        'if (m.getProviders && m.getModels) {'
+        '  for (const p of m.getProviders()) {'
+        '    for (const x of (m.getModels(p) || [])) out.push([p, x.id]);'
+        '  }'
+        '}'
+        f'if (out.length === 0 && {json.dumps(gen_js.exists())}) {{'
+        f'  const g = await import({json.dumps(str(gen_js))});'
+        '  const tbl = g.MODELS || g.default || {};'
+        '  for (const [p, models] of Object.entries(tbl)) {'
+        '    if (models && typeof models === "object") {'
+        '      for (const id of Object.keys(models)) out.push([p, id]);'
+        '    }'
+        '  }'
         '}'
         'console.log(JSON.stringify(out));'
         '}).catch(() => console.log("[]"));'

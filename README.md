@@ -77,7 +77,7 @@ Caveats:
 - `pi-c` uses native POSIX sockets with keep-alive for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library). On the HTTPS row, `PI_OFFLINE` was unset for all ports so `pi-c` hit `https://example.com` directly (`70.7 ms`, `68.1–73.9 ms`).
 - `pi-rust` (`844 ms`) and `pi-blood` (`970 ms`) beat `pi-c` (`1,105 ms`) on the 20M QuickJS CPU loop because FTLC compiles QuickJS with lighter codegen than LLVM/clang `-O2`. `rpi` (`51.7 ms`) and `pi-blood` (`62.9 ms`) edge out `pi-c` (`70.7 ms`) on the single HTTPS request.
 - Streaming bash capture uses a bounded head/tail ring buffer, keeping peak RAM on the 6.9 MB bash output test at `2.05 MB` (down from `8.86 MB`).
-- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 438 unit tests and 13 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent` and Swarm mode).
+- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 453 unit tests and 14 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent`, Swarm mode, `ask`, and bidirectional RPC). See [`parity/matrix.tsv`](parity/matrix.tsv) or run `make parity`.
 
 </details>
 
@@ -139,6 +139,8 @@ PI_EXTENSION(hello) {
 | `/login` / `/logout` | Account OAuth, ACP CLI login, or API keys |
 | `/mode` | Switch mode (`default`, `plan`, `review`, `fast`) |
 | `/swarm` | Parallel workers in git worktrees with model mixing and shared board |
+| `ask` tool | Model asks clarifying questions in terminal or over RPC (`ask_request`) |
+| `make parity` | Live parity ledger (`parity/matrix.tsv`) and `make sync-upstream` diff |
 | `/compact` / `/resume` / `/fork` | Manage v3 JSONL sessions |
 | `/rebuild` | Recompile `pi-c` with C extensions and restart in place |
 

@@ -47,6 +47,10 @@ typedef struct PiJsExtHost {
     const char *(*get_thinking)(void *userdata);
     bool (*set_thinking)(const char *level, void *userdata);
     void (*notify)(const char *level, const char *msg, void *userdata);
+    bool (*confirm)(const char *title, const char *question, void *userdata);
+    char *(*ask)(const char *question_json, void *userdata);
+    char *(*list_tools_json)(void *userdata);
+    char *(*list_commands_json)(void *userdata);
 } PiJsExtHost;
 
 typedef struct PiJsToolEntry {
@@ -131,6 +135,14 @@ bool pi_js_ext_fire_before_turn(PiJsExtRuntime *jrt, const char *prompt, char **
 bool pi_js_ext_fire_tool_call(PiJsExtRuntime *jrt, const char *tool_name, const char *args_json, char **block_reason_out, StrBuf *inject_out);
 void pi_js_ext_fire_tool_result(PiJsExtRuntime *jrt, const char *tool_name, char **result_inout, bool *is_error_inout);
 void pi_js_ext_fire_assistant_done(PiJsExtRuntime *jrt, const char *text);
+bool pi_js_ext_fire_input(PiJsExtRuntime *jrt, const char *text, char **transformed_out, bool *handled_out);
+void pi_js_ext_fire_message_event(PiJsExtRuntime *jrt, const char *event_name, const char *role, const char *text);
+void pi_js_ext_fire_tool_exec_event(PiJsExtRuntime *jrt, const char *event_name, const char *tool_name, const char *args_or_res, bool is_error);
+void pi_js_ext_fire_context(PiJsExtRuntime *jrt, size_t msg_count, StrBuf *inject_out);
+void pi_js_ext_fire_model_select(PiJsExtRuntime *jrt, const char *prov, const char *model, const char *prev_prov, const char *prev_model);
+void pi_js_ext_fire_thinking_select(PiJsExtRuntime *jrt, const char *level, const char *prev_level);
+bool pi_js_ext_fire_session_before(PiJsExtRuntime *jrt, const char *event_name, const char *detail);
+void pi_js_ext_fire_session_event(PiJsExtRuntime *jrt, const char *event_name, const char *detail);
 char *pi_js_ext_run_command(PiJsExtRuntime *jrt, const char *name, const char *args, bool *found_out, bool *is_error_out);
 
 #endif /* PI_CODEMODE_H */

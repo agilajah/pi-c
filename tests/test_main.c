@@ -2414,6 +2414,153 @@ static void test_swarm_extension(void) {
     (void)system(rmcmd);
 }
 
+static char *test_custom_ask_cb(const char *question_json, void *host_ctx) {
+    (void)host_ctx;
+    if (question_json && strstr(question_json, "Pick one")) {
+        return pi_strdup("{\"answer\":\"blue\"}");
+    }
+    return pi_strdup("{\"answer\":\"typed-ok\"}");
+}
+
+static void test_parity_wave1_new(void) {
+    char tmpl[] = "/tmp/pi_c_pw1_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "mkdtemp for parity wave1");
+
+    /* 1) ask_tool C extension */
+    {
+        PiExtRuntime rt;
+        pi_ext_runtime_init(&rt, dir, false);
+        pi_ext_load_all(&rt);
+        ASSERT_TRUE(pi_ext_tool_is_readonly(&rt, "ask"), "ask tool registered as readonly");
+
+        volatile sig_atomic_t ab = 0;
+        bool err = false;
+        /* Non-interactive without default fails cleanly */
+        char *r1 = pi_tools_execute(dir, &rt, "ask", "{\"question\":\"Pick?\"}", &ab, &err);
+        ASSERT_TRUE(err && r1 && strstr(r1, "non-interactive") != NULL, "ask fails without default in non-interactive");
+        free(r1);
+        /* Non-interactive with default returns default */
+        char *r2 = pi_tools_execute(dir, &rt, "ask", "{\"question\":\"Pick?\",\"default\":\"yes\"}", &ab, &err);
+        ASSERT_TRUE(!err && r2 && strstr(r2, "\"answer\":\"yes\"") != NULL, "ask returns default in non-interactive");
+        free(r2);
+        /* Custom ask callback works */
+        rt.ctx.ask = test_custom_ask_cb;
+        char *r3 = pi_tools_execute(dir, &rt, "ask", "{\"question\":\"Pick one\",\"options\":[\"red\",\"blue\"]}", &ab, &err);
+        ASSERT_TRUE(!err && r3 && strstr(r3, "\"answer\":\"blue\"") != NULL, "ask invokes ctx.ask callback");
+        free(r3);
+        pi_ext_runtime_free(&rt);
+    }
+
+    /* 2) JS ExtensionAPI Wave 1: events, pi.exec, getCommands, getAllTools, ctx.ui, builtin: skip */
+    {
+        char *jfile = pi_path_join(dir, "wave1_ext.js");
+        const char *js =
+            "export default function (pi) {\n"
+            "  const log = [];\n"
+            "  pi.on('input', (ev) => {\n"
+            "    if (ev.text === 'HANDLE_ME') return { action: 'handled' };\n"
+            "    if (ev.text === 'XFORM') return { action: 'transform', text: 'TRANSFORMED' };\n"
+            "  });\n"
+            "  for (const e of ['message_start', 'message_end', 'tool_execution_start', 'tool_execution_end', 'model_select', 'thinking_level_select', 'session_compact', 'session_compact_failed', 'session_info_changed']) {\n"
+            "    pi.on(e, (ev) => log.push(e + ':' + (ev.toolName || ev.level || ev.model || ev.message?.role || ev.detail || '')));\n"
+            "  }\n"
+            "  pi.on('context', () => ({ inject: 'CTX_NOTE' }));\n"
+            "  pi.on('session_before_compact', () => ({ cancel: true }));\n"
+            "  pi.registerCommand('w1log', { description: 'show log', handler: () => log.join('|') });\n"
+            "  pi.registerCommand('w1exec', { description: 'run exec', handler: () => {\n"
+            "    const r = pi.exec('echo', ['hello-exec']);\n"
+            "    return r.code + ':' + r.stdout.trim();\n"
+            "  }});\n"
+            "  pi.registerCommand('w1exec_to', { description: 'timeout exec', handler: () => {\n"
+            "    const r = pi.exec('sleep 5', { timeout: 150 });\n"
+            "    return String(r.killed) + ':' + r.code;\n"
+            "  }});\n"
+            "  pi.registerCommand('w1meta', { description: 'meta', handler: (_a, ctx) => {\n"
+            "    const cmds = pi.getCommands().map(c => c.name);\n"
+            "    const tools = pi.getAllTools().map(t => t.name);\n"
+            "    const sel = ctx.ui.select('Pick one', ['red', 'blue']);\n"
+            "    const inp = ctx.ui.input('Name?');\n"
+            "    return JSON.stringify({ hasCmd: cmds.includes('w1meta'), hasAsk: tools.includes('ask'), sel, inp });\n"
+            "  }});\n"
+            "}\n";
+        ASSERT_TRUE(pi_write_file(jfile, js, strlen(js)), "write wave1_ext.js");
+
+        PiModelInfo custom_m;
+        PiThinkingLevel tl = PI_THINK_OFF;
+        char merr[128];
+        const PiModelInfo *m = pi_resolve_model("openai-compat", "mock", "k", &tl, &custom_m, merr, sizeof(merr));
+        PiAgent ag;
+        pi_agent_init(&ag, dir, m, "k", tl, false, false);
+        if (m == &custom_m) { ag.custom_model = custom_m; ag.model = &ag.custom_model; }
+        ag.no_extensions = true;
+        ag.ext.ctx.ask = test_custom_ask_cb;
+        const char *extras[2] = { "builtin:codemode", jfile };
+        pi_agent_load_js_ext(&ag, extras, 2);
+        ASSERT_TRUE(ag.js_ext.loaded_files == 1, "builtin:codemode skipped cleanly while real JS loaded");
+
+        char *xform = NULL; bool handled = false;
+        pi_js_ext_fire_input(&ag.js_ext, "HANDLE_ME", &xform, &handled);
+        ASSERT_TRUE(handled && xform == NULL, "input event can mark handled");
+        free(xform); xform = NULL; handled = false;
+        pi_js_ext_fire_input(&ag.js_ext, "XFORM", &xform, &handled);
+        ASSERT_TRUE(!handled && xform && strcmp(xform, "TRANSFORMED") == 0, "input event transforms prompt");
+        free(xform);
+
+        StrBuf cinj; sb_init(&cinj);
+        pi_js_ext_fire_context(&ag.js_ext, 2, &cinj);
+        ASSERT_STREQ(cinj.data, "CTX_NOTE", "context event returns inject text");
+        sb_free(&cinj);
+
+        pi_js_ext_fire_message_event(&ag.js_ext, "message_start", "user", "hi");
+        pi_js_ext_fire_message_event(&ag.js_ext, "message_end", "assistant", "yo");
+        pi_js_ext_fire_tool_exec_event(&ag.js_ext, "tool_execution_start", "read", "{}", false);
+        pi_js_ext_fire_tool_exec_event(&ag.js_ext, "tool_execution_end", "read", "ok", false);
+        pi_js_ext_fire_model_select(&ag.js_ext, "openai", "gpt-5", "anthropic", "claude");
+        pi_js_ext_fire_thinking_select(&ag.js_ext, "high", "off");
+        bool can_compact = pi_js_ext_fire_session_before(&ag.js_ext, "session_before_compact", "test");
+        ASSERT_TRUE(!can_compact, "session_before_compact can cancel compaction");
+        pi_js_ext_fire_session_event(&ag.js_ext, "session_compact_failed", "cancelled");
+
+        bool found = false, cerr = false;
+        char *lres = pi_js_ext_run_command(&ag.js_ext, "w1log", "", &found, &cerr);
+        ASSERT_TRUE(found && !cerr && lres &&
+            strstr(lres, "message_start:user") != NULL &&
+            strstr(lres, "message_end:assistant") != NULL &&
+            strstr(lres, "tool_execution_start:read") != NULL &&
+            strstr(lres, "tool_execution_end:read") != NULL &&
+            strstr(lres, "model_select:gpt-5") != NULL &&
+            strstr(lres, "thinking_level_select:high") != NULL &&
+            strstr(lres, "session_compact_failed:cancelled") != NULL,
+            "all Wave 1 JS extension events fired in order");
+        free(lres);
+
+        char *eres = pi_js_ext_run_command(&ag.js_ext, "w1exec", "", &found, &cerr);
+        ASSERT_TRUE(found && !cerr && eres && strcmp(eres, "0:hello-exec") == 0, "pi.exec argv works");
+        free(eres);
+
+        char *tres = pi_js_ext_run_command(&ag.js_ext, "w1exec_to", "", &found, &cerr);
+        ASSERT_TRUE(found && !cerr && tres && strcmp(tres, "true:124") == 0, "pi.exec enforces timeout");
+        free(tres);
+
+        char *mres = pi_js_ext_run_command(&ag.js_ext, "w1meta", "", &found, &cerr);
+        ASSERT_TRUE(found && !cerr && mres &&
+            strstr(mres, "\"hasCmd\":true") != NULL &&
+            strstr(mres, "\"hasAsk\":true") != NULL &&
+            strstr(mres, "\"sel\":\"blue\"") != NULL &&
+            strstr(mres, "\"inp\":\"typed-ok\"") != NULL,
+            "pi.getCommands, getAllTools, and ctx.ui select/input work");
+        free(mres);
+
+        pi_agent_free(&ag);
+        free(jfile);
+    }
+
+    char rmcmd[512];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+    (void)system(rmcmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -2435,6 +2582,7 @@ int main(void) {
     test_audit_hardening();
     test_v3_sessions_and_ext_parity();
     test_swarm_extension();
+    test_parity_wave1_new();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -21,7 +21,7 @@ endif
 
 PREFIX ?= $(HOME)/.local
 
-.PHONY: all clean test bench check-clang sync-models sync-upstream install
+.PHONY: all clean test bench check-clang sync-models sync-upstream parity install
 
 all: pi
 
@@ -30,6 +30,9 @@ sync-models:
 
 sync-upstream:
 	python3 scripts/sync_upstream.py
+
+parity:
+	python3 scripts/check_parity.py
 
 src/ext_registry.inc: $(EXT_SRCS) scripts/gen_ext_registry.sh
 	@chmod +x scripts/gen_ext_registry.sh
