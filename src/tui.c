@@ -1038,6 +1038,52 @@ static void update_autocomplete(TuiState *ts) {
     }
 }
 
+/* Format a model id for display in the model picker.
+ * Strips the internal "accounts/fireworks/" routing prefix (display only; m->id
+ * is never mutated), appends the alias when it adds information, and finally
+ * middle-truncates with ".." while keeping a generous tail so meaningful
+ * endings ("-ultrafast", "-us-spot", "-flex-spot", "(nexus)") stay visible. */
+static void format_model_display_id(const PiModelInfo *m, int max_w, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    out[0] = '\0';
+    if (!m || !m->id) return;
+
+    static const char kPrefix[] = "accounts/fireworks/";
+    const size_t prefix_len = sizeof(kPrefix) - 1;
+    const char *short_id = m->id;
+    if (strncmp(m->id, kPrefix, prefix_len) == 0) short_id += prefix_len;
+
+    char buf[256];
+    if (m->alias && m->alias[0] && strcmp(m->alias, short_id) != 0) {
+        snprintf(buf, sizeof(buf), "%s (%s)", short_id, m->alias);
+    } else {
+        snprintf(buf, sizeof(buf), "%s", short_id);
+    }
+
+    int w = max_w;
+    if (w < 8) w = 8;
+    if (w > (int)(out_cap - 1)) w = (int)(out_cap - 1);
+
+    const size_t len = strlen(buf);
+    if (len <= (size_t)w) {
+        memcpy(out, buf, len + 1);
+        return;
+    }
+
+    int avail = w - 2;
+    if (avail < 0) avail = 0;
+    int tail_len = avail * 45 / 100;
+    if (tail_len < 4) tail_len = 4;
+    if (tail_len > avail) tail_len = avail;
+    const int head_len = avail - tail_len;
+
+    memcpy(out, buf, (size_t)head_len);
+    out[head_len] = '.';
+    out[head_len + 1] = '.';
+    memcpy(out + head_len + 2, buf + len - (size_t)tail_len, (size_t)tail_len);
+    out[head_len + 2 + tail_len] = '\0';
+}
+
 /* ---------- Modal Renderer ---------- */
 static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_out, int *cur_col_out, bool *show_cur_out, int base_row_1idx) {
     StrBuf ln;
@@ -1079,6 +1125,11 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
             sb_free(&em);
             pi_screen_push_line(sc, ln.data);
         } else {
+            /* Dynamic model-id column width: fill the space left after the
+             * fixed provider/ctx/cost columns, clamped to a readable range. */
+            int id_w = w - 41;
+            if (id_w < 24) id_w = 24;
+            if (id_w > 96) id_w = 96;
             for (int i = 0; i < max_show && (size_t)(ts->modal_scroll + i) < n; i++) {
                 int idx = ts->modal_scroll + i;
                 const PiModelInfo *m = list[idx];
@@ -1097,11 +1148,10 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
                 } else {
                     snprintf(cost_buf, sizeof(cost_buf), "free/local");
                 }
-                char id_trunc[36];
-                snprintf(id_trunc, sizeof(id_trunc), "%s", m->id);
-                if (strlen(m->id) > 34) { id_trunc[32] = '.'; id_trunc[33] = '.'; id_trunc[34] = '\0'; }
+                char id_disp[128];
+                format_model_display_id(m, id_w, id_disp, sizeof(id_disp));
                 StrBuf row; sb_init(&row);
-                sb_printf(&row, "%s%s%s %s%s%s%s %-14s %-34s %s%-5s %-11s%s%s",
+                sb_printf(&row, "%s%s%s %s%s%s%s %-14.14s %-*s %s%-5s %-11s%s%s",
                     active ? PI_FG_CYAN : "",
                     active ? "●" : " ",
                     bg,
@@ -1109,7 +1159,7 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
                     bg,
                     sel ? "\x1b[1m" : "",
                     m->provider,
-                    id_trunc,
+                    id_w, id_disp,
                     PI_FG_DIM,
                     ctx_buf,
                     cost_buf,
