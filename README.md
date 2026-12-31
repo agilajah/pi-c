@@ -77,7 +77,7 @@ Caveats:
 - `pi-c` uses native POSIX sockets with keep-alive for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library). On the HTTPS row, `PI_OFFLINE` was unset for all ports so `pi-c` hit `https://example.com` directly (`70.7 ms`, `68.1–73.9 ms`).
 - `pi-rust` (`844 ms`) and `pi-blood` (`970 ms`) beat `pi-c` (`1,105 ms`) on the 20M QuickJS CPU loop because FTLC compiles QuickJS with lighter codegen than LLVM/clang `-O2`. `rpi` (`51.7 ms`) and `pi-blood` (`62.9 ms`) edge out `pi-c` (`70.7 ms`) on the single HTTPS request.
 - Streaming bash capture uses a bounded head/tail ring buffer, keeping peak RAM on the 6.9 MB bash output test at `2.05 MB` (down from `8.86 MB`).
-- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 479 unit tests and 15 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent`, Swarm mode, `ask`, `pi config`, project-trusted `thinkingBudgets`, and bidirectional RPC). See [`parity/matrix.tsv`](parity/matrix.tsv) or run `make parity` (44/46 done, 95.7%).
+- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 524 unit tests and 16 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent`, Swarm mode, `ask`, `web_fetch`/`web_search`, `checkpoint`/`/undo`, lazy `lsp`, `pi config`, project-trusted `thinkingBudgets`, starter JS extensions, and bidirectional RPC). See [`parity/matrix.tsv`](parity/matrix.tsv) or run `make parity` (47/49 done, 95.9%).
 
 </details>
 
@@ -127,6 +127,16 @@ PI_EXTENSION(hello) {
 - Account OAuth / device code: `openai-codex`, `github-copilot`, `kimi-coding`, `anthropic`.
 - Official Google CLIs over ACP stdio (no unofficial consumer OAuth): `agy-acp` (`agy acp --stdio`) and `gemini-acp` (`gemini --acp`).
 - API-key and local providers: `google`, `google-vertex` (Express API key and `gcloud` ADC), `opencode`, `opencode-go`, `ollama` (local and cloud), `amazon-bedrock` (pure-C SigV4), `openrouter`, and the rest of the upstream catalog.
+
+## Extensions
+
+Bundled C extensions (`ext/*.c`, zero runtime overhead):
+- `web_fetch` & `web_search` (`/fetch`): clean HTML stripping + Tavily/Brave/Exa/keyless DuckDuckGo search.
+- `checkpoint` & `/undo`: automatic working-tree snapshots via temporary git index (never touches `HEAD` or `.git/index`).
+- `lsp` (`/lsp`): lazy JSON-RPC client for `clangd`, `rust-analyzer`, `typescript-language-server`, `gopls`, `pyright`/`pylsp`, or `PI_LSP_CMD`.
+- `swarm` (`/swarm`), `ask`, `todo` (`/todo`), `git_status` (`/git`), and `safety_guard` (`/guard`).
+
+Starter JS extensions (`examples/extensions/*.js`, loaded with `-e` or copied into `.pi/extensions/`): `cost_guard.js`, `git_review.js`, and `auto_verify.js`.
 
 ## Modes & Shortcuts
 

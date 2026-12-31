@@ -51,6 +51,7 @@ typedef struct PiJsExtHost {
     char *(*ask)(const char *question_json, void *userdata);
     char *(*list_tools_json)(void *userdata);
     char *(*list_commands_json)(void *userdata);
+    void (*get_usage)(int64_t *in_tok, int64_t *out_tok, int64_t *cache_read, int64_t *cache_write, void *userdata);
 } PiJsExtHost;
 
 typedef struct PiJsToolEntry {

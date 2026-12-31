@@ -292,7 +292,15 @@ RPC2="$(printf '{"id":"1","type":"set_thinking","level":"xhigh"}\n{"id":"2","typ
     (cd "$TMP" && "$PI" --no-session --provider openai-compat --model mock-model --api-key test --mode rpc --system-prompt "custom sys" --append-system-prompt "extra sys"))"
 echo "$RPC2" | grep -q '"level":"xhigh"'
 echo "$RPC2" | grep -q '"mode":"plan"'
-echo "$RPC2" | grep -q '"tools":\["read","grep","find","ls"\]'
+echo "$RPC2" | grep '"command":"list_tools"' | python3 -c '
+import json, sys
+line = sys.stdin.read().strip()
+tools = json.loads(line)["tools"]
+for t in ("read", "grep", "find", "ls", "ask", "web_fetch", "web_search", "lsp"):
+    assert t in tools, f"missing readonly tool {t} in plan mode: {tools}"
+for t in ("write", "edit", "bash", "checkpoint"):
+    assert t not in tools, f"mutating tool {t} leaked into plan mode: {tools}"
+'
 echo "$RPC2" | grep -q '"name":"Parity Run"'
 echo "$RPC2" | grep -q '"command":"fork","id":"5","success":true'
 
@@ -1142,6 +1150,201 @@ proc.wait(timeout=3)
 os.close(master)
 assert os.path.exists(wlog) and os.path.getsize(wlog) > 50, "PI_TUI_WRITE_LOG missing or empty"
 print(f"   C) PI_TUI_WRITE_LOG captured {os.path.getsize(wlog)} bytes")
+PY
+
+echo "16) E2E OMP Extension Pack (web_fetch/web_search, checkpoint RPC, lsp mock, starter JS extensions)..."
+python3 - "$PI" "$TMP" "$(pwd)" <<'PY'
+import http.server, json, os, stat, subprocess, sys, threading
+
+pi_bin, tmp_dir, repo_root = sys.argv[1], sys.argv[2], sys.argv[3]
+proj = os.path.join(tmp_dir, "omp_proj")
+os.makedirs(proj, exist_ok=True)
+subprocess.run(["git", "-C", proj, "init", "-q"], check=True)
+subprocess.run(["git", "-C", proj, "config", "user.email", "t@t.local"], check=True)
+subprocess.run(["git", "-C", proj, "config", "user.name", "t"], check=True)
+with open(os.path.join(proj, "hello.c"), "w") as f:
+    f.write("int hello(void) { return 1; }\n")
+with open(os.path.join(proj, "Makefile"), "w") as f:
+    f.write("test:\n\t@echo MAKE_TEST_OK\n")
+subprocess.run(["git", "-C", proj, "add", "hello.c", "Makefile"], check=True)
+subprocess.run(["git", "-C", proj, "commit", "-q", "-m", "init"], check=True)
+
+mock_lsp = os.path.join(tmp_dir, "e2e_mock_lsp.py")
+with open(mock_lsp, "w") as f:
+    f.write("""#!/usr/bin/env python3
+import json, sys
+def send(o):
+    b = json.dumps(o).encode('utf-8')
+    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode('ascii') + b)
+    sys.stdout.buffer.flush()
+while True:
+    hdr = b''
+    while not hdr.endswith(b'\\r\\n\\r\\n'):
+        ch = sys.stdin.buffer.read(1)
+        if not ch: sys.exit(0)
+        hdr += ch
+    cl = 0
+    for line in hdr.decode('ascii', 'ignore').split('\\r\\n'):
+        if line.lower().startswith('content-length:'):
+            cl = int(line.split(':', 1)[1].strip())
+    m = json.loads(sys.stdin.buffer.read(cl).decode('utf-8'))
+    meth, mid = m.get('method'), m.get('id')
+    if meth == 'initialize':
+        send({'jsonrpc':'2.0','id':mid,'result':{'capabilities':{}}})
+    elif meth == 'textDocument/didOpen':
+        uri = m['params']['textDocument']['uri']
+        send({'jsonrpc':'2.0','method':'textDocument/publishDiagnostics','params':{'uri':uri,'diagnostics':[{'range':{'start':{'line':0,'character':0},'end':{'line':0,'character':3}},'severity':2,'message':'E2E_LSP_WARN'}]}})
+    elif meth == 'textDocument/definition':
+        uri = m['params']['textDocument']['uri']
+        send({'jsonrpc':'2.0','id':mid,'result':[{'uri':uri,'range':{'start':{'line':0,'character':4},'end':{'line':0,'character':9}}}]})
+    elif meth == 'shutdown':
+        send({'jsonrpc':'2.0','id':mid,'result':None})
+    elif meth == 'exit':
+        sys.exit(0)
+""")
+os.chmod(mock_lsp, 0o755)
+
+tool_step = {"n": 0}
+class OmpHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path.startswith("/page"):
+            body = b"<html><head><script>evil()</script><style>.x{}</style></head><body><h1>Docs &amp; Guide</h1><p>Hello <b>OMP</b> world!</p></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/search"):
+            body = json.dumps({"results": [{"title": "Pi-C Repo", "url": "https://example.com/pi-c", "content": "Native C coding agent"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(n).decode("utf-8"))
+        msgs = req.get("messages", [])
+        last_user_idx = max((i for i, m in enumerate(msgs) if m.get("role") == "user"), default=-1)
+        last_user_text = str(msgs[last_user_idx].get("content", "")) if last_user_idx >= 0 else ""
+        turn_tool_msgs = [m for m in msgs[last_user_idx + 1:] if m.get("role") == "tool"]
+        last_tool = turn_tool_msgs[-1]["content"] if turn_tool_msgs else ""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        def sse(obj):
+            self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+            self.wfile.flush()
+        step = len(turn_tool_msgs)
+        if "CHECK_GIT_BLOCK" in last_user_text:
+            if step == 0:
+                sse({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":json.dumps({"command":"git commit -m leak"})}}]},"finish_reason":"tool_calls"}]})
+            else:
+                sse({"choices":[{"delta":{"content":"RESULT:" + last_tool},"finish_reason":"stop"}]})
+        elif "CHECK_VERIFY" in last_user_text:
+            if step == 0:
+                sse({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"v1","function":{"name":"verify_project","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})
+            else:
+                sse({"choices":[{"delta":{"content":"RESULT:" + last_tool},"finish_reason":"stop"}]})
+        elif step == 0:
+            sse({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"f1","function":{"name":"web_fetch","arguments":json.dumps({"url":f"http://127.0.0.1:{port}/page"})}}]},"finish_reason":"tool_calls"}]})
+        elif step == 1:
+            assert "Docs & Guide" in last_tool and "evil()" not in last_tool and "Hello OMP world!" in last_tool, f"web_fetch bad: {last_tool}"
+            sse({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s1","function":{"name":"web_search","arguments":json.dumps({"query":"pi-c"})}}]},"finish_reason":"tool_calls"}]})
+        elif step == 2:
+            assert "Pi-C Repo" in last_tool and "https://example.com/pi-c" in last_tool, f"web_search bad: {last_tool}"
+            sse({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"l1","function":{"name":"lsp","arguments":json.dumps({"action":"diagnostics","path":"hello.c"})}}]},"finish_reason":"tool_calls"}]})
+        elif step == 3:
+            assert "E2E_LSP_WARN" in last_tool, f"lsp diagnostics bad: {last_tool}"
+            sse({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"l2","function":{"name":"lsp","arguments":json.dumps({"action":"definition","path":"hello.c","line":1,"character":5})}}]},"finish_reason":"tool_calls"}]})
+        else:
+            assert "hello.c:1:5" in last_tool, f"lsp definition bad: {last_tool}"
+            sse({"choices":[{"delta":{"content":"OMP_CHAIN_OK"},"finish_reason":"stop"}], "usage":{"prompt_tokens":1200,"completion_tokens":300}})
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OmpHandler)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+env = dict(os.environ,
+    PI_BASE_URL=f"http://127.0.0.1:{port}/v1",
+    PI_WEB_SEARCH_URL=f"http://127.0.0.1:{port}/search",
+    PI_LSP_CMD=mock_lsp
+)
+env.pop("PI_OFFLINE", None)
+
+p = subprocess.Popen(
+    [pi_bin, "--no-session", "--no-extensions",
+     "-e", os.path.join(repo_root, "examples/extensions/cost_guard.js"),
+     "-e", os.path.join(repo_root, "examples/extensions/git_review.js"),
+     "-e", os.path.join(repo_root, "examples/extensions/auto_verify.js"),
+     "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=proj, env=env, text=True
+)
+def send(o):
+    p.stdin.write(json.dumps(o) + "\n")
+    p.stdin.flush()
+def recv_until(pred):
+    out = []
+    for line in p.stdout:
+        ev = json.loads(line)
+        out.append(ev)
+        if pred(ev): return out
+    raise RuntimeError("EOF waiting for RPC event")
+
+recv_until(lambda e: e.get("type") == "session")
+
+# A) web_fetch + web_search + lsp chain
+send({"id":"p1","type":"prompt","message":"run omp chain"})
+evs = recv_until(lambda e: e.get("type") == "agent_end" and e.get("request_id") == "p1")
+txt = "".join(e.get("delta","") for e in evs if e.get("type") == "text_delta")
+assert "OMP_CHAIN_OK" in txt, f"omp chain failed: {txt}"
+
+# B) cost_guard RPC returns real usage from p1
+send({"id":"cg1","type":"cost_summary"})
+evs = recv_until(lambda e: e.get("id") == "cg1")
+cg_raw = evs[-1].get("data", evs[-1].get("result", "{}"))
+cg = json.loads(cg_raw) if isinstance(cg_raw, str) else cg_raw
+assert cg["totalTokens"] >= 1500, f"cost_summary missing tokens: {cg}"
+
+# C) checkpoint RPC save + mutate + restore
+send({"id":"cs1","type":"checkpoint_save","label":"before_edit"})
+evs = recv_until(lambda e: e.get("id") == "cs1")
+assert evs[-1]["success"], f"checkpoint_save failed: {evs[-1]}"
+with open(os.path.join(proj, "hello.c"), "w") as f:
+    f.write("BROKEN\n")
+send({"id":"cr1","type":"checkpoint_restore"})
+evs = recv_until(lambda e: e.get("id") == "cr1")
+assert evs[-1]["success"], f"checkpoint_restore failed: {evs[-1]}"
+with open(os.path.join(proj, "hello.c")) as f:
+    assert "return 1;" in f.read(), "checkpoint_restore did not revert hello.c"
+
+# D) git_review.js blocks git commit with staged fake AWS key
+fake_key = "AKIA" + "0123456789ABCDEF"
+with open(os.path.join(proj, "leak.txt"), "w") as f:
+    f.write(fake_key + "\n")
+subprocess.run(["git", "-C", proj, "add", "leak.txt"], check=True)
+send({"id":"gb1","type":"prompt","message":"CHECK_GIT_BLOCK"})
+evs = recv_until(lambda e: e.get("type") == "agent_end" and e.get("request_id") == "gb1")
+txt = "".join(e.get("delta","") for e in evs if e.get("type") == "text_delta")
+assert "potential secret" in txt.lower() and "blocked" in txt.lower(), f"git_review did not block secret commit: {txt}"
+
+# E) auto_verify.js detects Makefile test target and runs it
+send({"id":"av1","type":"prompt","message":"CHECK_VERIFY"})
+evs = recv_until(lambda e: e.get("type") == "agent_end" and e.get("request_id") == "av1")
+txt = "".join(e.get("delta","") for e in evs if e.get("type") == "text_delta")
+assert "MAKE_TEST_OK" in txt, f"auto_verify failed: {txt}"
+
+send({"id":"sh","type":"shutdown"})
+recv_until(lambda e: e.get("id") == "sh")
+p.wait(timeout=5)
+srv.shutdown()
+print("   OMP Extension Pack E2E verified: web_fetch/search, checkpoint RPC, lsp mock, cost_guard, git_review, auto_verify!")
 PY
 
 echo "ALL E2E TESTS PASSED!"

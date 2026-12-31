@@ -165,7 +165,10 @@ bool pi_agent_tool_allowed(const PiAgent *ag, const char *name) {
     if (!ag || !name || !name[0]) return false;
     if (ag->no_tools) return false;
     if (ag->no_builtin_tools && is_builtin_tool_name(name)) return false;
-    if ((strcmp(ag->mode_name, "plan") == 0 || strcmp(ag->mode_name, "review") == 0) && !is_readonly_tool_name(name)) {
+    if ((strcmp(ag->mode_name, "plan") == 0 || strcmp(ag->mode_name, "review") == 0) &&
+        !is_readonly_tool_name(name) &&
+        !pi_ext_tool_is_readonly(&ag->ext, name) &&
+        !pi_js_ext_tool_is_readonly(&ag->js_ext, name)) {
         return false;
     }
     if (ag->tool_allow_count > 0) {
@@ -319,6 +322,21 @@ static char *js_host_list_commands_json(void *ud) {
     return sb_take(&sb);
 }
 
+static void js_host_get_usage(int64_t *in_tok, int64_t *out_tok, int64_t *cache_read, int64_t *cache_write, void *ud) {
+    PiAgent *ag = (PiAgent *)ud;
+    if (!ag) {
+        if (in_tok) *in_tok = 0;
+        if (out_tok) *out_tok = 0;
+        if (cache_read) *cache_read = 0;
+        if (cache_write) *cache_write = 0;
+        return;
+    }
+    if (in_tok) *in_tok = ag->session.total_usage.input_tokens;
+    if (out_tok) *out_tok = ag->session.total_usage.output_tokens;
+    if (cache_read) *cache_read = ag->session.total_usage.cache_read_tokens;
+    if (cache_write) *cache_write = ag->session.total_usage.cache_write_tokens;
+}
+
 void pi_agent_load_js_ext(PiAgent *ag, const char *const *extra_files, size_t extra_count) {
     if (!ag) return;
     PiJsExtHost host = {
@@ -336,7 +354,8 @@ void pi_agent_load_js_ext(PiAgent *ag, const char *const *extra_files, size_t ex
         .confirm = js_host_confirm,
         .ask = js_host_ask,
         .list_tools_json = js_host_list_tools_json,
-        .list_commands_json = js_host_list_commands_json
+        .list_commands_json = js_host_list_commands_json,
+        .get_usage = js_host_get_usage
     };
     pi_js_ext_set_host(&ag->js_ext, &host);
     pi_js_ext_load_dirs_ex(&ag->js_ext, ag->cwd, extra_files, extra_count, ag->no_extensions);
@@ -911,7 +930,6 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             return false;
         }
         sb_free(&call_err);
-        free(stop_reason);
 
         PiMessage amsg;
         pi_msg_init(&amsg, PI_ROLE_ASSISTANT);
@@ -919,6 +937,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         pi_session_append_msg(&ag->session, &amsg, &usage);
         pi_ext_fire_turn_end(&ag->ext, 1, stop_reason ? stop_reason : "stop");
         pi_js_ext_fire_turn_end(&ag->js_ext, 1, stop_reason ? stop_reason : "stop");
+        free(stop_reason);
         pi_msg_free(&amsg);
 
         if (final_text_out) sb_puts(final_text_out, turn_text.data ? turn_text.data : "");

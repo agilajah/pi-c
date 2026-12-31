@@ -2689,6 +2689,242 @@ static void test_parity_wave2_new(void) {
     (void)system(rmcmd);
 }
 
+static void test_omp_extensions(void) {
+    char tmpl[] = "/tmp/pi_c_omp_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "mkdtemp for omp extensions");
+
+    /* 1) web_tools: readonly, offline & scheme rejection */
+    {
+        PiExtRuntime rt;
+        pi_ext_runtime_init(&rt, dir, false);
+        pi_ext_load_all(&rt);
+        ASSERT_TRUE(pi_ext_tool_is_readonly(&rt, "web_fetch"), "web_fetch is readonly");
+        ASSERT_TRUE(pi_ext_tool_is_readonly(&rt, "web_search"), "web_search is readonly");
+        ASSERT_TRUE(pi_ext_tool_is_readonly(&rt, "lsp"), "lsp is readonly");
+        ASSERT_TRUE(!pi_ext_tool_is_readonly(&rt, "checkpoint"), "checkpoint is not readonly");
+
+        volatile sig_atomic_t ab = 0;
+        bool err = false;
+        unsetenv("PI_OFFLINE");
+        char *r_bad = pi_tools_execute(dir, &rt, "web_fetch", "{\"url\":\"file:///etc/passwd\"}", &ab, &err);
+        ASSERT_TRUE(err && r_bad && strstr(r_bad, "http://") != NULL, "web_fetch rejects non-http scheme");
+        free(r_bad);
+
+        setenv("PI_OFFLINE", "1", 1);
+        char *r_off1 = pi_tools_execute(dir, &rt, "web_fetch", "{\"url\":\"http://example.com\"}", &ab, &err);
+        ASSERT_TRUE(err && r_off1 && strstr(r_off1, "offline") != NULL, "web_fetch rejects offline mode");
+        free(r_off1);
+        char *r_off2 = pi_tools_execute(dir, &rt, "web_search", "{\"query\":\"pi-c\"}", &ab, &err);
+        ASSERT_TRUE(err && r_off2 && strstr(r_off2, "offline") != NULL, "web_search rejects offline mode");
+        free(r_off2);
+        unsetenv("PI_OFFLINE");
+        pi_ext_runtime_free(&rt);
+    }
+
+    /* 2) checkpoint: git tree snapshot, restore, added-file cleanup, .gitignore & real index preservation */
+    {
+        char *repo = pi_path_join(dir, "ckpt_repo");
+        pi_mkdir_p(repo);
+        char gcmd[1024];
+        snprintf(gcmd, sizeof(gcmd), "git -C '%s' init -q && git -C '%s' config user.email t@t.local && git -C '%s' config user.name t", repo, repo, repo);
+        ASSERT_TRUE(system(gcmd) == 0, "git init for checkpoint test");
+
+        char *f_tracked = pi_path_join(repo, "app.txt");
+        char *f_ignore = pi_path_join(repo, ".gitignore");
+        char *f_ignored = pi_path_join(repo, "secret.ignored");
+        char *f_staged = pi_path_join(repo, "staged.txt");
+        char *f_added = pi_path_join(repo, "extra.txt");
+        ASSERT_TRUE(pi_write_file(f_ignore, "*.ignored\n", 10), "write .gitignore");
+        ASSERT_TRUE(pi_write_file(f_tracked, "version 1\n", 10), "write app.txt v1");
+        ASSERT_TRUE(pi_write_file(f_staged, "keep staged\n", 12), "write staged.txt");
+        ASSERT_TRUE(pi_write_file(f_ignored, "ignored data\n", 13), "write secret.ignored");
+        snprintf(gcmd, sizeof(gcmd), "git -C '%s' add .gitignore app.txt && git -C '%s' commit -q -m init && git -C '%s' add staged.txt", repo, repo, repo);
+        ASSERT_TRUE(system(gcmd) == 0, "initial commit and stage staged.txt");
+
+        PiExtRuntime rt;
+        pi_ext_runtime_init(&rt, repo, false);
+        pi_ext_load_all(&rt);
+        pi_ext_fire_session_start(&rt);
+
+        volatile sig_atomic_t ab = 0;
+        bool err = false;
+        char *save_res = pi_tools_execute(repo, &rt, "checkpoint", "{\"action\":\"save\",\"label\":\"v1\"}", &ab, &err);
+        ASSERT_TRUE(!err && save_res && strstr(save_res, "Saved checkpoint") != NULL, "checkpoint save succeeds");
+        free(save_res);
+
+        /* Mutate tracked file, add new untracked file, modify ignored file */
+        ASSERT_TRUE(pi_write_file(f_tracked, "version 2 broken\n", 17), "mutate app.txt");
+        ASSERT_TRUE(pi_write_file(f_added, "should be removed\n", 18), "create extra.txt");
+        ASSERT_TRUE(pi_write_file(f_ignored, "ignored v2\n", 11), "mutate ignored file");
+
+        char *diff_res = pi_tools_execute(repo, &rt, "checkpoint", "{\"action\":\"diff\"}", &ab, &err);
+        ASSERT_TRUE(!err && diff_res && strstr(diff_res, "app.txt") != NULL, "checkpoint diff shows app.txt");
+        free(diff_res);
+
+        char *rest_res = pi_tools_execute(repo, &rt, "checkpoint", "{\"action\":\"restore\"}", &ab, &err);
+        ASSERT_TRUE(!err && rest_res && strstr(rest_res, "Restored checkpoint") != NULL, "checkpoint restore succeeds");
+        free(rest_res);
+
+        size_t len = 0;
+        char *after_tracked = pi_read_file(f_tracked, &len);
+        ASSERT_STREQ(after_tracked, "version 1\n", "app.txt reverted to v1");
+        free(after_tracked);
+        ASSERT_TRUE(!pi_file_exists(f_added), "extra.txt removed by restore");
+        char *after_ign = pi_read_file(f_ignored, &len);
+        ASSERT_STREQ(after_ign, "ignored v2\n", "ignored file preserved by restore");
+        free(after_ign);
+
+        /* Verify real .git/index still has staged.txt staged */
+        snprintf(gcmd, sizeof(gcmd), "git -C '%s' diff --cached --name-only | grep -q '^staged.txt$'", repo);
+        ASSERT_TRUE(system(gcmd) == 0, "real git index preserved after checkpoint save+restore");
+
+        pi_ext_runtime_free(&rt);
+        free(repo); free(f_tracked); free(f_ignore); free(f_ignored); free(f_staged); free(f_added);
+    }
+
+    /* 3) lsp: mock JSON-RPC server via PI_LSP_CMD */
+    {
+        char *mock_py = pi_path_join(dir, "mock_lsp.py");
+        char *src_file = pi_path_join(dir, "sample.c");
+        const char *py_code =
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "def send(obj):\n"
+            "    b = json.dumps(obj).encode('utf-8')\n"
+            "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode('ascii') + b)\n"
+            "    sys.stdout.buffer.flush()\n"
+            "while True:\n"
+            "    hdr = b''\n"
+            "    while not hdr.endswith(b'\\r\\n\\r\\n'):\n"
+            "        ch = sys.stdin.buffer.read(1)\n"
+            "        if not ch: sys.exit(0)\n"
+            "        hdr += ch\n"
+            "    cl = 0\n"
+            "    for line in hdr.decode('ascii', 'ignore').split('\\r\\n'):\n"
+            "        if line.lower().startswith('content-length:'):\n"
+            "            cl = int(line.split(':', 1)[1].strip())\n"
+            "    msg = json.loads(sys.stdin.buffer.read(cl).decode('utf-8'))\n"
+            "    m = msg.get('method')\n"
+            "    mid = msg.get('id')\n"
+            "    if m == 'initialize':\n"
+            "        send({'jsonrpc':'2.0','id':mid,'result':{'capabilities':{}}})\n"
+            "    elif m == 'textDocument/didOpen':\n"
+            "        uri = msg['params']['textDocument']['uri']\n"
+            "        send({'jsonrpc':'2.0','method':'textDocument/publishDiagnostics','params':{\n"
+            "            'uri':uri,'diagnostics':[{'range':{'start':{'line':0,'character':4},'end':{'line':0,'character':7}},'severity':1,'message':'mock type error'}]}})\n"
+            "    elif m == 'textDocument/definition':\n"
+            "        uri = msg['params']['textDocument']['uri']\n"
+            "        send({'jsonrpc':'2.0','id':mid,'result':[{'uri':uri,'range':{'start':{'line':2,'character':0},'end':{'line':2,'character':3}}}]})\n"
+            "    elif m == 'textDocument/references':\n"
+            "        uri = msg['params']['textDocument']['uri']\n"
+            "        send({'jsonrpc':'2.0','id':mid,'result':[{'uri':uri,'range':{'start':{'line':0,'character':0},'end':{'line':0,'character':3}}}]})\n"
+            "    elif m == 'textDocument/hover':\n"
+            "        send({'jsonrpc':'2.0','id':mid,'result':{'contents':{'kind':'markdown','value':'int foo(void)'}}})\n"
+            "    elif m == 'textDocument/documentSymbol':\n"
+            "        send({'jsonrpc':'2.0','id':mid,'result':[{'name':'foo','selectionRange':{'start':{'line':2,'character':0},'end':{'line':2,'character':3}}}]})\n"
+            "    elif m == 'shutdown':\n"
+            "        send({'jsonrpc':'2.0','id':mid,'result':None})\n"
+            "    elif m == 'exit':\n"
+            "        sys.exit(0)\n";
+        ASSERT_TRUE(pi_write_file(mock_py, py_code, strlen(py_code)), "write mock_lsp.py");
+        chmod(mock_py, 0755);
+        ASSERT_TRUE(pi_write_file(src_file, "int foo(void);\n\nint foo(void) { return 42; }\n", 44), "write sample.c");
+        setenv("PI_LSP_CMD", mock_py, 1);
+
+        PiExtRuntime rt;
+        pi_ext_runtime_init(&rt, dir, false);
+        pi_ext_load_all(&rt);
+        pi_ext_fire_session_start(&rt);
+
+        volatile sig_atomic_t ab = 0;
+        bool err = false;
+        char *st = pi_tools_execute(dir, &rt, "lsp", "{\"action\":\"status\"}", &ab, &err);
+        ASSERT_TRUE(!err && st && strstr(st, "Detected LSP servers") != NULL, "lsp status works");
+        free(st);
+
+        char *dg = pi_tools_execute(dir, &rt, "lsp", "{\"action\":\"diagnostics\",\"path\":\"sample.c\"}", &ab, &err);
+        ASSERT_TRUE(!err && dg && strstr(dg, "mock type error") != NULL && strstr(dg, ":1:5") != NULL, "lsp diagnostics returns 1-based error");
+        free(dg);
+
+        char *df = pi_tools_execute(dir, &rt, "lsp", "{\"action\":\"definition\",\"path\":\"sample.c\",\"line\":1,\"character\":5}", &ab, &err);
+        ASSERT_TRUE(!err && df && strstr(df, "sample.c:3:1") != NULL, "lsp definition returns 1-based location");
+        free(df);
+
+        char *rf = pi_tools_execute(dir, &rt, "lsp", "{\"action\":\"references\",\"path\":\"sample.c\",\"line\":1,\"character\":5}", &ab, &err);
+        ASSERT_TRUE(!err && rf && strstr(rf, "sample.c:1:1") != NULL, "lsp references returns location");
+        free(rf);
+
+        char *hv = pi_tools_execute(dir, &rt, "lsp", "{\"action\":\"hover\",\"path\":\"sample.c\",\"line\":1,\"character\":5}", &ab, &err);
+        ASSERT_TRUE(!err && hv && strstr(hv, "int foo(void)") != NULL, "lsp hover returns markdown");
+        free(hv);
+
+        char *sy = pi_tools_execute(dir, &rt, "lsp", "{\"action\":\"symbols\",\"path\":\"sample.c\"}", &ab, &err);
+        ASSERT_TRUE(!err && sy && strstr(sy, "foo (line 3)") != NULL, "lsp symbols returns tree");
+        free(sy);
+
+        pi_ext_fire_session_shutdown(&rt);
+        pi_ext_runtime_free(&rt);
+        unsetenv("PI_LSP_CMD");
+        free(mock_py); free(src_file);
+    }
+
+    /* 4) plan mode allows readonly extension tools while blocking mutating tools */
+    {
+        PiModelInfo custom_m;
+        PiThinkingLevel tl = PI_THINK_OFF;
+        char merr[128];
+        const PiModelInfo *m = pi_resolve_model("openai-compat", "mock", "k", &tl, &custom_m, merr, sizeof(merr));
+        PiAgent ag;
+        pi_agent_init(&ag, dir, m, "k", tl, false, false);
+        if (m == &custom_m) { ag.custom_model = custom_m; ag.model = &ag.custom_model; }
+        pi_agent_set_mode(&ag, "plan");
+        ASSERT_TRUE(pi_agent_tool_allowed(&ag, "web_fetch"), "plan mode allows readonly web_fetch");
+        ASSERT_TRUE(pi_agent_tool_allowed(&ag, "web_search"), "plan mode allows readonly web_search");
+        ASSERT_TRUE(pi_agent_tool_allowed(&ag, "lsp"), "plan mode allows readonly lsp");
+        ASSERT_TRUE(pi_agent_tool_allowed(&ag, "ask"), "plan mode allows readonly ask");
+        ASSERT_TRUE(!pi_agent_tool_allowed(&ag, "checkpoint"), "plan mode blocks checkpoint");
+        ASSERT_TRUE(!pi_agent_tool_allowed(&ag, "write"), "plan mode blocks write");
+        ASSERT_TRUE(!pi_agent_tool_allowed(&ag, "bash"), "plan mode blocks bash");
+
+        /* 5) Load all 3 starter JS extensions and verify pi.getUsage() */
+        ag.no_extensions = true;
+        char *e1 = pi_path_resolve(PI_SRC_DIR, "examples/extensions/cost_guard.js");
+        char *e2 = pi_path_resolve(PI_SRC_DIR, "examples/extensions/git_review.js");
+        char *e3 = pi_path_resolve(PI_SRC_DIR, "examples/extensions/auto_verify.js");
+        const char *extras[3] = { e1, e2, e3 };
+        pi_agent_load_js_ext(&ag, extras, 3);
+        ASSERT_TRUE(ag.js_ext.loaded_files == 3, "all 3 starter JS extensions loaded");
+        ASSERT_TRUE(pi_js_ext_tool_is_readonly(&ag.js_ext, "git_review_diff"), "git_review_diff is readonly");
+        ASSERT_TRUE(pi_agent_tool_allowed(&ag, "git_review_diff"), "plan mode allows readonly JS tool git_review_diff");
+
+        ag.session.total_usage.input_tokens = 10000;
+        ag.session.total_usage.output_tokens = 2000;
+        bool err = false;
+        char *cs = pi_js_ext_exec_rpc_command(&ag.js_ext, "cost_summary", "{}", &err);
+        ASSERT_TRUE(!err && cs && strstr(cs, "\"inputTokens\":10000") != NULL && strstr(cs, "\"totalTokens\":12000") != NULL,
+            "cost_guard cost_summary reflects pi.getUsage()");
+        free(cs);
+
+        bool found = false, cerr = false;
+        char *lim = pi_js_ext_run_command(&ag.js_ext, "cost", "limit 0.001", &found, &cerr);
+        ASSERT_TRUE(found && !cerr && lim && strstr(lim, "0.0010") != NULL, "cost_guard /cost limit works");
+        free(lim);
+
+        char *blk = NULL; StrBuf inj; sb_init(&inj);
+        bool keep = pi_js_ext_fire_before_turn(&ag.js_ext, "hello", &blk, &inj, NULL);
+        ASSERT_TRUE(!keep && blk && strstr(blk, "budget limit") != NULL, "cost_guard blocks turn over budget");
+        free(blk); sb_free(&inj);
+
+        free(e1); free(e2); free(e3);
+        pi_agent_free(&ag);
+    }
+
+    char rmcmd[512];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+    (void)system(rmcmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -2712,6 +2948,7 @@ int main(void) {
     test_swarm_extension();
     test_parity_wave1_new();
     test_parity_wave2_new();
+    test_omp_extensions();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

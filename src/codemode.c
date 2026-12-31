@@ -1183,6 +1183,22 @@ static JSValue js_ext_notify(JSContext *ctx, JSValueConst this_val, int argc, JS
     return JS_UNDEFINED;
 }
 
+static JSValue js_ext_get_usage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
+    int64_t in_tok = 0, out_tok = 0, cache_read = 0, cache_write = 0;
+    if (jrt && jrt->has_host && jrt->host.get_usage) {
+        jrt->host.get_usage(&in_tok, &out_tok, &cache_read, &cache_write, jrt->host.userdata);
+    }
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "inputTokens", JS_NewInt64(ctx, in_tok));
+    JS_SetPropertyStr(ctx, obj, "outputTokens", JS_NewInt64(ctx, out_tok));
+    JS_SetPropertyStr(ctx, obj, "cacheReadTokens", JS_NewInt64(ctx, cache_read));
+    JS_SetPropertyStr(ctx, obj, "cacheWriteTokens", JS_NewInt64(ctx, cache_write));
+    JS_SetPropertyStr(ctx, obj, "totalTokens", JS_NewInt64(ctx, in_tok + out_tok + cache_read + cache_write));
+    return obj;
+}
+
 static bool ensure_js_ext_vm(PiJsExtRuntime *jrt) {
     if (jrt->rt && jrt->ctx) return true;
     JSRuntime *rt = JS_NewRuntime();
@@ -1208,6 +1224,7 @@ static bool ensure_js_ext_vm(PiJsExtRuntime *jrt) {
     JS_SetPropertyStr(ctx, pi_obj, "exec", JS_NewCFunction(ctx, js_ext_exec, "exec", 3));
     JS_SetPropertyStr(ctx, pi_obj, "getCommands", JS_NewCFunction(ctx, js_ext_get_commands, "getCommands", 0));
     JS_SetPropertyStr(ctx, pi_obj, "getAllTools", JS_NewCFunction(ctx, js_ext_get_all_tools, "getAllTools", 0));
+    JS_SetPropertyStr(ctx, pi_obj, "getUsage", JS_NewCFunction(ctx, js_ext_get_usage, "getUsage", 0));
     JS_SetPropertyStr(ctx, global, "pi", pi_obj);
     JS_FreeValue(ctx, global);
 

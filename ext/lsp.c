@@ -1,0 +1,947 @@
+#include "pi_ext.h"
+#include "../src/json.h"
+#include "../src/str.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define LSP_MAX_SERVERS 4
+#define LSP_MAX_DOCS 64
+
+typedef struct LspDoc {
+    char uri[640];
+    int version;
+    uint64_t hash;
+    size_t size;
+    char *diags_text;
+    bool has_diags;
+} LspDoc;
+
+typedef struct LspServer {
+    bool active;
+    bool initialized;
+    char lang[32];
+    char cmd[256];
+    char root[512];
+    pid_t pid;
+    int to_fd;
+    int from_fd;
+    int next_id;
+    StrBuf rx;
+    LspDoc docs[LSP_MAX_DOCS];
+    int doc_count;
+} LspServer;
+
+static LspServer g_servers[LSP_MAX_SERVERS];
+static char g_lsp_cwd[512] = "";
+static bool g_lsp_atexit = false;
+
+static uint64_t fnv1a_hash(const char *s, size_t n) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static char *path_to_uri(const char *abs_path) {
+    static const char hex[] = "0123456789ABCDEF";
+    StrBuf sb;
+    sb_init(&sb);
+    sb_puts(&sb, "file://");
+    for (const unsigned char *p = (const unsigned char *)(abs_path ? abs_path : ""); *p; p++) {
+        unsigned char c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.' || c == ':') {
+            sb_putc(&sb, (char)c);
+        } else {
+            sb_putc(&sb, '%');
+            sb_putc(&sb, hex[(c >> 4) & 0x0f]);
+            sb_putc(&sb, hex[c & 0x0f]);
+        }
+    }
+    return sb_take(&sb);
+}
+
+static int lsp_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static char *uri_to_path(const char *uri) {
+    if (!uri) return pi_strdup("");
+    const char *p = pi_starts_with(uri, "file://") ? uri + 7 : uri;
+    StrBuf sb;
+    sb_init(&sb);
+    while (*p) {
+        if (*p == '%' && p[1] && p[2]) {
+            int hi = lsp_hex_val(p[1]);
+            int lo = lsp_hex_val(p[2]);
+            if (hi >= 0 && lo >= 0) {
+                sb_putc(&sb, (char)((hi << 4) | lo));
+                p += 3;
+                continue;
+            }
+        }
+        sb_putc(&sb, *p++);
+    }
+    return sb_take(&sb);
+}
+
+static bool find_in_path(const char *bin) {
+    if (!bin || !bin[0]) return false;
+    if (strchr(bin, '/')) return access(bin, X_OK) == 0;
+    const char *path_env = getenv("PATH");
+    if (!path_env || !path_env[0]) return false;
+    char *copy = pi_strdup(path_env);
+    char *p = copy;
+    bool found = false;
+    while (*p) {
+        char *colon = strchr(p, ':');
+        if (colon) *colon = '\0';
+        if (p[0]) {
+            char *cand = pi_path_join(p, bin);
+            if (access(cand, X_OK) == 0) found = true;
+            free(cand);
+        }
+        if (found || !colon) break;
+        p = colon + 1;
+    }
+    free(copy);
+    return found;
+}
+
+static const char *file_ext(const char *path) {
+    if (!path) return "";
+    const char *sl = strrchr(path, '/');
+    const char *base = sl ? sl + 1 : path;
+    const char *dot = strrchr(base, '.');
+    return dot ? dot : "";
+}
+
+static const char *ext_to_lang_id(const char *ext) {
+    if (pi_strcasecmp(ext, ".c") == 0 || pi_strcasecmp(ext, ".h") == 0) return "c";
+    if (pi_strcasecmp(ext, ".cpp") == 0 || pi_strcasecmp(ext, ".cc") == 0 ||
+        pi_strcasecmp(ext, ".cxx") == 0 || pi_strcasecmp(ext, ".hpp") == 0) return "cpp";
+    if (pi_strcasecmp(ext, ".rs") == 0) return "rust";
+    if (pi_strcasecmp(ext, ".ts") == 0) return "typescript";
+    if (pi_strcasecmp(ext, ".tsx") == 0) return "typescriptreact";
+    if (pi_strcasecmp(ext, ".js") == 0 || pi_strcasecmp(ext, ".mjs") == 0 || pi_strcasecmp(ext, ".cjs") == 0) return "javascript";
+    if (pi_strcasecmp(ext, ".jsx") == 0) return "javascriptreact";
+    if (pi_strcasecmp(ext, ".go") == 0) return "go";
+    if (pi_strcasecmp(ext, ".py") == 0) return "python";
+    return "plaintext";
+}
+
+static bool resolve_lsp_cmd(const char *ext, const char **out_lang, char *out_cmd, size_t cmd_cap, char *err_buf, size_t err_cap) {
+    const char *override = getenv("PI_LSP_CMD");
+    if (override && override[0]) {
+        *out_lang = "custom";
+        snprintf(out_cmd, cmd_cap, "%s", override);
+        return true;
+    }
+
+    if (pi_strcasecmp(ext, ".c") == 0 || pi_strcasecmp(ext, ".h") == 0 ||
+        pi_strcasecmp(ext, ".cpp") == 0 || pi_strcasecmp(ext, ".cc") == 0 ||
+        pi_strcasecmp(ext, ".cxx") == 0 || pi_strcasecmp(ext, ".hpp") == 0) {
+        *out_lang = "c_cpp";
+        if (find_in_path("clangd")) {
+            snprintf(out_cmd, cmd_cap, "clangd");
+            return true;
+        }
+        snprintf(err_buf, err_cap, "No LSP server found on PATH for '%s' (tried: clangd). Install it or set PI_LSP_CMD.", ext);
+        return false;
+    }
+    if (pi_strcasecmp(ext, ".rs") == 0) {
+        *out_lang = "rust";
+        if (find_in_path("rust-analyzer")) {
+            snprintf(out_cmd, cmd_cap, "rust-analyzer");
+            return true;
+        }
+        snprintf(err_buf, err_cap, "No LSP server found on PATH for '.rs' (tried: rust-analyzer). Install it or set PI_LSP_CMD.");
+        return false;
+    }
+    if (pi_strcasecmp(ext, ".ts") == 0 || pi_strcasecmp(ext, ".tsx") == 0 ||
+        pi_strcasecmp(ext, ".js") == 0 || pi_strcasecmp(ext, ".jsx") == 0 ||
+        pi_strcasecmp(ext, ".mjs") == 0 || pi_strcasecmp(ext, ".cjs") == 0) {
+        *out_lang = "ts_js";
+        if (find_in_path("typescript-language-server")) {
+            snprintf(out_cmd, cmd_cap, "typescript-language-server --stdio");
+            return true;
+        }
+        snprintf(err_buf, err_cap, "No LSP server found on PATH for '%s' (tried: typescript-language-server). Install it or set PI_LSP_CMD.", ext);
+        return false;
+    }
+    if (pi_strcasecmp(ext, ".go") == 0) {
+        *out_lang = "go";
+        if (find_in_path("gopls")) {
+            snprintf(out_cmd, cmd_cap, "gopls");
+            return true;
+        }
+        snprintf(err_buf, err_cap, "No LSP server found on PATH for '.go' (tried: gopls). Install it or set PI_LSP_CMD.");
+        return false;
+    }
+    if (pi_strcasecmp(ext, ".py") == 0) {
+        *out_lang = "python";
+        if (find_in_path("pyright-langserver")) {
+            snprintf(out_cmd, cmd_cap, "pyright-langserver --stdio");
+            return true;
+        }
+        if (find_in_path("pylsp")) {
+            snprintf(out_cmd, cmd_cap, "pylsp");
+            return true;
+        }
+        snprintf(err_buf, err_cap, "No LSP server found on PATH for '.py' (tried: pyright-langserver, pylsp). Install one or set PI_LSP_CMD.");
+        return false;
+    }
+
+    snprintf(err_buf, err_cap, "No default LSP server configured for '%s'. Set PI_LSP_CMD to specify one.", ext[0] ? ext : "(no ext)");
+    return false;
+}
+
+static bool lsp_write_all(int fd, const char *data, size_t len) {
+    size_t off = 0;
+    int64_t deadline = pi_now_ms() + 3000;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (pi_now_ms() >= deadline) return false;
+            struct pollfd pf = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            (void)poll(&pf, 1, 50);
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool lsp_send_msg(LspServer *s, const char *json_body) {
+    if (!s || !s->active || s->to_fd < 0) return false;
+    size_t blen = strlen(json_body);
+    StrBuf frame;
+    sb_init(&frame);
+    sb_printf(&frame, "Content-Length: %zu\r\n\r\n", blen);
+    sb_putn(&frame, json_body, blen);
+    bool ok = lsp_write_all(s->to_fd, frame.data, frame.len);
+    sb_free(&frame);
+    return ok;
+}
+
+static LspDoc *lsp_get_or_add_doc(LspServer *s, const char *uri) {
+    for (int i = 0; i < s->doc_count; i++) {
+        if (strcmp(s->docs[i].uri, uri) == 0) return &s->docs[i];
+    }
+    if (s->doc_count >= LSP_MAX_DOCS) {
+        free(s->docs[0].diags_text);
+        memmove(&s->docs[0], &s->docs[1], (LSP_MAX_DOCS - 1) * sizeof(LspDoc));
+        s->doc_count = LSP_MAX_DOCS - 1;
+    }
+    LspDoc *d = &s->docs[s->doc_count++];
+    memset(d, 0, sizeof(*d));
+    snprintf(d->uri, sizeof(d->uri), "%s", uri);
+    return d;
+}
+
+static void lsp_handle_publish_diags(LspServer *s, JsonVal *params) {
+    if (!params || params->type != JSON_OBJ) return;
+    const char *uri = json_get_str(params, "uri", NULL);
+    if (!uri || !uri[0]) return;
+    LspDoc *d = lsp_get_or_add_doc(s, uri);
+    char *path = uri_to_path(uri);
+
+    JsonVal *diags = json_obj_get(params, "diagnostics");
+    StrBuf sb;
+    sb_init(&sb);
+    size_t n = (diags && diags->type == JSON_ARR) ? json_arr_len(diags) : 0;
+    for (size_t i = 0; i < n; i++) {
+        JsonVal *it = json_arr_get(diags, i);
+        if (!it || it->type != JSON_OBJ) continue;
+        int sev = (int)json_get_num(it, "severity", 1);
+        const char *sev_s = (sev == 1) ? "error" : (sev == 2) ? "warning" : (sev == 3) ? "info" : "hint";
+        const char *msg = json_get_str(it, "message", "");
+        JsonVal *range = json_obj_get(it, "range");
+        JsonVal *start = range ? json_obj_get(range, "start") : NULL;
+        int line = start ? ((int)json_get_num(start, "line", 0) + 1) : 1;
+        int col = start ? ((int)json_get_num(start, "character", 0) + 1) : 1;
+        sb_printf(&sb, "%s:%d:%d [%s] %s\n", path, line, col, sev_s, msg);
+    }
+    free(path);
+    free(d->diags_text);
+    d->diags_text = sb_take(&sb);
+    d->has_diags = true;
+}
+
+static bool lsp_hdr_is_cl(const char *p) {
+    static const char k[] = "content-length:";
+    for (int i = 0; k[i]; i++) {
+        if (tolower((unsigned char)p[i]) != k[i]) return false;
+    }
+    return true;
+}
+
+static bool lsp_extract_message(LspServer *s, char **out_json) {
+    if (!s->rx.data || s->rx.len == 0) return false;
+    const char *hdr_end = strstr(s->rx.data, "\r\n\r\n");
+    if (!hdr_end) return false;
+    size_t hdr_len = (size_t)(hdr_end - s->rx.data);
+
+    size_t content_len = 0;
+    bool found_cl = false;
+    const char *p = s->rx.data;
+    while (p < hdr_end) {
+        if ((size_t)(hdr_end - p) >= 15 && lsp_hdr_is_cl(p)) {
+            content_len = (size_t)strtoul(p + 15, NULL, 10);
+            found_cl = true;
+            break;
+        }
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(hdr_end - p));
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (!found_cl) {
+        /* Skip malformed header block. */
+        size_t drop = hdr_len + 4;
+        memmove(s->rx.data, s->rx.data + drop, s->rx.len - drop + 1);
+        s->rx.len -= drop;
+        return false;
+    }
+
+    size_t total = hdr_len + 4 + content_len;
+    if (s->rx.len < total) return false;
+
+    *out_json = pi_strndup(s->rx.data + hdr_len + 4, content_len);
+    size_t rem = s->rx.len - total;
+    if (rem > 0) memmove(s->rx.data, s->rx.data + total, rem);
+    s->rx.data[rem] = '\0';
+    s->rx.len = rem;
+    return true;
+}
+
+static JsonVal *lsp_poll_until(LspServer *s, int want_id, const char *want_diags_uri, int timeout_ms, bool *timed_out) {
+    if (timed_out) *timed_out = false;
+    int64_t deadline = pi_now_ms() + timeout_ms;
+    char buf[8192];
+
+    for (;;) {
+        /* Process any buffered messages first. */
+        char *msg_json = NULL;
+        while (lsp_extract_message(s, &msg_json)) {
+            char jerr[128];
+            JsonVal *v = json_parse(msg_json, jerr, sizeof(jerr));
+            free(msg_json);
+            msg_json = NULL;
+            if (!v || v->type != JSON_OBJ) {
+                json_free(v);
+                continue;
+            }
+            const char *method = json_get_str(v, "method", NULL);
+            if (method && strcmp(method, "textDocument/publishDiagnostics") == 0) {
+                lsp_handle_publish_diags(s, json_obj_get(v, "params"));
+                json_free(v);
+                if (want_diags_uri) {
+                    LspDoc *d = lsp_get_or_add_doc(s, want_diags_uri);
+                    if (d->has_diags) return NULL;
+                }
+                continue;
+            }
+            JsonVal *jid = json_obj_get(v, "id");
+            if (want_id > 0 && jid && jid->type == JSON_NUM && (int)jid->num_val == want_id) {
+                return v;
+            }
+            json_free(v);
+        }
+
+        int64_t now = pi_now_ms();
+        if (now >= deadline) {
+            if (timed_out) *timed_out = true;
+            return NULL;
+        }
+        int wait_ms = (int)(deadline - now);
+        if (wait_ms > 100) wait_ms = 100;
+        struct pollfd pf = { .fd = s->from_fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pf, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return NULL;
+        }
+        if (pr > 0) {
+            ssize_t n;
+            bool got_any = false;
+            while ((n = read(s->from_fd, buf, sizeof(buf))) > 0) {
+                sb_putn(&s->rx, buf, (size_t)n);
+                got_any = true;
+            }
+            if (!got_any && n == 0) return NULL; /* EOF */
+            if (n == 0) {
+                /* Wait to process buffered messages above on next iteration? Process once. */
+                continue;
+            }
+        }
+    }
+}
+
+static void lsp_stop_server(LspServer *s) {
+    if (!s || !s->active) return;
+    if (s->initialized && s->to_fd >= 0) {
+        char body[128];
+        snprintf(body, sizeof(body), "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"shutdown\",\"params\":null}", ++s->next_id);
+        (void)lsp_send_msg(s, body);
+        (void)lsp_send_msg(s, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+    }
+    if (s->to_fd >= 0) { close(s->to_fd); s->to_fd = -1; }
+    if (s->from_fd >= 0) { close(s->from_fd); s->from_fd = -1; }
+    if (s->pid > 0) {
+        int st = 0;
+        int64_t end_ms = pi_now_ms() + 300;
+        while (pi_now_ms() < end_ms) {
+            if (waitpid(s->pid, &st, WNOHANG) != 0) { s->pid = -1; break; }
+            struct pollfd pf = { .fd = -1, .events = 0, .revents = 0 };
+            (void)poll(&pf, 0, 20);
+        }
+        if (s->pid > 0) {
+            (void)kill(s->pid, SIGTERM);
+            (void)waitpid(s->pid, &st, 0);
+            s->pid = -1;
+        }
+    }
+    for (int i = 0; i < s->doc_count; i++) free(s->docs[i].diags_text);
+    s->doc_count = 0;
+    sb_free(&s->rx);
+    memset(s, 0, sizeof(*s));
+    s->to_fd = -1;
+    s->from_fd = -1;
+}
+
+static void lsp_stop_all(void) {
+    for (int i = 0; i < LSP_MAX_SERVERS; i++) {
+        if (g_servers[i].active) lsp_stop_server(&g_servers[i]);
+    }
+}
+
+static LspServer *lsp_ensure_server(const char *ext, const char *root, char *err_buf, size_t err_cap) {
+    if (!g_lsp_atexit) {
+        g_lsp_atexit = true;
+        atexit(lsp_stop_all);
+    }
+
+    const char *lang = NULL;
+    char cmd[256] = {0};
+    if (!resolve_lsp_cmd(ext, &lang, cmd, sizeof(cmd), err_buf, err_cap)) return NULL;
+
+    for (int i = 0; i < LSP_MAX_SERVERS; i++) {
+        if (g_servers[i].active &&
+            strcmp(g_servers[i].cmd, cmd) == 0 &&
+            strcmp(g_servers[i].root, root) == 0) {
+            return &g_servers[i];
+        }
+    }
+
+    int slot = -1;
+    for (int i = 0; i < LSP_MAX_SERVERS; i++) {
+        if (!g_servers[i].active) { slot = i; break; }
+    }
+    if (slot < 0) {
+        lsp_stop_server(&g_servers[0]);
+        slot = 0;
+    }
+
+    /* Split cmd on whitespace into argv (no shell). */
+    char cmd_copy[256];
+    snprintf(cmd_copy, sizeof(cmd_copy), "%s", cmd);
+    char *argv[17];
+    int argc = 0;
+    char *p = cmd_copy;
+    while (*p && argc < 16) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        if (*p) *p++ = '\0';
+    }
+    argv[argc] = NULL;
+    if (argc == 0) {
+        snprintf(err_buf, err_cap, "Empty LSP command.");
+        return NULL;
+    }
+
+    int in_p[2], out_p[2];
+    if (pipe(in_p) != 0) {
+        snprintf(err_buf, err_cap, "pipe() failed.");
+        return NULL;
+    }
+    if (pipe(out_p) != 0) {
+        close(in_p[0]); close(in_p[1]);
+        snprintf(err_buf, err_cap, "pipe() failed.");
+        return NULL;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_p[0]); close(in_p[1]);
+        close(out_p[0]); close(out_p[1]);
+        snprintf(err_buf, err_cap, "fork() failed.");
+        return NULL;
+    }
+
+    if (pid == 0) {
+        if (root && root[0] && chdir(root) != 0) _exit(126);
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(in_p[0]); close(in_p[1]);
+        close(out_p[0]); close(out_p[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    close(in_p[0]);
+    close(out_p[1]);
+    fcntl(in_p[1], F_SETFL, O_NONBLOCK);
+    fcntl(out_p[0], F_SETFL, O_NONBLOCK);
+
+    LspServer *s = &g_servers[slot];
+    memset(s, 0, sizeof(*s));
+    s->active = true;
+    s->pid = pid;
+    s->to_fd = in_p[1];
+    s->from_fd = out_p[0];
+    s->next_id = 0;
+    sb_init(&s->rx);
+    snprintf(s->lang, sizeof(s->lang), "%s", lang);
+    snprintf(s->cmd, sizeof(s->cmd), "%s", cmd);
+    snprintf(s->root, sizeof(s->root), "%s", root);
+
+    char *root_uri = path_to_uri(root);
+    int init_id = ++s->next_id;
+    StrBuf req;
+    sb_init(&req);
+    sb_printf(&req,
+        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"initialize\",\"params\":{"
+        "\"processId\":%ld,\"rootUri\":",
+        init_id, (long)getpid());
+    json_write_escaped(&req, root_uri);
+    sb_puts(&req,
+        ",\"capabilities\":{\"textDocument\":{"
+        "\"publishDiagnostics\":{},"
+        "\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]}"
+        "}}}}");
+    free(root_uri);
+    bool sent = lsp_send_msg(s, req.data);
+    sb_free(&req);
+    if (!sent) {
+        lsp_stop_server(s);
+        snprintf(err_buf, err_cap, "Failed to send LSP initialize to '%s'.", cmd);
+        return NULL;
+    }
+
+    bool to = false;
+    JsonVal *resp = lsp_poll_until(s, init_id, NULL, 5000, &to);
+    if (!resp) {
+        lsp_stop_server(s);
+        snprintf(err_buf, err_cap, "LSP server '%s' %s during initialize.", cmd, to ? "timed out" : "exited");
+        return NULL;
+    }
+    json_free(resp);
+    (void)lsp_send_msg(s, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    s->initialized = true;
+    return s;
+}
+
+static bool lsp_sync_doc(LspServer *s, const char *abs_path, const char *uri, char *err_buf, size_t err_cap) {
+    size_t flen = 0;
+    char *content = pi_read_file(abs_path, &flen);
+    if (!content) {
+        snprintf(err_buf, err_cap, "Cannot read file: %s", abs_path);
+        return false;
+    }
+    uint64_t h = fnv1a_hash(content, flen);
+    LspDoc *d = lsp_get_or_add_doc(s, uri);
+    StrBuf msg;
+    sb_init(&msg);
+    if (d->version == 0) {
+        d->version = 1;
+        d->hash = h;
+        d->size = flen;
+        d->has_diags = false;
+        const char *lid = ext_to_lang_id(file_ext(abs_path));
+        sb_puts(&msg, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":");
+        json_write_escaped(&msg, uri);
+        sb_puts(&msg, ",\"languageId\":");
+        json_write_escaped(&msg, lid);
+        sb_printf(&msg, ",\"version\":%d,\"text\":", d->version);
+        json_write_escaped(&msg, content);
+        sb_puts(&msg, "}}}");
+        (void)lsp_send_msg(s, msg.data);
+    } else if (d->hash != h || d->size != flen) {
+        d->version++;
+        d->hash = h;
+        d->size = flen;
+        d->has_diags = false;
+        sb_puts(&msg, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":");
+        json_write_escaped(&msg, uri);
+        sb_printf(&msg, ",\"version\":%d},\"contentChanges\":[{\"text\":", d->version);
+        json_write_escaped(&msg, content);
+        sb_puts(&msg, "}]}}");
+        (void)lsp_send_msg(s, msg.data);
+    }
+    sb_free(&msg);
+    free(content);
+    return true;
+}
+
+static void format_location(StrBuf *out, JsonVal *loc) {
+    if (!loc || loc->type != JSON_OBJ) return;
+    const char *uri = json_get_str(loc, "uri", NULL);
+    JsonVal *range = json_obj_get(loc, "range");
+    if (!uri) {
+        uri = json_get_str(loc, "targetUri", "");
+        range = json_obj_get(loc, "targetSelectionRange");
+        if (!range) range = json_obj_get(loc, "targetRange");
+    }
+    JsonVal *start = range ? json_obj_get(range, "start") : NULL;
+    int line = start ? ((int)json_get_num(start, "line", 0) + 1) : 1;
+    int col = start ? ((int)json_get_num(start, "character", 0) + 1) : 1;
+    char *path = uri_to_path(uri);
+    sb_printf(out, "%s:%d:%d\n", path, line, col);
+    free(path);
+}
+
+static char *format_locations_result(JsonVal *result) {
+    StrBuf out;
+    sb_init(&out);
+    if (!result || result->type == JSON_NULL) {
+        sb_puts(&out, "(no results)");
+        return sb_take(&out);
+    }
+    if (result->type == JSON_OBJ) {
+        format_location(&out, result);
+    } else if (result->type == JSON_ARR) {
+        size_t n = json_arr_len(result);
+        if (n == 0) {
+            sb_puts(&out, "(no results)");
+            return sb_take(&out);
+        }
+        size_t limit = n > 50 ? 50 : n;
+        for (size_t i = 0; i < limit; i++) {
+            format_location(&out, json_arr_get(result, i));
+        }
+        if (n > limit) sb_printf(&out, "... (%zu more)\n", n - limit);
+    }
+    return sb_take(&out);
+}
+
+static char *format_hover_result(JsonVal *result) {
+    if (!result || result->type == JSON_NULL) return pi_strdup("(no hover info)");
+    JsonVal *contents = json_obj_get(result, "contents");
+    if (!contents) return pi_strdup("(no hover info)");
+    if (contents->type == JSON_STR && contents->str_val) return pi_strdup(contents->str_val);
+    if (contents->type == JSON_OBJ) {
+        const char *val = json_get_str(contents, "value", "");
+        return pi_strdup(val[0] ? val : "(empty hover info)");
+    }
+    if (contents->type == JSON_ARR) {
+        StrBuf out;
+        sb_init(&out);
+        size_t n = json_arr_len(contents);
+        for (size_t i = 0; i < n; i++) {
+            JsonVal *it = json_arr_get(contents, i);
+            if (it && it->type == JSON_STR && it->str_val) {
+                if (out.len > 0) sb_puts(&out, "\n");
+                sb_puts(&out, it->str_val);
+            } else if (it && it->type == JSON_OBJ) {
+                const char *val = json_get_str(it, "value", "");
+                if (val[0]) {
+                    if (out.len > 0) sb_puts(&out, "\n");
+                    sb_puts(&out, val);
+                }
+            }
+        }
+        if (out.len == 0) { sb_free(&out); return pi_strdup("(no hover info)"); }
+        return sb_take(&out);
+    }
+    return pi_strdup("(no hover info)");
+}
+
+static void format_symbol_tree(StrBuf *out, JsonVal *arr, int depth) {
+    size_t n = json_arr_len(arr);
+    for (size_t i = 0; i < n && out->len < 32768; i++) {
+        JsonVal *it = json_arr_get(arr, i);
+        if (!it || it->type != JSON_OBJ) continue;
+        const char *name = json_get_str(it, "name", "");
+        JsonVal *loc = json_obj_get(it, "location");
+        JsonVal *range = loc ? json_obj_get(loc, "range") : json_obj_get(it, "selectionRange");
+        if (!range) range = json_obj_get(it, "range");
+        JsonVal *start = range ? json_obj_get(range, "start") : NULL;
+        int line = start ? ((int)json_get_num(start, "line", 0) + 1) : 0;
+        for (int d = 0; d < depth; d++) sb_puts(out, "  ");
+        if (loc) {
+            char *p = uri_to_path(json_get_str(loc, "uri", ""));
+            sb_printf(out, "%s (%s:%d)\n", name, p, line);
+            free(p);
+        } else if (line > 0) {
+            sb_printf(out, "%s (line %d)\n", name, line);
+        } else {
+            sb_printf(out, "%s\n", name);
+        }
+        JsonVal *children = json_obj_get(it, "children");
+        if (children && children->type == JSON_ARR) {
+            format_symbol_tree(out, children, depth + 1);
+        }
+    }
+}
+
+static char *lsp_status_text(void) {
+    StrBuf sb;
+    sb_init(&sb);
+    const char *override = getenv("PI_LSP_CMD");
+    if (override && override[0]) {
+        sb_printf(&sb, "PI_LSP_CMD override: %s\n", override);
+    }
+    sb_puts(&sb, "Detected LSP servers on PATH:\n");
+    const char *bins[] = { "clangd", "rust-analyzer", "typescript-language-server", "gopls", "pyright-langserver", "pylsp", NULL };
+    for (int i = 0; bins[i]; i++) {
+        sb_printf(&sb, "  [%c] %s\n", find_in_path(bins[i]) ? 'x' : ' ', bins[i]);
+    }
+    int active = 0;
+    for (int i = 0; i < LSP_MAX_SERVERS; i++) {
+        if (g_servers[i].active) {
+            if (active == 0) sb_puts(&sb, "Active servers:\n");
+            sb_printf(&sb, "  - %s (pid=%ld, root=%s, docs=%d)\n",
+                      g_servers[i].cmd, (long)g_servers[i].pid, g_servers[i].root, g_servers[i].doc_count);
+            active++;
+        }
+    }
+    if (active == 0) sb_puts(&sb, "Active servers: none (lazy, starts on first call)");
+    return sb_take(&sb);
+}
+
+static char *lsp_execute(const char *args_json, void *userdata, bool *is_error) {
+    (void)userdata;
+    if (is_error) *is_error = false;
+    char jerr[128];
+    JsonVal *args = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
+    if (!args) {
+        if (is_error) *is_error = true;
+        return pi_strdup(jerr);
+    }
+
+    const char *action = json_get_str(args, "action", "status");
+    const char *path_arg = json_get_str(args, "path", NULL);
+    const char *query_arg = json_get_str(args, "query", NULL);
+    int line = (int)json_get_num(args, "line", 1);
+    int character = (int)json_get_num(args, "character", 1);
+    int timeout_ms = (int)json_get_num(args, "timeout_ms", 1500);
+    if (line < 1) line = 1;
+    if (character < 1) character = 1;
+    if (timeout_ms < 100) timeout_ms = 100;
+    if (timeout_ms > 10000) timeout_ms = 10000;
+
+    char *act = pi_strdup(action);
+    char *rel_path = path_arg ? pi_strdup(path_arg) : NULL;
+    char *query = query_arg ? pi_strdup(query_arg) : NULL;
+    json_free(args);
+
+    if (strcmp(act, "status") == 0) {
+        free(act); free(rel_path); free(query);
+        return lsp_status_text();
+    }
+
+    const char *cwd = g_lsp_cwd[0] ? g_lsp_cwd : ".";
+    char *abs_path = (rel_path && rel_path[0]) ? pi_path_resolve(cwd, rel_path) : NULL;
+    const char *ext = abs_path ? file_ext(abs_path) : ".c";
+
+    char err_buf[256] = {0};
+    LspServer *s = lsp_ensure_server(ext, cwd, err_buf, sizeof(err_buf));
+    if (!s) {
+        free(act); free(rel_path); free(query); free(abs_path);
+        if (is_error) *is_error = true;
+        return pi_strdup(err_buf[0] ? err_buf : "failed to start LSP server");
+    }
+
+    char *uri = abs_path ? path_to_uri(abs_path) : NULL;
+    if (abs_path && uri && strcmp(act, "symbols") != 0) {
+        if (!lsp_sync_doc(s, abs_path, uri, err_buf, sizeof(err_buf))) {
+            free(act); free(rel_path); free(query); free(abs_path); free(uri);
+            if (is_error) *is_error = true;
+            return pi_strdup(err_buf);
+        }
+    } else if (abs_path && uri && strcmp(act, "symbols") == 0) {
+        if (!lsp_sync_doc(s, abs_path, uri, err_buf, sizeof(err_buf))) {
+            free(act); free(rel_path); free(query); free(abs_path); free(uri);
+            if (is_error) *is_error = true;
+            return pi_strdup(err_buf);
+        }
+    }
+
+    if (strcmp(act, "diagnostics") == 0) {
+        if (!uri) {
+            free(act); free(rel_path); free(query); free(abs_path);
+            if (is_error) *is_error = true;
+            return pi_strdup("lsp diagnostics requires 'path'.");
+        }
+        bool to = false;
+        (void)lsp_poll_until(s, -1, uri, timeout_ms, &to);
+        LspDoc *d = lsp_get_or_add_doc(s, uri);
+        char *res = (d->has_diags && d->diags_text && d->diags_text[0])
+            ? pi_strdup(d->diags_text)
+            : pi_strdup("No diagnostics.");
+        free(act); free(rel_path); free(query); free(abs_path); free(uri);
+        return res;
+    }
+
+    int req_id = ++s->next_id;
+    StrBuf req;
+    sb_init(&req);
+
+    if (strcmp(act, "definition") == 0 || strcmp(act, "references") == 0 || strcmp(act, "hover") == 0) {
+        if (!uri) {
+            sb_free(&req);
+            free(act); free(rel_path); free(query); free(abs_path);
+            if (is_error) *is_error = true;
+            return pi_strdup("lsp action requires 'path'.");
+        }
+        const char *method = (strcmp(act, "definition") == 0) ? "textDocument/definition"
+                           : (strcmp(act, "references") == 0) ? "textDocument/references"
+                           : "textDocument/hover";
+        sb_printf(&req, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\",\"params\":{\"textDocument\":{\"uri\":", req_id, method);
+        json_write_escaped(&req, uri);
+        sb_printf(&req, "},\"position\":{\"line\":%d,\"character\":%d}", line - 1, character - 1);
+        if (strcmp(act, "references") == 0) {
+            sb_puts(&req, ",\"context\":{\"includeDeclaration\":true}");
+        }
+        sb_puts(&req, "}}");
+    } else if (strcmp(act, "symbols") == 0) {
+        if (uri) {
+            sb_printf(&req, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":", req_id);
+            json_write_escaped(&req, uri);
+            sb_puts(&req, "}}}");
+        } else {
+            sb_printf(&req, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"workspace/symbol\",\"params\":{\"query\":", req_id);
+            json_write_escaped(&req, query ? query : "");
+            sb_puts(&req, "}}");
+        }
+    } else {
+        sb_free(&req);
+        free(act); free(rel_path); free(query); free(abs_path); free(uri);
+        if (is_error) *is_error = true;
+        return pi_strdup("unknown lsp action (expected diagnostics|definition|references|hover|symbols|status)");
+    }
+
+    bool sent = lsp_send_msg(s, req.data);
+    sb_free(&req);
+    if (!sent) {
+        free(act); free(rel_path); free(query); free(abs_path); free(uri);
+        if (is_error) *is_error = true;
+        return pi_strdup("Failed to send request to LSP server.");
+    }
+
+    bool to = false;
+    JsonVal *resp = lsp_poll_until(s, req_id, NULL, timeout_ms, &to);
+    free(abs_path);
+    free(uri);
+    free(rel_path);
+    free(query);
+
+    if (!resp) {
+        free(act);
+        if (is_error) *is_error = true;
+        return pi_strdup(to ? "LSP request timed out." : "LSP server closed connection.");
+    }
+
+    JsonVal *err_obj = json_obj_get(resp, "error");
+    if (err_obj && err_obj->type == JSON_OBJ) {
+        const char *em = json_get_str(err_obj, "message", "LSP error");
+        char *ret = pi_strdup(em);
+        json_free(resp);
+        free(act);
+        if (is_error) *is_error = true;
+        return ret;
+    }
+
+    JsonVal *result = json_obj_get(resp, "result");
+    char *out_str = NULL;
+    if (strcmp(act, "definition") == 0 || strcmp(act, "references") == 0) {
+        out_str = format_locations_result(result);
+    } else if (strcmp(act, "hover") == 0) {
+        out_str = format_hover_result(result);
+    } else if (strcmp(act, "symbols") == 0) {
+        if (!result || result->type != JSON_ARR || json_arr_len(result) == 0) {
+            out_str = pi_strdup("(no symbols)");
+        } else {
+            StrBuf sb;
+            sb_init(&sb);
+            format_symbol_tree(&sb, result, 0);
+            out_str = sb_take(&sb);
+        }
+    }
+    json_free(resp);
+    free(act);
+    return out_str ? out_str : pi_strdup("(empty response)");
+}
+
+static void lsp_on_session_start(PiExtContext *ctx, void *userdata) {
+    (void)userdata;
+    if (ctx && ctx->cwd && ctx->cwd[0]) {
+        snprintf(g_lsp_cwd, sizeof(g_lsp_cwd), "%s", ctx->cwd);
+    }
+}
+
+static void lsp_on_session_shutdown(PiExtContext *ctx, void *userdata) {
+    (void)ctx; (void)userdata;
+    lsp_stop_all();
+}
+
+static int lsp_cmd(const char *args, void *userdata) {
+    (void)userdata;
+    if (args && strcmp(args, "stop") == 0) {
+        lsp_stop_all();
+        printf("Stopped all LSP servers.\n");
+        return 0;
+    }
+    char *st = lsp_status_text();
+    printf("%s\n", st);
+    free(st);
+    return 0;
+}
+
+PI_EXTENSION(lsp) {
+    api->set_metadata(api, "lsp", "1.0.0", "Lazy LSP client tool (diagnostics, definition, references, hover, symbols)");
+
+    PiExtHooks hooks = { 0 };
+    hooks.on_session_start = lsp_on_session_start;
+    hooks.on_session_shutdown = lsp_on_session_shutdown;
+    api->register_hooks(api, &hooks);
+
+    PiExtTool tool = {
+        "lsp",
+        "Query a language server lazily (diagnostics, definition, references, hover, symbols, status). Supports clangd, rust-analyzer, typescript-language-server, gopls, pyright-langserver, pylsp, or PI_LSP_CMD.",
+        "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"diagnostics\",\"definition\",\"references\",\"hover\",\"symbols\",\"status\"]},\"path\":{\"type\":\"string\",\"description\":\"File path (relative to cwd or absolute)\"},\"line\":{\"type\":\"integer\",\"description\":\"1-based line number\"},\"character\":{\"type\":\"integer\",\"description\":\"1-based column number\"},\"query\":{\"type\":\"string\",\"description\":\"Symbol query for workspace symbols\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Request timeout in ms (100..10000, default 1500)\"}},\"required\":[\"action\"]}",
+        lsp_execute,
+        NULL,
+        true
+    };
+    api->register_tool(api, &tool);
+
+    PiExtCommand cmd = { "lsp", "Show LSP status or stop servers (/lsp [status|stop])", lsp_cmd, NULL };
+    api->register_command(api, &cmd);
+}

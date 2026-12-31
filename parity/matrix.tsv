@@ -16,6 +16,9 @@ tools	codemode (embedded QuickJS-ng)	done	tests/test_main.c#test_parity_features
 tools	subagent (parallel fork + approval inherit)	done	tests/test_main.c#test_audit_hardening	Max depth 3, bounded capture
 tools	goal (goal_update, goal_complete)	done	tests/test_main.c#test_parity_features	Injected only when goal active
 tools	swarm (isolated git worktrees + board + model mixing)	done	tests/test_e2e.sh#13	ext/swarm.c + 5 RPC controls
+tools	web_fetch & web_search (HTML strip + Tavily/Brave/Exa/DDG)	done	tests/test_e2e.sh#16	ext/web_tools.c (is_readonly=true)
+tools	checkpoint & /undo (temp git index snapshots)	done	tests/test_e2e.sh#16	ext/checkpoint.c + 3 RPC controls
+tools	lsp (lazy JSON-RPC diagnostics/def/refs/hover/symbols)	done	tests/test_e2e.sh#16	ext/lsp.c (is_readonly=true)
 sessions	Upstream pi v3 JSONL format	done	tests/test_e2e.sh#12	Round-trip verified by @earendil-works/pi
 sessions	Reads legacy v1 + v3 sessions	done	tests/test_main.c#test_v3_sessions_and_ext_parity	Rejects arbitrary non-session files
 sessions	Auto-compaction at 85% + manual /compact	done	tests/test_main.c#test_audit_hardening	Fires session_before_compact/compact/failed
