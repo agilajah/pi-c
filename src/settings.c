@@ -574,6 +574,16 @@ bool pi_auth_get_credential(const char *provider, const char *override_key, PiCr
         return true;
     }
 
+    /* 3b. Noosfera Vault ephemeral sandbox token (zero-secret BYOK proxy) */
+    const char *vurl = getenv("NOOSFERA_VAULT_URL");
+    const char *vtok = getenv("NOOSFERA_VAULT_TOKEN");
+    if (vurl && vurl[0] && vtok && vtok[0] && pi_noosfera_vault_supports_provider(canon ? canon : provider)) {
+        out->type = PI_CRED_API_KEY;
+        out->token = pi_strdup(vtok);
+        out->source = PI_AUTH_ENV;
+        return true;
+    }
+
     /* 4. Optional local providers (ollama, lmstudio) */
     if (optional) {
         out->type = PI_CRED_API_KEY;

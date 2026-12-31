@@ -80,6 +80,19 @@ void pi_tool_bash_batch(
     volatile sig_atomic_t *abort_flag
 );
 
+/* Parallel execution of independent read-only tool calls (read/grep/find/ls).
+ * All four built-ins are free of shared mutable static state, so they can be
+ * executed concurrently from a POSIX pthread worker pool. */
+typedef struct PiReadonlyJob {
+    const char *tool_name; /* "read", "grep", "find", or "ls" */
+    const char *args_json;
+    char *result;          /* heap-allocated output, caller frees */
+    bool is_error;
+    int64_t elapsed_ms;
+} PiReadonlyJob;
+
+void pi_tool_readonly_batch(const char *cwd, PiReadonlyJob *jobs, size_t count);
+
 char *pi_tool_read(const char *cwd, const char *args_json, bool *is_error);
 char *pi_tool_write(const char *cwd, const char *args_json, bool *is_error);
 char *pi_tool_edit(const char *cwd, const char *args_json, bool *is_error);

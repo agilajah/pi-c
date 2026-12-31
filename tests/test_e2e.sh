@@ -1853,4 +1853,290 @@ finally:
     shutil.rmtree(tmp_dir, ignore_errors=True)
 PY
 
+echo "20) v0.1.2 E2E: parallel readonly batch, 2-layer map-reduce, peer board, unix HTTP pool..."
+python3 - "$PI" "$PWD" <<'PY'
+import http.server, json, os, re, shutil, socket, subprocess, sys, tempfile, threading
+
+pi_bin = sys.argv[1]
+repo_root = sys.argv[2]
+tmp_dir = tempfile.mkdtemp(prefix="pi_v012_e2e_")
+srv = None
+try:
+    # ---------- shared mock OpenAI-compatible SSE server ----------
+    def send_sse(handler, delta=None, tool_calls=None, usage=None, finish="stop"):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        if tool_calls is not None:
+            # tool_calls: list of (id, name, args_str)
+            deltas = [{"index": i, "id": tc_id, "type": "function",
+                       "function": {"name": name, "arguments": args_str}}
+                      for i, (tc_id, name, args_str) in enumerate(tool_calls)]
+            obj = {"choices": [{"delta": {"tool_calls": deltas}, "finish_reason": "tool_calls"}]}
+        else:
+            obj = {"choices": [{"delta": {"content": delta or "ok"}, "finish_reason": finish}]}
+        if usage:
+            obj["usage"] = usage
+        handler.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+        handler.wfile.write(b"data: [DONE]\n\n")
+        handler.wfile.flush()
+
+    state = {"mapreduce_child_requests": 0, "lock": threading.Lock()}
+
+    class MockSrv(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            msgs = req.get("messages", [])
+            user_txts = [str(m.get("content", "")) for m in msgs if m.get("role") == "user"]
+            joined = "\n".join(user_txts)
+            tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+            tool_cnt = len(tool_msgs)
+
+            # ---- A) parallel readonly multi-tool batch ----
+            if "RUN_PARALLEL_READONLY_BATCH" in joined:
+                if tool_cnt == 0:
+                    calls = [
+                        ("r1", "read", json.dumps({"path": "p1.txt"})),
+                        ("r2", "read", json.dumps({"path": "p2.txt"})),
+                        ("r3", "read", json.dumps({"path": "p3.txt"})),
+                        ("g1", "grep", json.dumps({"pattern": "NEEDLE", "path": "."})),
+                    ]
+                    send_sse(self, tool_calls=calls, usage={"prompt_tokens": 40, "completion_tokens": 20})
+                else:
+                    # Verify the 4 tool results arrived in the exact order with expected contents.
+                    contents = [str(m.get("content", "")) for m in tool_msgs]
+                    ok = (len(contents) >= 4
+                          and "PAR_P1" in contents[0]
+                          and "PAR_P2" in contents[1]
+                          and "PAR_P3" in contents[2]
+                          and "NEEDLE_FOUND" in contents[3])
+                    send_sse(self, delta=("PARALLEL_BATCH_OK" if ok else "PARALLEL_BATCH_BAD"),
+                             usage={"prompt_tokens": 50, "completion_tokens": 8})
+                return
+
+            # ---- B) 2-layer map-reduce subagent ----
+            if "RUN_MAP_REDUCE" in joined:
+                if tool_cnt == 0:
+                    tasks = [{"role": f"leaf{i}", "task": f"LEAF_TASK_{i}", "tools": "readonly"}
+                             for i in range(1, 5)]
+                    send_sse(self, tool_calls=[(
+                        "mr1", "subagent",
+                        json.dumps({"tasks": tasks, "topology": "map_reduce", "squad_size": 2})
+                    )])
+                else:
+                    send_sse(self, delta="MAPREDUCE_DONE", usage={"prompt_tokens": 60, "completion_tokens": 10})
+                return
+            # map-reduce leaf / squad-lead child requests
+            if "LEAF_TASK_" in joined or "[squad lead #" in joined:
+                with state["lock"]:
+                    state["mapreduce_child_requests"] += 1
+                if "[squad lead #" in joined:
+                    send_sse(self, delta="SQUAD_SUMMARY_OK", usage={"prompt_tokens": 25, "completion_tokens": 6})
+                else:
+                    send_sse(self, delta="LEAF_MARKER_OK", usage={"prompt_tokens": 15, "completion_tokens": 4})
+                return
+
+            send_sse(self, delta="OK")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockSrv)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    env = dict(os.environ, PI_BASE_URL=f"http://127.0.0.1:{port}/v1")
+
+    # ---- A) parallel readonly multi-tool batch ----
+    par_dir = os.path.join(tmp_dir, "par")
+    os.makedirs(par_dir)
+    with open(os.path.join(par_dir, "p1.txt"), "w") as f: f.write("PAR_P1\n")
+    with open(os.path.join(par_dir, "p2.txt"), "w") as f: f.write("PAR_P2\n")
+    with open(os.path.join(par_dir, "p3.txt"), "w") as f: f.write("PAR_P3\n")
+    with open(os.path.join(par_dir, "needle.txt"), "w") as f: f.write("NEEDLE_FOUND here\n")
+    r = subprocess.run(
+        [pi_bin, "--no-session", "--no-extensions",
+         "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+         "--mode", "json", "-p", "RUN_PARALLEL_READONLY_BATCH"],
+        cwd=par_dir, env=env, text=True, capture_output=True
+    )
+    assert r.returncode == 0, f"parallel readonly batch failed (exit {r.returncode}): {r.stderr}"
+    evs = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
+    texts = "".join(e.get("delta", "") for e in evs if e.get("type") == "text_delta")
+    assert "PARALLEL_BATCH_OK" in texts, f"parallel readonly batch did not return ordered results: {texts}"
+
+    # ---- B) 2-layer map-reduce subagent ----
+    mr_dir = os.path.join(tmp_dir, "mr")
+    os.makedirs(mr_dir)
+    r2 = subprocess.run(
+        [pi_bin, "--no-session", "--no-extensions",
+         "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+         "--mode", "json", "-p", "RUN_MAP_REDUCE"],
+        cwd=mr_dir, env=env, text=True, capture_output=True
+    )
+    assert r2.returncode == 0, f"map-reduce subagent failed (exit {r2.returncode}): {r2.stderr}"
+    assert state["mapreduce_child_requests"] >= 6, (
+        f"expected >= 6 child requests (4 leaves + 2 squad leads), got {state['mapreduce_child_requests']}"
+    )
+    evs2 = [json.loads(l) for l in r2.stdout.splitlines() if l.strip()]
+    texts2 = "".join(e.get("delta", "") for e in evs2 if e.get("type") == "text_delta")
+    assert "MAPREDUCE_DONE" in texts2, f"map-reduce final reply missing: {texts2}"
+    # tool result returned to parent should carry squad output / spill info / ok count
+    tool_ends = [e for e in evs2 if e.get("type") == "tool_call_end"]
+    assert tool_ends, f"expected tool_call_end for subagent: {r2.stdout}"
+    sub_out = json.dumps(tool_ends[-1])
+    has_summary = "squad lead #" in sub_out and "SQUAD_SUMMARY_OK" in sub_out
+    assert has_summary, f"subagent tool result lacks compact squad output/spill info: {sub_out}"
+
+    # ---- C) Peer Message Board via RPC ----
+    board_dir = os.path.join(tmp_dir, "board")
+    os.makedirs(board_dir)
+    benv = dict(env, PI_BOARD_DIR=board_dir)
+    pb = subprocess.Popen(
+        [pi_bin, "--no-session", "--no-extensions",
+         "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+         "--mode", "rpc"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=board_dir, env=benv, text=True
+    )
+    try:
+        def rpc(o):
+            pb.stdin.write(json.dumps(o) + "\n")
+            pb.stdin.flush()
+            for line in pb.stdout:
+                ev = json.loads(line)
+                if ev.get("type") == "response" and ev.get("id") == o["id"]:
+                    return ev
+            raise RuntimeError("EOF waiting for RPC response")
+        for line in pb.stdout:
+            if json.loads(line).get("type") == "session":
+                break
+
+        def rdata(res):
+            d = res.get("data")
+            if isinstance(d, str):
+                try: d = json.loads(d)
+                except Exception: pass
+            return d
+
+        # board_post
+        post_res = rpc({"id": "bp1", "type": "board_post", "text": "HELLO_PEER_BOARD", "kind": "note"})
+        assert post_res.get("success", True), f"board_post RPC failed: {post_res}"
+        pd = rdata(post_res)
+        seq1 = pd.get("seq") if isinstance(pd, dict) else None
+
+        # board_claim_task: claim -> conflict -> complete
+        cl1 = rpc({"id": "c1", "type": "board_claim_task", "task": "TASK-1"})
+        d1 = rdata(cl1)
+        if isinstance(d1, dict):
+            assert d1.get("claimed") is not False, f"first claim should succeed: {d1}"
+        cl2 = rpc({"id": "c2", "type": "board_claim_task", "task": "TASK-1"})
+        d2 = rdata(cl2)
+        if isinstance(d2, dict):
+            assert d2.get("claimed") is False, f"second claim should conflict (claimed:false): {d2}"
+        comp = rpc({"id": "cp1", "type": "board_complete_task", "task": "TASK-1", "result": "DONE"})
+        dc = rdata(comp)
+        if isinstance(dc, dict):
+            assert dc.get("status") in ("complete", "completed", "done"), f"complete did not update status: {dc}"
+
+        # board_read returns posted entry, seq monotonic
+        rd = rpc({"id": "rd1", "type": "board_read", "limit": 50})
+        entries = rdata(rd)
+        if isinstance(entries, dict):
+            entries = entries.get("entries", [])
+        assert isinstance(entries, list) and entries, f"board_read returned no entries: {rd}"
+        seqs = [e.get("seq") for e in entries if isinstance(e, dict) and "seq" in e]
+        assert seqs == sorted(seqs), f"board seq not monotonic: {seqs}"
+        if seq1 is not None and seqs:
+            assert min(seqs) >= seq1 or seq1 in seqs, f"posted entry seq {seq1} not found in board_read: {seqs}"
+        joined_entries = json.dumps(entries)
+        assert "HELLO_PEER_BOARD" in joined_entries, f"board_read missing posted entry: {joined_entries}"
+
+        rpc({"id": "sh", "type": "shutdown"})
+        pb.wait(timeout=5)
+    finally:
+        try: pb.kill()
+        except Exception: pass
+
+    # ---- D) Unix-socket HTTP pool client ----
+    sock_path = os.path.join(tmp_dir, "pool.sock")
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    pool_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    pool_srv.bind(sock_path)
+    pool_srv.listen(8)
+    pool_srv.settimeout(15)
+    pool_hits = {"n": 0}
+    pool_stop = threading.Event()
+
+    def serve_pool():
+        while not pool_stop.is_set():
+            try:
+                conn, _ = pool_srv.accept()
+            except socket.timeout:
+                break
+            except OSError:
+                break
+            try:
+                conn.settimeout(15)
+                # Read Line 1 JSON request header
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk: break
+                    buf += chunk
+                if b"\n" not in buf:
+                    conn.close(); continue
+                line, rest = buf.split(b"\n", 1)
+                hdr = json.loads(line.decode("utf-8"))
+                body_len = int(hdr.get("body_len", 0))
+                # Read exactly body_len raw bytes of body
+                body = rest
+                while len(body) < body_len:
+                    chunk = conn.recv(min(4096, body_len - len(body)))
+                    if not chunk: break
+                    body += chunk
+                body = body[:body_len]
+                pool_hits["n"] += 1
+                # Line 1 JSON response header
+                conn.sendall((json.dumps({"status": 200, "location": "", "error": "", "truncated": False}) + "\n").encode("utf-8"))
+                # SSE chat completion stream body
+                obj = {"choices": [{"delta": {"content": "POOL_REPLY_OK"}, "finish_reason": "stop"}]}
+                sse = ("data: " + json.dumps(obj) + "\n\n" + "data: [DONE]\n\n").encode("utf-8")
+                conn.sendall(sse)
+                conn.shutdown(socket.SHUT_WR)
+            except Exception:
+                pass
+            finally:
+                try: conn.close()
+                except Exception: pass
+
+    pool_thread = threading.Thread(target=serve_pool, daemon=True)
+    pool_thread.start()
+    try:
+        penv = dict(env, PI_HTTP_POOL_SOCK=sock_path, PI_HTTP_POOL_ALL="1")
+        r4 = subprocess.run(
+            [pi_bin, "--no-session", "--no-extensions",
+             "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+             "-p", "ping"],
+            cwd=tmp_dir, env=penv, text=True, capture_output=True
+        )
+        assert r4.returncode == 0, f"unix HTTP pool client failed (exit {r4.returncode}): {r4.stderr}"
+        assert "POOL_REPLY_OK" in r4.stdout, f"pool reply text not printed: {r4.stdout!r} {r4.stderr!r}"
+        assert pool_hits["n"] >= 1, f"pool server was never hit (hits={pool_hits['n']})"
+    finally:
+        pool_stop.set()
+        try: pool_srv.close()
+        except Exception: pass
+        if os.path.exists(sock_path):
+            try: os.unlink(sock_path)
+            except Exception: pass
+
+    srv.shutdown()
+    print("   v0.1.2 E2E verified: parallel readonly batch, map-reduce, peer board, unix HTTP pool!")
+finally:
+    if srv is not None:
+        try: srv.shutdown()
+        except Exception: pass
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+PY
+
 echo "ALL E2E TESTS PASSED!"

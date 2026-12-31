@@ -111,6 +111,7 @@ const PiModelInfo *pi_provider_list_all(size_t *out_count);
 bool pi_model_has_auth(const PiModelInfo *m, const char *override_key);
 const char *const *pi_provider_names(size_t *out_count);
 const char *pi_provider_canonical_name(const char *provider);
+bool pi_noosfera_vault_supports_provider(const char *provider);
 bool pi_provider_is_known(const char *provider);
 const char *pi_provider_env_var(const char *provider, const char **alt_out, bool *key_optional_out);
 const char *pi_thinking_name(PiThinkingLevel level);

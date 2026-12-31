@@ -1,5 +1,7 @@
 #include "http.h"
 
+#include "json.h"
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,8 +15,18 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+#ifdef PI_USE_LIBCURL
+#include <curl/curl.h>
+#endif
 
 static int ascii_tolower_ch(int c) {
     return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
@@ -624,6 +636,806 @@ static bool run_curl_request(
     int *out_status,
     StrBuf *err_buf
 );
+
+#ifndef PI_USE_LIBCURL
+/* ---------- Unix-socket HTTP/2 connection pool client (pi-http-pool) ---------- */
+
+static void pool_fill_sockaddr(struct sockaddr_un *sa, const char *path) {
+    memset(sa, 0, sizeof(*sa));
+    sa->sun_family = AF_UNIX;
+    snprintf(sa->sun_path, sizeof(sa->sun_path), "%s", path);
+}
+
+/* Returns a connected AF_UNIX fd, or -1 when the pool socket is unreachable. */
+static int pool_connect(const char *path) {
+    if (!path || !path[0]) return -1;
+    struct sockaddr_un sa;
+    pool_fill_sockaddr(&sa, path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&sa, (socklen_t)sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+#ifdef SO_NOSIGPIPE
+    int nosig = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+    return fd;
+}
+
+typedef struct PoolWriteState {
+    int fd;
+    const char *data;
+    size_t len;
+    size_t off;
+    volatile sig_atomic_t *abort_flag;
+    bool aborted;
+    bool timed_out;
+} PoolWriteState;
+
+/* Non-blocking send loop: polls POLLOUT, checks abort every ~100ms. */
+static bool pool_write_all(PoolWriteState *w) {
+    int64_t idle_ms = http_idle_timeout_ms();
+    int64_t last_io = pi_now_ms();
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    while (w->off < w->len) {
+        if (w->abort_flag && *w->abort_flag) {
+            w->aborted = true;
+            return false;
+        }
+        if (pi_now_ms() - last_io >= idle_ms) {
+            w->timed_out = true;
+            return false;
+        }
+        ssize_t n = send(w->fd, w->data + w->off, w->len - w->off, flags);
+        if (n > 0) {
+            w->off += (size_t)n;
+            last_io = pi_now_ms();
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { .fd = w->fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, 100);
+            pi_fire_poll_tick();
+            if (pr < 0 && errno != EINTR) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool pool_write(PoolWriteState *w, const char *data, size_t len) {
+    PoolWriteState nw = *w;
+    nw.data = data;
+    nw.len = len;
+    nw.off = 0;
+    bool ok = pool_write_all(&nw);
+    w->aborted = nw.aborted;
+    w->timed_out = nw.timed_out;
+    return ok;
+}
+
+/* Non-blocking recv loop: polls POLLIN, checks abort every ~100ms.
+ * Returns >0 bytes read, 0 on EOF, <0 on error/timeout/abort. */
+static ssize_t pool_recv(int fd, char *buf, size_t cap, volatile sig_atomic_t *abort_flag, bool *aborted_out, bool *timed_out_out) {
+    int64_t idle_ms = http_idle_timeout_ms();
+    int64_t last_io = pi_now_ms();
+    for (;;) {
+        if (abort_flag && *abort_flag) {
+            if (aborted_out) *aborted_out = true;
+            return -2;
+        }
+        if (pi_now_ms() - last_io >= idle_ms) {
+            if (timed_out_out) *timed_out_out = true;
+            return -3;
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 100);
+        pi_fire_poll_tick();
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        ssize_t n = recv(fd, buf, cap, 0);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n > 0) last_io = pi_now_ms();
+        return n;
+    }
+}
+
+/* Read one '\n'-terminated line from the pool socket (without the '\n').
+ * Returns true when a line was obtained; sets *eof_out when the peer closed. */
+static bool pool_read_line(
+    int fd,
+    StrBuf *line,
+    char *tmp,
+    size_t tmp_cap,
+    StrBuf *pushback,
+    volatile sig_atomic_t *abort_flag,
+    bool *aborted_out,
+    bool *timed_out_out,
+    bool *eof_out
+) {
+    sb_reset(line);
+    if (eof_out) *eof_out = false;
+    for (;;) {
+        ssize_t n = pool_recv(fd, tmp, tmp_cap, abort_flag, aborted_out, timed_out_out);
+        if (n <= 0) {
+            if (n == 0 && eof_out) *eof_out = true;
+            return false;
+        }
+        const char *nl = (const char *)memchr(tmp, '\n', (size_t)n);
+        if (nl) {
+            size_t part = (size_t)(nl - tmp);
+            if (part > 0) sb_putn(line, tmp, part);
+            sb_putc(line, '\0');
+            /* Bytes after the newline already belong to the response body. */
+            size_t rest = (size_t)n - part - 1;
+            if (rest > 0 && pushback) sb_putn(pushback, nl + 1, rest);
+            return true;
+        }
+        sb_putn(line, tmp, (size_t)n);
+        if (line->len > 65536) {
+            sb_putc(line, '\0');
+            return true; /* oversized line: bail out, parser will reject it */
+        }
+    }
+}
+
+static bool run_unix_pool_request(
+    const char *sock_path,
+    const char *method,
+    const char *url,
+    const char **headers,
+    const char *body,
+    bool sse_mode,
+    HttpSseCallback sse_cb,
+    StrBuf *resp_buf,
+    void *userdata,
+    size_t max_bytes,
+    bool follow_redirects,
+    char **redirect_url_out,
+    bool *truncated_out,
+    volatile sig_atomic_t *abort_flag,
+    int *out_status,
+    StrBuf *err_buf,
+    bool *conn_failed_out
+) {
+    if (out_status) *out_status = 0;
+    if (redirect_url_out) *redirect_url_out = NULL;
+    if (truncated_out) *truncated_out = false;
+    if (conn_failed_out) *conn_failed_out = false;
+
+    int fd = pool_connect(sock_path);
+    if (fd < 0) {
+        /* Never sent anything: caller may fall back to run_curl_request(). */
+        if (conn_failed_out) *conn_failed_out = true;
+        return false;
+    }
+
+    const char *eff_method = (method && method[0]) ? method : "POST";
+    size_t blen = 0;
+    if (body && strcmp(eff_method, "GET") != 0 && strcmp(eff_method, "HEAD") != 0) {
+        blen = strlen(body);
+    }
+
+    /* Line 1: request header JSON, newline terminated.
+     * json_write_escaped() emits its own surrounding quotes. */
+    StrBuf req;
+    sb_init(&req);
+    sb_puts(&req, "{\"method\":");
+    json_write_escaped(&req, eff_method);
+    sb_puts(&req, ",\"url\":");
+    json_write_escaped(&req, url ? url : "");
+    sb_puts(&req, ",\"headers\":[");
+    if (headers) {
+        bool first = true;
+        for (int i = 0; headers[i]; i++) {
+            if (!first) sb_putc(&req, ',');
+            first = false;
+            json_write_escaped(&req, headers[i]);
+        }
+    }
+    sb_puts(&req, "],\"sse\":");
+    sb_puts(&req, sse_mode ? "true" : "false");
+    sb_puts(&req, ",\"follow_redirects\":");
+    sb_puts(&req, follow_redirects ? "true" : "false");
+    sb_printf(&req, ",\"max_bytes\":%zu", max_bytes);
+    sb_printf(&req, ",\"body_len\":%zu}\n", blen);
+
+    PoolWriteState w;
+    memset(&w, 0, sizeof(w));
+    w.fd = fd;
+    w.abort_flag = abort_flag;
+
+    bool hdr_ok = pool_write(&w, req.data ? req.data : "", req.len);
+    sb_free(&req);
+    if (!hdr_ok) {
+        close(fd);
+        if (w.aborted) {
+            if (err_buf) sb_puts(err_buf, "request aborted");
+        } else if (w.timed_out) {
+            if (out_status) *out_status = 408;
+            if (err_buf) sb_puts(err_buf, "HTTP idle timeout");
+        } else if (err_buf) {
+            sb_puts(err_buf, "http pool socket write failed");
+        }
+        return false;
+    }
+
+    if (blen > 0) {
+        bool bok = pool_write(&w, body, blen);
+        if (!bok) {
+            close(fd);
+            if (w.aborted) {
+                if (err_buf) sb_puts(err_buf, "request aborted");
+            } else if (w.timed_out) {
+                if (out_status) *out_status = 408;
+                if (err_buf) sb_puts(err_buf, "HTTP idle timeout");
+            } else if (err_buf) {
+                sb_puts(err_buf, "http pool socket write failed");
+            }
+            return false;
+        }
+    }
+
+    /* Line 1 of the response: status/location/error/truncated JSON. */
+    StrBuf line;
+    sb_init(&line);
+    StrBuf pushback;
+    sb_init(&pushback);
+    char tmp[8192];
+    bool aborted = false;
+    bool timed_out = false;
+    int http_status = 0;
+    char *loc_url = NULL;
+    bool srv_truncated = false;
+    StrBuf srv_error;
+    sb_init(&srv_error);
+
+    if (!pool_read_line(fd, &line, tmp, sizeof(tmp), &pushback, abort_flag, &aborted, &timed_out, NULL)) {
+        close(fd);
+        sb_free(&line);
+        sb_free(&pushback);
+        sb_free(&srv_error);
+        if (aborted) {
+            if (err_buf) sb_puts(err_buf, "request aborted");
+        } else if (timed_out) {
+            if (out_status) *out_status = 408;
+            if (err_buf) sb_puts(err_buf, "HTTP idle timeout");
+        } else if (err_buf) {
+            sb_puts(err_buf, "http pool closed connection before response header");
+        }
+        return false;
+    }
+
+    {
+        char jerr[128] = {0};
+        JsonVal *hv = json_parse(line.data ? line.data : "", jerr, sizeof(jerr));
+        if (!hv || hv->type != JSON_OBJ) {
+            json_free(hv);
+            sb_free(&line);
+            close(fd);
+            sb_free(&pushback);
+            sb_free(&srv_error);
+            if (err_buf) sb_puts(err_buf, "http pool returned malformed response header");
+            return false;
+        }
+        http_status = (int)json_get_num(hv, "status", 0);
+        const char *loc = json_get_str(hv, "location", "");
+        if (loc && loc[0]) {
+            free(loc_url);
+            loc_url = pi_strdup(loc);
+        }
+        const char *errs = json_get_str(hv, "error", "");
+        if (errs && errs[0]) sb_puts(&srv_error, errs);
+        srv_truncated = json_get_bool(hv, "truncated", false);
+        json_free(hv);
+    }
+    sb_free(&line);
+
+    if (out_status) *out_status = http_status;
+    if (srv_truncated && truncated_out) *truncated_out = true;
+
+    if (srv_error.len > 0) {
+        if (err_buf) sb_putn(err_buf, srv_error.data, srv_error.len);
+        free(loc_url);
+        sb_free(&srv_error);
+        sb_free(&pushback);
+        close(fd);
+        return false;
+    }
+
+    bool is_redirect = (http_status == 301 || http_status == 302 || http_status == 303 ||
+                        http_status == 307 || http_status == 308);
+    if (!follow_redirects && is_redirect && redirect_url_out && loc_url) {
+        *redirect_url_out = loc_url;
+        loc_url = NULL;
+    }
+    free(loc_url);
+
+    /* Raw response body chunks until EOF -> SSE parser or resp_buf. */
+    SseState sse;
+    memset(&sse, 0, sizeof(sse));
+    sb_init(&sse.line);
+    sb_init(&sse.event);
+    sb_init(&sse.data);
+    sse.cb = sse_cb;
+    sse.userdata = userdata;
+
+    StrBuf raw_err;
+    sb_init(&raw_err);
+
+    bool hit_cap = false;
+    bool body_complete = false;
+    if (pushback.len > 0) {
+        emit_body_slice(pushback.data, pushback.len, http_status, sse_mode, sse_cb, &sse, resp_buf, max_bytes, &hit_cap, truncated_out, &raw_err);
+        sb_reset(&pushback);
+    }
+    while (!hit_cap) {
+        ssize_t n = pool_recv(fd, tmp, sizeof(tmp), abort_flag, &aborted, &timed_out);
+        if (n == 0) {
+            body_complete = true;
+            break;
+        }
+        if (n < 0) break;
+        emit_body_slice(tmp, (size_t)n, http_status, sse_mode, sse_cb, &sse, resp_buf, max_bytes, &hit_cap, truncated_out, &raw_err);
+    }
+
+    sb_free(&pushback);
+    close(fd);
+
+    if (sse_mode && sse_cb && http_status >= 200 && http_status < 300) {
+        if (sse.line.len > 0) {
+            sb_putc(&sse.line, '\0');
+            sse_handle_line(&sse, sse.line.data);
+        }
+        sse_flush_event(&sse);
+    }
+
+    if (timed_out && out_status) *out_status = 408;
+    bool redirect_passthrough = !follow_redirects && is_redirect &&
+                                redirect_url_out && *redirect_url_out != NULL;
+    bool ok = !aborted && !timed_out && (body_complete || hit_cap) && (
+        (http_status >= 200 && http_status < 300) || redirect_passthrough
+    );
+    if (!ok && err_buf) {
+        if (aborted) {
+            sb_puts(err_buf, "request aborted");
+        } else if (timed_out) {
+            sb_puts(err_buf, "HTTP idle timeout");
+        } else if (http_status >= 400) {
+            sb_printf(err_buf, "HTTP %d", http_status);
+            if (raw_err.len > 0) {
+                sb_puts(err_buf, ": ");
+                sb_putn(err_buf, raw_err.data, raw_err.len);
+            }
+        } else if (!body_complete) {
+            sb_puts(err_buf, "http pool closed connection before complete response");
+        } else {
+            sb_printf(err_buf, "HTTP request failed (HTTP %d)", http_status);
+        }
+    }
+
+    sb_free(&sse.line);
+    sb_free(&sse.event);
+    sb_free(&sse.data);
+    sb_free(&raw_err);
+    sb_free(&srv_error);
+    return ok;
+}
+
+/* ---------- pi-http-pool lazy auto-start ---------- */
+
+static bool g_pool_tried = false;
+static pid_t g_pool_pid = -1;
+static pid_t g_pool_owner_pid = -1;
+static char g_pool_sock_path[128] = {0};
+
+static void pool_atexit_cleanup(void) {
+    if (g_pool_owner_pid != getpid()) return;
+    if (g_pool_pid > 0) {
+        kill(g_pool_pid, SIGTERM);
+        for (int i = 0; i < 20; i++) {
+            int wst = 0;
+            pid_t r = waitpid(g_pool_pid, &wst, WNOHANG);
+            if (r == g_pool_pid || r < 0) {
+                g_pool_pid = -1;
+                break;
+            }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        if (g_pool_pid > 0) {
+            kill(g_pool_pid, SIGKILL);
+            int wst = 0;
+            waitpid(g_pool_pid, &wst, 0);
+            g_pool_pid = -1;
+        }
+    }
+    if (g_pool_sock_path[0]) {
+        unlink(g_pool_sock_path);
+        g_pool_sock_path[0] = '\0';
+    }
+}
+
+/* Directory containing the running executable, or "" when unknown. */
+static void pool_exe_dir(char *out, size_t cap) {
+    out[0] = '\0';
+#ifdef __APPLE__
+    uint32_t sz = (uint32_t)cap;
+    if (_NSGetExecutablePath(out, &sz) == 0) {
+        char *slash = strrchr(out, '/');
+        if (slash) {
+            *slash = '\0';
+            return;
+        }
+    }
+    out[0] = '\0';
+#else
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n > 0 && (size_t)n < cap) {
+        out[n] = '\0';
+        char *slash = strrchr(out, '/');
+        if (slash) {
+            *slash = '\0';
+            return;
+        }
+    }
+    out[0] = '\0';
+#endif
+}
+
+/* Locate the pi-http-pool binary: next to this executable, then on PATH. */
+static bool pool_find_binary(char *out, size_t cap) {
+    char dir[1024];
+    pool_exe_dir(dir, sizeof(dir));
+    if (dir[0]) {
+        snprintf(out, cap, "%s/pi-http-pool", dir);
+        if (access(out, X_OK) == 0) return true;
+    }
+    const char *path = getenv("PATH");
+    if (path && path[0]) {
+        const char *p = path;
+        while (*p) {
+            const char *colon = strchr(p, ':');
+            size_t len = colon ? (size_t)(colon - p) : strlen(p);
+            if (len > 0 && len + 32 < cap) {
+                memcpy(out, p, len);
+                out[len] = '\0';
+                strcat(out, "/pi-http-pool");
+                if (access(out, X_OK) == 0) return true;
+            }
+            if (!colon) break;
+            p = colon + 1;
+        }
+    }
+    out[0] = '\0';
+    return false;
+}
+
+/* Returns the pool socket path to use, or NULL when pooling is unavailable. */
+static const char *ensure_http_pool_sock(void) {
+    const char *env_sock = getenv("PI_HTTP_POOL_SOCK");
+    if (env_sock && env_sock[0]) return env_sock;
+    const char *disabled = getenv("PI_HTTP_POOL");
+    if (disabled && strcmp(disabled, "0") == 0) return NULL;
+    if (g_pool_tried) return g_pool_sock_path[0] ? g_pool_sock_path : NULL;
+    g_pool_tried = true;
+
+    char bin[1200];
+    if (!pool_find_binary(bin, sizeof(bin))) return NULL;
+
+    static unsigned pool_seq = 0;
+    char sock_path[sizeof(g_pool_sock_path)];
+    snprintf(sock_path, sizeof(sock_path), "/tmp/pi_hpool_%ld_%u.sock", (long)getpid(), pool_seq++);
+
+    char pid_arg[32];
+    snprintf(pid_arg, sizeof(pid_arg), "%ld", (long)getpid());
+
+    pid_t pid = fork();
+    if (pid < 0) return NULL;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        char *argv[8];
+        int argc = 0;
+        argv[argc++] = bin;
+        argv[argc++] = (char *)"--socket";
+        argv[argc++] = sock_path;
+        argv[argc++] = (char *)"--parent-pid";
+        argv[argc++] = pid_arg;
+        argv[argc++] = (char *)"--idle-timeout";
+        argv[argc++] = (char *)"180";
+        argv[argc] = NULL;
+        execv(bin, argv);
+        _exit(127);
+    }
+
+    bool ready = false;
+    for (int i = 0; i < 50; i++) {
+        int fd = pool_connect(sock_path);
+        if (fd >= 0) {
+            close(fd);
+            ready = true;
+            break;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    if (!ready) {
+        kill(pid, SIGTERM);
+        int wst = 0;
+        waitpid(pid, &wst, 0);
+        unlink(sock_path);
+        return NULL;
+    }
+
+    g_pool_owner_pid = getpid();
+    g_pool_pid = pid;
+    snprintf(g_pool_sock_path, sizeof(g_pool_sock_path), "%s", sock_path);
+    setenv("PI_HTTP_POOL_SOCK", g_pool_sock_path, 1);
+    atexit(pool_atexit_cleanup);
+    return g_pool_sock_path;
+}
+#endif /* !PI_USE_LIBCURL */
+
+#ifdef PI_USE_LIBCURL
+/* ---------- Optional in-process libcurl persistent easy/multi transport ---------- */
+
+static CURLM *g_libcurl_multi = NULL;
+static bool g_libcurl_atexit_registered = false;
+
+static void libcurl_atexit_cleanup(void) {
+    if (g_libcurl_multi) {
+        curl_multi_cleanup(g_libcurl_multi);
+        g_libcurl_multi = NULL;
+    }
+    curl_global_cleanup();
+}
+
+typedef struct LibcurlCtx {
+    bool sse_mode;
+    HttpSseCallback sse_cb;
+    SseState *sse;
+    StrBuf *resp_buf;
+    StrBuf *raw_err;
+    size_t max_bytes;
+    bool hit_cap;
+    bool *truncated_out;
+    int http_status;
+    char *redirect_url;
+    bool follow_redirects;
+} LibcurlCtx;
+
+static size_t libcurl_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
+    LibcurlCtx *c = (LibcurlCtx *)ud;
+    size_t n = size * nmemb;
+    if (n == 0) return 0;
+    emit_body_slice(ptr, n, c->http_status, c->sse_mode, c->sse_cb, c->sse, c->resp_buf,
+                    c->max_bytes, &c->hit_cap, c->truncated_out, c->raw_err);
+    if (c->hit_cap) return 0; /* abort transfer: max_bytes reached */
+    return n;
+}
+
+static size_t libcurl_header_cb(char *buffer, size_t size, size_t nitems, void *ud) {
+    LibcurlCtx *c = (LibcurlCtx *)ud;
+    size_t n = size * nitems;
+    if (n >= 5 && ascii_strncasecmp(buffer, "HTTP/", 5) == 0) {
+        char *sp = (char *)memchr(buffer, ' ', n);
+        if (sp) c->http_status = atoi(sp + 1);
+    } else if (n >= 9 && ascii_strncasecmp(buffer, "Location:", 9) == 0) {
+        char *v = buffer + 9;
+        size_t rem = n - 9;
+        while (rem > 0 && (*v == ' ' || *v == '\t')) { v++; rem--; }
+        while (rem > 0 && (v[rem - 1] == '\r' || v[rem - 1] == '\n' || v[rem - 1] == ' ')) rem--;
+        if (rem > 0 && !c->follow_redirects) {
+            free(c->redirect_url);
+            c->redirect_url = pi_strndup(v, rem);
+        }
+    }
+    return n;
+}
+
+static bool run_libcurl_request(
+    const char *method,
+    const char *url,
+    const char **headers,
+    const char *body,
+    bool sse_mode,
+    HttpSseCallback sse_cb,
+    StrBuf *resp_buf,
+    void *userdata,
+    size_t max_bytes,
+    bool follow_redirects,
+    char **redirect_url_out,
+    bool *truncated_out,
+    volatile sig_atomic_t *abort_flag,
+    int *out_status,
+    StrBuf *err_buf
+) {
+    (void)userdata;
+    if (out_status) *out_status = 0;
+    if (redirect_url_out) *redirect_url_out = NULL;
+    if (truncated_out) *truncated_out = false;
+
+    if (!g_libcurl_atexit_registered) {
+        g_libcurl_atexit_registered = true;
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        atexit(libcurl_atexit_cleanup);
+    }
+    if (!g_libcurl_multi) g_libcurl_multi = curl_multi_init();
+    if (!g_libcurl_multi) {
+        if (err_buf) sb_puts(err_buf, "curl_multi_init failed");
+        return false;
+    }
+
+    SseState sse;
+    memset(&sse, 0, sizeof(sse));
+    sb_init(&sse.line);
+    sb_init(&sse.event);
+    sb_init(&sse.data);
+    sse.cb = sse_cb;
+    sse.userdata = userdata;
+
+    StrBuf raw_err;
+    sb_init(&raw_err);
+
+    LibcurlCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.sse_mode = sse_mode;
+    ctx.sse_cb = sse_cb;
+    ctx.sse = &sse;
+    ctx.resp_buf = resp_buf;
+    ctx.raw_err = &raw_err;
+    ctx.max_bytes = max_bytes;
+    ctx.truncated_out = truncated_out;
+    ctx.follow_redirects = follow_redirects;
+
+    CURL *eh = curl_easy_init();
+    if (!eh) {
+        sb_free(&sse.line); sb_free(&sse.event); sb_free(&sse.data); sb_free(&raw_err);
+        if (err_buf) sb_puts(err_buf, "curl_easy_init failed");
+        return false;
+    }
+
+    struct curl_slist *hdr_list = NULL;
+    if (headers) {
+        for (int i = 0; headers[i]; i++) {
+            hdr_list = curl_slist_append(hdr_list, headers[i]);
+        }
+    }
+    /* Suppress curl's automatic "Expect: 100-continue" (same as run_curl_request). */
+    hdr_list = curl_slist_append(hdr_list, "Expect:");
+
+    curl_easy_setopt(eh, CURLOPT_URL, url ? url : "");
+    curl_easy_setopt(eh, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(eh, CURLOPT_FOLLOWLOCATION, follow_redirects ? 1L : 0L);
+    curl_easy_setopt(eh, CURLOPT_HTTPHEADER, hdr_list);
+    curl_easy_setopt(eh, CURLOPT_WRITEFUNCTION, libcurl_write_cb);
+    curl_easy_setopt(eh, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(eh, CURLOPT_HEADERFUNCTION, libcurl_header_cb);
+    curl_easy_setopt(eh, CURLOPT_HEADERDATA, &ctx);
+#ifdef CURL_HTTP_VERSION_2TLS
+    curl_easy_setopt(eh, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
+#endif
+    if (sse_mode) curl_easy_setopt(eh, CURLOPT_BUFFERSIZE, 16384L);
+    const char *eff_method = (method && method[0]) ? method : "POST";
+    if (strcmp(eff_method, "GET") == 0) {
+        curl_easy_setopt(eh, CURLOPT_HTTPGET, 1L);
+    } else if (strcmp(eff_method, "HEAD") == 0) {
+        curl_easy_setopt(eh, CURLOPT_NOBODY, 1L);
+    } else {
+        curl_easy_setopt(eh, CURLOPT_CUSTOMREQUEST, eff_method);
+        curl_easy_setopt(eh, CURLOPT_POSTFIELDS, body ? body : "");
+        curl_easy_setopt(eh, CURLOPT_POSTFIELDSIZE, (long)(body ? strlen(body) : 0));
+    }
+
+    curl_multi_add_handle(g_libcurl_multi, eh);
+
+    CURLcode last_res = CURLE_OK;
+    bool aborted = false;
+    bool timed_out = false;
+    int64_t idle_ms = http_idle_timeout_ms();
+    int64_t last_io = pi_now_ms();
+
+    for (;;) {
+        if (abort_flag && *abort_flag) {
+            aborted = true;
+            break;
+        }
+        if (pi_now_ms() - last_io >= idle_ms) {
+            timed_out = true;
+            break;
+        }
+        int still_running = 0;
+        CURLMcode mc = curl_multi_perform(g_libcurl_multi, &still_running);
+        if (mc != CURLM_E_OK) {
+            last_res = CURLE_FAILED_INIT;
+            break;
+        }
+        int msgs_left = 0;
+        CURLMsg *m;
+        bool done = false;
+        while ((m = curl_multi_info_read(g_libcurl_multi, &msgs_left))) {
+            if (m->msg == CURLMSG_DONE) {
+                last_res = m->data.result;
+                done = true;
+                break;
+            }
+        }
+        if (done || still_running == 0) break;
+        if (ctx.hit_cap) break;
+#ifdef CURLM_VERSION_NUM
+        curl_multi_poll(g_libcurl_multi, NULL, 0, 100, NULL);
+#else
+        struct timespec pts = { .tv_sec = 0, .tv_nsec = 100 * 1000 * 1000 };
+        nanosleep(&pts, NULL);
+#endif
+        pi_fire_poll_tick();
+        if (ctx.http_status >= 200 && ctx.http_status < 300) last_io = pi_now_ms();
+    }
+
+    curl_multi_remove_handle(g_libcurl_multi, eh);
+    curl_easy_cleanup(eh);
+    curl_slist_free_all(hdr_list);
+
+    if (sse_mode && sse_cb && ctx.http_status >= 200 && ctx.http_status < 300) {
+        if (sse.line.len > 0) {
+            sb_putc(&sse.line, '\0');
+            sse_handle_line(&sse, sse.line.data);
+        }
+        sse_flush_event(&sse);
+    }
+
+    int http_status = ctx.http_status;
+    if (out_status) *out_status = http_status;
+    bool is_redirect = (http_status == 301 || http_status == 302 || http_status == 303 ||
+                        http_status == 307 || http_status == 308);
+    if (!follow_redirects && is_redirect && redirect_url_out && ctx.redirect_url) {
+        *redirect_url_out = ctx.redirect_url;
+        ctx.redirect_url = NULL;
+    }
+    free(ctx.redirect_url);
+
+    bool ok = !aborted && !timed_out && (
+        (last_res == CURLE_OK && http_status >= 200 && http_status < 300) ||
+        (ctx.hit_cap && http_status >= 200 && http_status < 300) ||
+        (!follow_redirects && last_res == CURLE_OK && is_redirect)
+    );
+    if (!ok && err_buf) {
+        if (aborted) sb_puts(err_buf, "request aborted");
+        else if (timed_out) { if (out_status) *out_status = 408; sb_puts(err_buf, "HTTP idle timeout"); }
+        else if (http_status >= 400) {
+            sb_printf(err_buf, "HTTP %d", http_status);
+            if (raw_err.len > 0) {
+                sb_puts(err_buf, ": ");
+                sb_putn(err_buf, raw_err.data, raw_err.len > 600 ? 600 : raw_err.len);
+            }
+        } else {
+            sb_printf(err_buf, "curl error %d: %s", (int)last_res, curl_easy_strerror(last_res));
+        }
+    }
+
+    sb_free(&sse.line);
+    sb_free(&sse.event);
+    sb_free(&sse.data);
+    sb_free(&raw_err);
+    return ok;
+}
+#endif /* PI_USE_LIBCURL */
 
 static bool run_native_http_request(
     const char *method,
@@ -1300,6 +2112,68 @@ static bool run_curl_request(
     return ok;
 }
 
+/* Central request router.
+ *  - http:// URLs keep the native keep-alive pool untouched unless PI_HTTP_POOL_ALL=1.
+ *  - https:// URLs (or everything when PI_HTTP_POOL_ALL=1) go through:
+ *      PI_USE_LIBCURL (if compiled in) -> unix pool -> curl fallback (only when the
+ *      pool socket is unavailable or connect() failed before anything was sent). */
+static bool http_request_route(
+    const char *method,
+    const char *url,
+    const char **headers,
+    const char *body,
+    bool sse_mode,
+    HttpSseCallback sse_cb,
+    StrBuf *resp_buf,
+    void *userdata,
+    size_t max_bytes,
+    bool follow_redirects,
+    char **redirect_url_out,
+    bool *truncated_out,
+    volatile sig_atomic_t *abort_flag,
+    int *out_status,
+    StrBuf *err_buf
+) {
+    bool is_plain_http = url && ascii_strncasecmp(url, "http://", 7) == 0;
+    const char *pool_all_env = getenv("PI_HTTP_POOL_ALL");
+    bool pool_all = (pool_all_env && strcmp(pool_all_env, "1") == 0);
+
+    if (is_plain_http && !pool_all) {
+        return run_native_http_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, userdata, max_bytes, follow_redirects, redirect_url_out, truncated_out, abort_flag, out_status, err_buf);
+    }
+
+    if (abort_flag && *abort_flag) {
+        if (out_status) *out_status = 0;
+        if (redirect_url_out) *redirect_url_out = NULL;
+        if (truncated_out) *truncated_out = false;
+        if (err_buf) sb_puts(err_buf, "request aborted");
+        return false;
+    }
+
+#ifdef PI_USE_LIBCURL
+    return run_libcurl_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, userdata, max_bytes, follow_redirects, redirect_url_out, truncated_out, abort_flag, out_status, err_buf);
+#else
+    const char *sock_path = ensure_http_pool_sock();
+    if (sock_path) {
+        bool conn_failed = false;
+        StrBuf pool_err;
+        sb_init(&pool_err);
+        bool ok = run_unix_pool_request(sock_path, method, url, headers, body, sse_mode, sse_cb, resp_buf, userdata, max_bytes, follow_redirects, redirect_url_out, truncated_out, abort_flag, out_status, &pool_err, &conn_failed);
+        if (!conn_failed) {
+            if (!ok && err_buf && pool_err.len > 0) sb_putn(err_buf, pool_err.data, pool_err.len);
+            sb_free(&pool_err);
+            return ok;
+        }
+        /* Pool socket unreachable before anything was sent: fall through to curl. */
+        sb_free(&pool_err);
+        if (out_status) *out_status = 0;
+        if (redirect_url_out) *redirect_url_out = NULL;
+        if (truncated_out) *truncated_out = false;
+    }
+    return run_curl_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, userdata, max_bytes, follow_redirects, redirect_url_out, truncated_out, abort_flag, out_status, err_buf);
+#endif
+}
+
 bool http_post_sse(
     const char *url,
     const char **headers,
@@ -1310,10 +2184,7 @@ bool http_post_sse(
     int *out_status,
     StrBuf *err_buf
 ) {
-    if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
-        return run_native_http_request("POST", url, headers, body, true, sse_cb, NULL, userdata, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
-    }
-    return run_curl_request("POST", url, headers, body, true, sse_cb, NULL, userdata, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
+    return http_request_route("POST", url, headers, body, true, sse_cb, NULL, userdata, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
 }
 
 bool http_post_json(
@@ -1325,10 +2196,7 @@ bool http_post_json(
     int *out_status,
     StrBuf *err_buf
 ) {
-    if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
-        return run_native_http_request("POST", url, headers, body, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
-    }
-    return run_curl_request("POST", url, headers, body, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
+    return http_request_route("POST", url, headers, body, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
 }
 
 bool http_post_form(
@@ -1340,10 +2208,7 @@ bool http_post_form(
     int *out_status,
     StrBuf *err_buf
 ) {
-    if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
-        return run_native_http_request("POST", url, headers, form_body, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
-    }
-    return run_curl_request("POST", url, headers, form_body, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
+    return http_request_route("POST", url, headers, form_body, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
 }
 
 bool http_get_json(
@@ -1354,10 +2219,7 @@ bool http_get_json(
     int *out_status,
     StrBuf *err_buf
 ) {
-    if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
-        return run_native_http_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
-    }
-    return run_curl_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
+    return http_request_route("GET", url, headers, NULL, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
 }
 
 bool http_get_bounded(
@@ -1372,8 +2234,5 @@ bool http_get_bounded(
     int *out_status,
     StrBuf *err_buf
 ) {
-    if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
-        return run_native_http_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, max_bytes, follow_redirects, redirect_url_out, truncated_out, abort_flag, out_status, err_buf);
-    }
-    return run_curl_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, max_bytes, follow_redirects, redirect_url_out, truncated_out, abort_flag, out_status, err_buf);
+    return http_request_route("GET", url, headers, NULL, false, NULL, resp_buf, NULL, max_bytes, follow_redirects, redirect_url_out, truncated_out, abort_flag, out_status, err_buf);
 }

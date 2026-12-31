@@ -14,16 +14,27 @@
 #include <unistd.h>
 
 #define PI_MAX_SUBAGENT_DEPTH 3
-#define PI_MAX_PARALLEL_SUBAGENTS 128
+#define PI_MAX_PARALLEL_SUBAGENTS 512
 #define PI_DEFAULT_CONCURRENT_SUBAGENTS 8
-#define PI_MAX_CONCURRENT_SUBAGENTS 64
+#define PI_MAX_CONCURRENT_SUBAGENTS 128
 #define PI_SUBAGENT_DEFAULT_TIMEOUT_MS 300000
 #define PI_SUBAGENT_CAP_MAX (512 * 1024)
 #define PI_SUBAGENT_BATCH_CAP_DEFAULT 4096
 /* Auto-scaled inline cap for large batches: total inline budget split across workers. */
 #define PI_SUBAGENT_BATCH_TOTAL_CAP 65536
 #define PI_SUBAGENT_BATCH_PER_MIN 512
+#define PI_SUBAGENT_BATCH_PER_MIN_LARGE 256
+#define PI_SUBAGENT_BATCH_LARGE_N 128
 #define PI_SUBAGENT_BATCH_PER_MAX 4096
+/* 2-layer map-reduce: squad size bounds for map_reduce topology. */
+#define PI_MAPREDUCE_SQUAD_MIN 2
+#define PI_MAPREDUCE_SQUAD_MAX 64
+#define PI_MAPREDUCE_SQUAD_DEFAULT 16
+#define PI_MAPREDUCE_DEFAULT_REDUCE_PROMPT \
+    "You are a squad lead. You are given summaries (and spill paths to full raw " \
+    "outputs) from a group of worker subagents. Synthesize them into one crisp, " \
+    "deduplicated report: keep concrete findings, file paths, errors, and open " \
+    "questions. Do not call tools unless you must read a spill file."
 /* Tool profile used when a task declares write_paths but no explicit tools. */
 #define PI_WRITE_SCOPE_DEFAULT_TOOLS "read,edit,write,grep,find,ls"
 
@@ -126,6 +137,57 @@ static char *spill_and_truncate(const char *text, size_t per_cap, size_t idx, co
         sb_printf(&out, "\n[truncated; full output (%zu bytes) could not be saved]", total);
     }
     return sb_take(&out);
+}
+
+/* Effective squad size for 2-layer map-reduce: explicit squad_size wins (clamped
+ * 2..64), else topology == "map_reduce" defaults to 16, else 0 (flat batch). */
+static size_t resolve_eff_squad_size(const JsonVal *args) {
+    int sq = (int)json_get_num(args, "squad_size", 0);
+    if (sq > 0) {
+        if (sq < PI_MAPREDUCE_SQUAD_MIN) sq = PI_MAPREDUCE_SQUAD_MIN;
+        if (sq > PI_MAPREDUCE_SQUAD_MAX) sq = PI_MAPREDUCE_SQUAD_MAX;
+        return (size_t)sq;
+    }
+    const char *topo = json_get_str(args, "topology", NULL);
+    if (topo && pi_strcasecmp(topo, "map_reduce") == 0) return PI_MAPREDUCE_SQUAD_DEFAULT;
+    return 0;
+}
+
+/* Build the reduce prompt for squad lead `squad_idx` covering worker indices
+ * [start, start + count). Includes worker summaries, ok/err flags, and the
+ * spill path for each worker's full raw output when it was written. */
+static char *build_squad_lead_task(
+    const char *reduce_prompt,
+    size_t squad_idx,
+    size_t squad_count,
+    size_t start,
+    size_t count,
+    size_t n,
+    char **roles,
+    char **results,
+    bool *oks,
+    char *spill_dir
+) {
+    StrBuf sb;
+    sb_init(&sb);
+    sb_printf(&sb, "[squad lead #%zu/%zu] workers #%zu..#%zu of %zu\n",
+        squad_idx + 1, squad_count, start + 1, start + count, n);
+    sb_puts(&sb, reduce_prompt && reduce_prompt[0] ? reduce_prompt : PI_MAPREDUCE_DEFAULT_REDUCE_PROMPT);
+    sb_puts(&sb, "\n\n");
+    for (size_t k = 0; k < count; k++) {
+        size_t i = start + k;
+        const char *role = (roles && roles[i] && roles[i][0]) ? roles[i] : "worker";
+        sb_printf(&sb, "=== worker #%zu (%s) [%s] ===\n",
+            i + 1, role, (oks && oks[i]) ? "ok" : "err");
+        sb_puts(&sb, (results && results[i]) ? results[i] : "(no output)");
+        if (spill_dir && spill_dir[0]) {
+            char safe_role[64];
+            sanitize_role_component(role, safe_role, sizeof(safe_role));
+            sb_printf(&sb, "\n[full raw output: %s/%zu_%.40s.txt]", spill_dir, i + 1, safe_role);
+        }
+        sb_puts(&sb, "\n\n");
+    }
+    return sb_take(&sb);
 }
 
 static size_t resolve_subagent_concurrency(const JsonVal *args) {
@@ -468,6 +530,211 @@ static void close_inherited_parent_fds(PiAgent *parent) {
     }
 }
 
+/* Wire frame sent from a forked squad-lead child back to the parent. */
+#define PI_REDUCE_WIRE_CAP (256 * 1024)
+
+/* Run K squad-lead reducer subagents in parallel (up to max_conc) using the same
+ * fork/poll machinery as the leaf pool. Falls back to in-process sequential
+ * execution when approval gating is active. Fills squad_results[0..k-1] with
+ * heap strings and returns the number of successful squads. */
+static size_t run_squad_leads(
+    PiAgent *parent,
+    size_t k,
+    size_t max_conc,
+    char **squad_tasks,
+    const char *reduce_provider,
+    const char *reduce_model,
+    const char *thinking_opt,
+    char **squad_results,
+    bool *squad_oks
+) {
+    size_t ok_squads = 0;
+    for (size_t i = 0; i < k; i++) {
+        squad_results[i] = NULL;
+        squad_oks[i] = false;
+    }
+    if (k == 0) return 0;
+
+    if (parent->require_approve) {
+        for (size_t i = 0; i < k; i++) {
+            if (parent_aborted(parent)) {
+                squad_results[i] = pi_strdup("[aborted]");
+                continue;
+            }
+            bool serr = false;
+            squad_results[i] = run_single_subagent(
+                parent, squad_tasks[i], "squad_lead", reduce_provider, reduce_model,
+                thinking_opt, "readonly", 2, NULL, &serr);
+            squad_oks[i] = !serr;
+            if (squad_oks[i]) ok_squads++;
+        }
+        return ok_squads;
+    }
+
+    SubProc *procs = (SubProc *)calloc(max_conc > 0 ? max_conc : 1, sizeof(SubProc));
+    struct pollfd *pfds = (struct pollfd *)calloc(max_conc > 0 ? max_conc : 1, sizeof(struct pollfd));
+    if (!procs || !pfds) {
+        free(procs);
+        free(pfds);
+        for (size_t i = 0; i < k; i++) {
+            squad_results[i] = pi_strdup("subagent squad-lead allocation failed");
+        }
+        return 0;
+    }
+
+    size_t active = 0;
+    size_t next = 0;
+    size_t cur_limit = max_conc > 0 ? max_conc : 1;
+    char buf[4096];
+
+    while (next < k || active > 0) {
+        while (next < k && active < cur_limit) {
+            if (parent_aborted(parent)) {
+                size_t i = next++;
+                squad_results[i] = pi_strdup("[aborted]");
+                continue;
+            }
+            size_t i = next++;
+            int fds[2];
+            if (pipe(fds) != 0) {
+                squad_results[i] = pi_strdup("pipe() failed");
+                continue;
+            }
+            fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+            fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+            pid_t pid = fork();
+            if (pid < 0) {
+                close(fds[0]); close(fds[1]);
+                squad_results[i] = pi_strdup("fork() failed");
+                continue;
+            }
+            if (pid == 0) {
+                setpgid(0, 0);
+                close(fds[0]);
+                int devnull = open("/dev/null", O_RDWR);
+                if (devnull >= 0) {
+                    dup2(devnull, STDIN_FILENO);
+                    dup2(devnull, STDOUT_FILENO);
+                    dup2(devnull, STDERR_FILENO);
+                    if (devnull > STDERR_FILENO) close(devnull);
+                }
+                pi_set_poll_tick(NULL, NULL);
+                close_inherited_parent_fds(parent);
+
+                bool serr = false;
+                PiSubagentStats cst;
+                memset(&cst, 0, sizeof(cst));
+                char *sr = run_single_subagent(
+                    parent, squad_tasks[i], "squad_lead", reduce_provider, reduce_model,
+                    thinking_opt, "readonly", 2, &cst, &serr);
+                unsigned char status_byte = serr ? 1 : 0;
+                ssize_t w0 = write(fds[1], &status_byte, 1);
+                (void)w0;
+                ssize_t w1 = write(fds[1], &cst, sizeof(cst));
+                (void)w1;
+                size_t slen = sr ? strlen(sr) : 0;
+                if (slen > PI_REDUCE_WIRE_CAP) slen = PI_REDUCE_WIRE_CAP;
+                size_t off = 0;
+                while (off < slen) {
+                    ssize_t w = write(fds[1], sr + off, slen - off);
+                    if (w <= 0) break;
+                    off += (size_t)w;
+                }
+                free(sr);
+                close(fds[1]);
+                _exit(0);
+            }
+            (void)setpgid(pid, pid);
+            close(fds[1]);
+            fcntl(fds[0], F_SETFL, O_NONBLOCK);
+            memset(&procs[active], 0, sizeof(procs[active]));
+            procs[active].idx = i;
+            procs[active].pid = pid;
+            procs[active].fd = fds[0];
+            procs[active].t0 = pi_now_ms();
+            procs[active].deadline = procs[active].t0 + PI_SUBAGENT_DEFAULT_TIMEOUT_MS;
+            sb_init(&procs[active].cap);
+            active++;
+        }
+        if (active == 0) continue;
+
+        for (size_t i = 0; i < active; i++) {
+            pfds[i].fd = procs[i].fd;
+            pfds[i].events = POLLIN;
+            pfds[i].revents = 0;
+        }
+        int pr = poll(pfds, (nfds_t)active, 50);
+        pi_fire_poll_tick();
+        if (pr < 0 && errno == EINTR) continue;
+        int64_t now = pi_now_ms();
+        bool abort_now = parent_aborted(parent);
+
+        size_t i = 0;
+        while (i < active) {
+            bool done = false;
+            if (abort_now) {
+                procs[i].aborted = true;
+                done = true;
+            } else if (now >= procs[i].deadline) {
+                procs[i].timed_out = true;
+                done = true;
+            } else if (pr > 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+                ssize_t r;
+                size_t hdr_sz = 1 + sizeof(PiSubagentStats);
+                while ((r = read(procs[i].fd, buf, sizeof(buf))) > 0) {
+                    if (procs[i].cap.len < PI_REDUCE_WIRE_CAP + hdr_sz) {
+                        size_t room = (PI_REDUCE_WIRE_CAP + hdr_sz) - procs[i].cap.len;
+                        size_t take = (size_t)r < room ? (size_t)r : room;
+                        sb_putn(&procs[i].cap, buf, take);
+                        if ((size_t)r > take) procs[i].truncated = true;
+                    } else {
+                        procs[i].truncated = true;
+                    }
+                }
+                if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) done = true;
+            }
+            if (done) {
+                close(procs[i].fd);
+                if (procs[i].aborted || procs[i].timed_out) {
+                    kill_and_reap_subproc(procs[i].pid);
+                } else {
+                    int wst = 0;
+                    waitpid(procs[i].pid, &wst, 0);
+                }
+                size_t idx = procs[i].idx;
+                if (procs[i].aborted) {
+                    squad_results[idx] = pi_strdup("[aborted]");
+                    squad_oks[idx] = false;
+                } else if (procs[i].timed_out) {
+                    squad_results[idx] = pi_strdup("[timed out]");
+                    squad_oks[idx] = false;
+                } else if (procs[i].cap.len >= 1 + sizeof(PiSubagentStats)) {
+                    size_t hdr_sz = 1 + sizeof(PiSubagentStats);
+                    squad_oks[idx] = (procs[i].cap.data[0] == 0);
+                    StrBuf out;
+                    sb_init(&out);
+                    sb_putn(&out, procs[i].cap.data + hdr_sz, procs[i].cap.len - hdr_sz);
+                    if (procs[i].truncated) sb_puts(&out, "\n[output truncated]");
+                    squad_results[idx] = sb_take(&out);
+                } else {
+                    squad_results[idx] = pi_strdup("squad lead produced no output");
+                    squad_oks[idx] = false;
+                }
+                if (squad_oks[idx]) ok_squads++;
+                sb_free(&procs[i].cap);
+                active--;
+                if (i < active) procs[i] = procs[active];
+            } else {
+                i++;
+            }
+        }
+    }
+
+    free(procs);
+    free(pfds);
+    return ok_squads;
+}
+
 char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
     if (is_error) *is_error = false;
     if (!parent) {
@@ -496,17 +763,37 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         if (n > PI_MAX_PARALLEL_SUBAGENTS) n = PI_MAX_PARALLEL_SUBAGENTS;
         size_t max_conc = resolve_subagent_concurrency(args);
         int req_cap = (int)json_get_num(args, "max_output_chars", 0);
+        /* 2-layer map-reduce options (all optional; ignored unless effective). */
+        size_t eff_squad_size = resolve_eff_squad_size(args);
+        bool map_reduce = (eff_squad_size > 0 && n > eff_squad_size &&
+                           parent->depth + 2 <= PI_MAX_SUBAGENT_DEPTH);
+        char *reduce_prompt = NULL;
+        char *reduce_model = NULL;
+        char *reduce_provider = NULL;
+        if (map_reduce) {
+            const char *rp = json_get_str(args, "reduce_prompt", NULL);
+            const char *rm = json_get_str(args, "reduce_model", NULL);
+            const char *rpv = json_get_str(args, "reduce_provider", NULL);
+            if (rp && rp[0]) reduce_prompt = pi_strdup(rp);
+            if (rm && rm[0]) reduce_model = pi_strdup(rm);
+            if (rpv && rpv[0]) reduce_provider = pi_strdup(rpv);
+        }
         /* Auto-scale the inline cap for large batches: split a 64 KB inline budget
          * across workers, clamped to 512..4096 (64 workers -> 1024 chars each).
-         * The full worker output is spilled to a private /tmp/pi_sub_XXXXXX dir. */
+         * For very large batches (n > 128) the floor drops to 256 so 512 workers
+         * stay bounded under ~128 KB total inline. The full worker output is
+         * spilled to a private /tmp/pi_sub_XXXXXX dir. */
         size_t per_cap = 0;
         if (req_cap > 0) {
             per_cap = (size_t)req_cap;
             if (per_cap < 256) per_cap = 256;
             if (per_cap > PI_SUBAGENT_CAP_MAX) per_cap = PI_SUBAGENT_CAP_MAX;
         } else if (n > 8) {
+            size_t per_min = (n > PI_SUBAGENT_BATCH_LARGE_N)
+                ? PI_SUBAGENT_BATCH_PER_MIN_LARGE
+                : PI_SUBAGENT_BATCH_PER_MIN;
             per_cap = PI_SUBAGENT_BATCH_TOTAL_CAP / n;
-            if (per_cap < PI_SUBAGENT_BATCH_PER_MIN) per_cap = PI_SUBAGENT_BATCH_PER_MIN;
+            if (per_cap < per_min) per_cap = per_min;
             if (per_cap > PI_SUBAGENT_BATCH_PER_MAX) per_cap = PI_SUBAGENT_BATCH_PER_MAX;
         } else {
             per_cap = PI_SUBAGENT_CAP_MAX;
@@ -609,6 +896,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     free(tools_arr); free(write_paths); free(write_path_counts);
                     free(turns); free(timeouts); free(results); free(oks);
                     free(elapsed_arr); free(stats_arr);
+                    free(reduce_prompt); free(reduce_model); free(reduce_provider);
                     if (is_error) *is_error = true;
                     return sb_take(&msg);
                 }
@@ -669,216 +957,226 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                 emit_subagent_progress(parent, done_count, n, 0, ok_count, err_count, roles[i], oks[i], elapsed_arr[i], &stats_arr[i]);
             }
         } else {
-            SubProc procs[PI_MAX_CONCURRENT_SUBAGENTS];
-            size_t active = 0;
-            size_t next_to_launch = 0;
-            size_t cur_limit = max_conc;
-            size_t ok_streak = 0;
-            int64_t cooldown_until_ms = 0;
-            char buf[4096];
+            SubProc *procs = (SubProc *)calloc(max_conc, sizeof(SubProc));
+            struct pollfd *pfds = (struct pollfd *)calloc(max_conc, sizeof(struct pollfd));
+            if (!procs || !pfds) {
+                free(procs);
+                free(pfds);
+                for (size_t i = 0; i < n; i++) {
+                    results[i] = pi_strdup("subagent pool allocation failed");
+                }
+            } else {
+                size_t active = 0;
+                size_t next_to_launch = 0;
+                size_t cur_limit = max_conc;
+                size_t ok_streak = 0;
+                int64_t cooldown_until_ms = 0;
+                char buf[4096];
 
-            while (next_to_launch < n || active > 0) {
-                while (next_to_launch < n && active < cur_limit) {
-                    if (parent_aborted(parent)) {
+                while (next_to_launch < n || active > 0) {
+                    while (next_to_launch < n && active < cur_limit) {
+                        if (parent_aborted(parent)) {
+                            size_t i = next_to_launch++;
+                            oks[i] = false;
+                            results[i] = pi_strdup("[aborted]");
+                            done_count++; err_count++;
+                            emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0, NULL);
+                            continue;
+                        }
+                        if (pi_now_ms() < cooldown_until_ms) {
+                            if (active == 0) (void)poll(NULL, 0, 50);
+                            break;
+                        }
                         size_t i = next_to_launch++;
-                        oks[i] = false;
-                        results[i] = pi_strdup("[aborted]");
-                        done_count++; err_count++;
-                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0, NULL);
-                        continue;
-                    }
-                    if (pi_now_ms() < cooldown_until_ms) {
-                        if (active == 0) (void)poll(NULL, 0, 50);
-                        break;
-                    }
-                    size_t i = next_to_launch++;
-                    if (active > 0) (void)poll(NULL, 0, 15); /* light burst stagger */
-                    int fds[2];
-                    if (pipe(fds) != 0) {
-                        results[i] = pi_strdup("pipe() failed");
-                        done_count++; err_count++;
-                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0, NULL);
-                        continue;
-                    }
-                    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-                    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
-                    pid_t pid = fork();
-                    if (pid < 0) {
-                        close(fds[0]); close(fds[1]);
-                        results[i] = pi_strdup("fork() failed");
-                        done_count++; err_count++;
-                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0, NULL);
-                        continue;
-                    }
-                    if (pid == 0) {
-                        setpgid(0, 0);
-                        close(fds[0]);
-                        /* Detach stdio & parent daemon handles so child cannot corrupt RPC stdout or hold pipes open. */
-                        int devnull = open("/dev/null", O_RDWR);
-                        if (devnull >= 0) {
-                            dup2(devnull, STDIN_FILENO);
-                            dup2(devnull, STDOUT_FILENO);
-                            dup2(devnull, STDERR_FILENO);
-                            if (devnull > STDERR_FILENO) close(devnull);
+                        if (active > 0) (void)poll(NULL, 0, 15); /* light burst stagger */
+                        int fds[2];
+                        if (pipe(fds) != 0) {
+                            results[i] = pi_strdup("pipe() failed");
+                            done_count++; err_count++;
+                            emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0, NULL);
+                            continue;
                         }
-                        pi_set_poll_tick(NULL, NULL);
-                        close_inherited_parent_fds(parent);
-
-                        /* Apply per-task write_paths scope + default tool profile (no bash). */
-                        char *scope_env = build_write_scope_env(write_paths[i], write_path_counts[i]);
-                        if (scope_env) setenv("PI_WRITE_SCOPE", scope_env, 1);
-                        else unsetenv("PI_WRITE_SCOPE");
-                        const char *tools_for_task = tools_arr[i];
-                        if (write_paths[i] && (!tools_for_task || !tools_for_task[0])) {
-                            tools_for_task = PI_WRITE_SCOPE_DEFAULT_TOOLS;
+                        fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+                        fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+                        pid_t pid = fork();
+                        if (pid < 0) {
+                            close(fds[0]); close(fds[1]);
+                            results[i] = pi_strdup("fork() failed");
+                            done_count++; err_count++;
+                            emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0, NULL);
+                            continue;
                         }
-                        char *task_for_child = task_strs[i];
-                        StrBuf scoped_task;
-                        sb_init(&scoped_task);
-                        if (write_paths[i]) {
-                            sb_puts(&scoped_task, "[write_paths: ");
-                            for (size_t k = 0; k < write_path_counts[i]; k++) {
-                                if (k > 0) sb_puts(&scoped_task, ", ");
-                                sb_puts(&scoped_task, write_paths[i][k]);
+                        if (pid == 0) {
+                            setpgid(0, 0);
+                            close(fds[0]);
+                            /* Detach stdio & parent daemon handles so child cannot corrupt RPC stdout or hold pipes open. */
+                            int devnull = open("/dev/null", O_RDWR);
+                            if (devnull >= 0) {
+                                dup2(devnull, STDIN_FILENO);
+                                dup2(devnull, STDOUT_FILENO);
+                                dup2(devnull, STDERR_FILENO);
+                                if (devnull > STDERR_FILENO) close(devnull);
                             }
-                            sb_puts(&scoped_task, "]\n");
-                            sb_puts(&scoped_task, task_strs[i] ? task_strs[i] : "");
-                            task_for_child = scoped_task.data ? scoped_task.data : task_strs[i];
-                        }
+                            pi_set_poll_tick(NULL, NULL);
+                            close_inherited_parent_fds(parent);
 
-                        bool serr = false;
-                        PiSubagentStats cst;
-                        memset(&cst, 0, sizeof(cst));
-                        char *sr = run_single_subagent(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], &cst, &serr);
-                        sb_free(&scoped_task);
-                        free(scope_env);
-                        unsigned char status_byte = serr ? 1 : 0;
-                        ssize_t w0 = write(fds[1], &status_byte, 1);
-                        (void)w0;
-                        ssize_t w1 = write(fds[1], &cst, sizeof(cst));
-                        (void)w1;
-                        size_t slen = sr ? strlen(sr) : 0;
-                        if (slen > wire_cap) slen = wire_cap;
-                        size_t off = 0;
-                        while (off < slen) {
-                            ssize_t w = write(fds[1], sr + off, slen - off);
-                            if (w <= 0) break;
-                            off += (size_t)w;
+                            /* Apply per-task write_paths scope + default tool profile (no bash). */
+                            char *scope_env = build_write_scope_env(write_paths[i], write_path_counts[i]);
+                            if (scope_env) setenv("PI_WRITE_SCOPE", scope_env, 1);
+                            else unsetenv("PI_WRITE_SCOPE");
+                            const char *tools_for_task = tools_arr[i];
+                            if (write_paths[i] && (!tools_for_task || !tools_for_task[0])) {
+                                tools_for_task = PI_WRITE_SCOPE_DEFAULT_TOOLS;
+                            }
+                            char *task_for_child = task_strs[i];
+                            StrBuf scoped_task;
+                            sb_init(&scoped_task);
+                            if (write_paths[i]) {
+                                sb_puts(&scoped_task, "[write_paths: ");
+                                for (size_t k = 0; k < write_path_counts[i]; k++) {
+                                    if (k > 0) sb_puts(&scoped_task, ", ");
+                                    sb_puts(&scoped_task, write_paths[i][k]);
+                                }
+                                sb_puts(&scoped_task, "]\n");
+                                sb_puts(&scoped_task, task_strs[i] ? task_strs[i] : "");
+                                task_for_child = scoped_task.data ? scoped_task.data : task_strs[i];
+                            }
+
+                            bool serr = false;
+                            PiSubagentStats cst;
+                            memset(&cst, 0, sizeof(cst));
+                            char *sr = run_single_subagent(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], &cst, &serr);
+                            sb_free(&scoped_task);
+                            free(scope_env);
+                            unsigned char status_byte = serr ? 1 : 0;
+                            ssize_t w0 = write(fds[1], &status_byte, 1);
+                            (void)w0;
+                            ssize_t w1 = write(fds[1], &cst, sizeof(cst));
+                            (void)w1;
+                            size_t slen = sr ? strlen(sr) : 0;
+                            if (slen > wire_cap) slen = wire_cap;
+                            size_t off = 0;
+                            while (off < slen) {
+                                ssize_t w = write(fds[1], sr + off, slen - off);
+                                if (w <= 0) break;
+                                off += (size_t)w;
+                            }
+                            free(sr);
+                            close(fds[1]);
+                            _exit(0);
                         }
-                        free(sr);
+                        (void)setpgid(pid, pid);
                         close(fds[1]);
-                        _exit(0);
+                        fcntl(fds[0], F_SETFL, O_NONBLOCK);
+                        memset(&procs[active], 0, sizeof(procs[active]));
+                        procs[active].idx = i;
+                        procs[active].pid = pid;
+                        procs[active].fd = fds[0];
+                        procs[active].t0 = pi_now_ms();
+                        procs[active].deadline = procs[active].t0 + timeouts[i];
+                        sb_init(&procs[active].cap);
+                        active++;
                     }
-                    (void)setpgid(pid, pid);
-                    close(fds[1]);
-                    fcntl(fds[0], F_SETFL, O_NONBLOCK);
-                    memset(&procs[active], 0, sizeof(procs[active]));
-                    procs[active].idx = i;
-                    procs[active].pid = pid;
-                    procs[active].fd = fds[0];
-                    procs[active].t0 = pi_now_ms();
-                    procs[active].deadline = procs[active].t0 + timeouts[i];
-                    sb_init(&procs[active].cap);
-                    active++;
-                }
-                if (active == 0) continue;
+                    if (active == 0) continue;
 
-                struct pollfd pfds[PI_MAX_CONCURRENT_SUBAGENTS];
-                for (size_t i = 0; i < active; i++) {
-                    pfds[i].fd = procs[i].fd;
-                    pfds[i].events = POLLIN;
-                    pfds[i].revents = 0;
-                }
-                int pr = poll(pfds, (nfds_t)active, 50);
-                pi_fire_poll_tick();
-                if (pr < 0 && errno == EINTR) continue;
-                int64_t now = pi_now_ms();
-                bool abort_now = parent_aborted(parent);
-
-                size_t i = 0;
-                while (i < active) {
-                    bool done = false;
-                    if (abort_now) {
-                        procs[i].aborted = true;
-                        done = true;
-                    } else if (now >= procs[i].deadline) {
-                        procs[i].timed_out = true;
-                        done = true;
-                    } else if (pr > 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
-                        ssize_t r;
-                        size_t hdr_sz = 1 + sizeof(PiSubagentStats);
-                        while ((r = read(procs[i].fd, buf, sizeof(buf))) > 0) {
-                            if (procs[i].cap.len < wire_cap + hdr_sz) {
-                                size_t room = (wire_cap + hdr_sz) - procs[i].cap.len;
-                                size_t take = (size_t)r < room ? (size_t)r : room;
-                                sb_putn(&procs[i].cap, buf, take);
-                                if ((size_t)r > take) procs[i].truncated = true;
-                            } else {
-                                procs[i].truncated = true;
-                            }
-                        }
-                        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) done = true;
+                    for (size_t i = 0; i < active; i++) {
+                        pfds[i].fd = procs[i].fd;
+                        pfds[i].events = POLLIN;
+                        pfds[i].revents = 0;
                     }
-                    if (done) {
-                        close(procs[i].fd);
-                        if (procs[i].aborted || procs[i].timed_out) {
-                            kill_and_reap_subproc(procs[i].pid);
-                        } else {
-                            int wst = 0;
-                            waitpid(procs[i].pid, &wst, 0);
-                        }
-                        size_t idx = procs[i].idx;
-                        elapsed_arr[idx] = pi_now_ms() - procs[i].t0;
-                        if (procs[i].aborted) {
-                            oks[idx] = false;
-                            results[idx] = pi_strdup("[aborted]");
-                        } else if (procs[i].timed_out) {
-                            oks[idx] = false;
-                            results[idx] = pi_strdup("[timed out]");
-                        } else if (procs[i].cap.len >= 1 + sizeof(PiSubagentStats)) {
+                    int pr = poll(pfds, (nfds_t)active, 50);
+                    pi_fire_poll_tick();
+                    if (pr < 0 && errno == EINTR) continue;
+                    int64_t now = pi_now_ms();
+                    bool abort_now = parent_aborted(parent);
+
+                    size_t i = 0;
+                    while (i < active) {
+                        bool done = false;
+                        if (abort_now) {
+                            procs[i].aborted = true;
+                            done = true;
+                        } else if (now >= procs[i].deadline) {
+                            procs[i].timed_out = true;
+                            done = true;
+                        } else if (pr > 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+                            ssize_t r;
                             size_t hdr_sz = 1 + sizeof(PiSubagentStats);
-                            oks[idx] = (procs[i].cap.data[0] == 0);
-                            memcpy(&stats_arr[idx], procs[i].cap.data + 1, sizeof(PiSubagentStats));
-                            StrBuf out;
-                            sb_init(&out);
-                            sb_putn(&out, procs[i].cap.data + hdr_sz, procs[i].cap.len - hdr_sz);
-                            if (out.len > per_cap) {
-                                /* Spill the full worker output and truncate the inline copy. */
-                                char *spilled = spill_and_truncate(out.data ? out.data : "", per_cap, idx, roles[idx], spill_dir, sizeof(spill_dir));
-                                sb_free(&out);
-                                results[idx] = spilled;
+                            while ((r = read(procs[i].fd, buf, sizeof(buf))) > 0) {
+                                if (procs[i].cap.len < wire_cap + hdr_sz) {
+                                    size_t room = (wire_cap + hdr_sz) - procs[i].cap.len;
+                                    size_t take = (size_t)r < room ? (size_t)r : room;
+                                    sb_putn(&procs[i].cap, buf, take);
+                                    if ((size_t)r > take) procs[i].truncated = true;
+                                } else {
+                                    procs[i].truncated = true;
+                                }
+                            }
+                            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) done = true;
+                        }
+                        if (done) {
+                            close(procs[i].fd);
+                            if (procs[i].aborted || procs[i].timed_out) {
+                                kill_and_reap_subproc(procs[i].pid);
                             } else {
-                                if (procs[i].truncated) sb_puts(&out, "\n[output truncated]");
-                                results[idx] = sb_take(&out);
+                                int wst = 0;
+                                waitpid(procs[i].pid, &wst, 0);
                             }
-                        } else {
-                            oks[idx] = false;
-                            results[idx] = pi_strdup("subagent produced no output");
-                        }
-                        /* Adaptive 429 auto-throttle */
-                        if (!oks[idx] && results[idx] &&
-                            (strstr(results[idx], "429") != NULL || pi_icontains(results[idx], "rate limit"))) {
-                            cur_limit = cur_limit / 2;
-                            if (cur_limit < 2) cur_limit = 2;
-                            ok_streak = 0;
-                            cooldown_until_ms = pi_now_ms() + 800;
-                        } else if (oks[idx]) {
-                            ok_streak++;
-                            if (ok_streak >= 4 && cur_limit < max_conc) {
-                                cur_limit++;
+                            size_t idx = procs[i].idx;
+                            elapsed_arr[idx] = pi_now_ms() - procs[i].t0;
+                            if (procs[i].aborted) {
+                                oks[idx] = false;
+                                results[idx] = pi_strdup("[aborted]");
+                            } else if (procs[i].timed_out) {
+                                oks[idx] = false;
+                                results[idx] = pi_strdup("[timed out]");
+                            } else if (procs[i].cap.len >= 1 + sizeof(PiSubagentStats)) {
+                                size_t hdr_sz = 1 + sizeof(PiSubagentStats);
+                                oks[idx] = (procs[i].cap.data[0] == 0);
+                                memcpy(&stats_arr[idx], procs[i].cap.data + 1, sizeof(PiSubagentStats));
+                                StrBuf out;
+                                sb_init(&out);
+                                sb_putn(&out, procs[i].cap.data + hdr_sz, procs[i].cap.len - hdr_sz);
+                                if (out.len > per_cap) {
+                                    /* Spill the full worker output and truncate the inline copy. */
+                                    char *spilled = spill_and_truncate(out.data ? out.data : "", per_cap, idx, roles[idx], spill_dir, sizeof(spill_dir));
+                                    sb_free(&out);
+                                    results[idx] = spilled;
+                                } else {
+                                    if (procs[i].truncated) sb_puts(&out, "\n[output truncated]");
+                                    results[idx] = sb_take(&out);
+                                }
+                            } else {
+                                oks[idx] = false;
+                                results[idx] = pi_strdup("subagent produced no output");
+                            }
+                            /* Adaptive 429 auto-throttle */
+                            if (!oks[idx] && results[idx] &&
+                                (strstr(results[idx], "429") != NULL || pi_icontains(results[idx], "rate limit"))) {
+                                cur_limit = cur_limit / 2;
+                                if (cur_limit < 2) cur_limit = 2;
                                 ok_streak = 0;
+                                cooldown_until_ms = pi_now_ms() + 800;
+                            } else if (oks[idx]) {
+                                ok_streak++;
+                                if (ok_streak >= 4 && cur_limit < max_conc) {
+                                    cur_limit++;
+                                    ok_streak = 0;
+                                }
                             }
+                            sb_free(&procs[i].cap);
+                            active--;
+                            if (i < active) procs[i] = procs[active];
+                            done_count++;
+                            if (oks[idx]) ok_count++; else err_count++;
+                            emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[idx], oks[idx], elapsed_arr[idx], &stats_arr[idx]);
+                        } else {
+                            i++;
                         }
-                        sb_free(&procs[i].cap);
-                        active--;
-                        if (i < active) procs[i] = procs[active];
-                        done_count++;
-                        if (oks[idx]) ok_count++; else err_count++;
-                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[idx], oks[idx], elapsed_arr[idx], &stats_arr[idx]);
-                    } else {
-                        i++;
                     }
                 }
+                free(procs);
+                free(pfds);
             }
         }
 
@@ -887,64 +1185,144 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         StrBuf merged;
         sb_init(&merged);
         bool any_err = false;
+
+        /* Read all batch stats up front while the per-worker arrays are still live
+         * (the map-reduce path frees them before emitting its verbose line). */
+        double ttft_sum = 0.0;
+        size_t ttft_n = 0;
+        double tok_sum = 0.0;
+        size_t tok_n = 0;
         for (size_t i = 0; i < n; i++) {
-            pi_subagent_log_add_ex(&parent->subagent_log, roles[i], task_strs[i], oks[i], elapsed_arr[i], &stats_arr[i]);
-            if (!oks[i]) any_err = true;
-            if (i > 0) sb_puts(&merged, "\n\n");
-            sb_printf(&merged, "--- subagent #%zu (%s) ---\n%s", i + 1, roles[i], results[i] ? results[i] : "");
-            free(task_strs[i]);
-            free(roles[i]);
-            free(providers[i]);
-            free(models[i]);
-            free(thinkings[i]);
-            free(tools_arr[i]);
-            free_write_paths(write_paths[i], write_path_counts[i]);
-            free(results[i]);
+            if (!oks[i]) continue;
+            if (stats_arr[i].ttft_ms > 0) {
+                ttft_sum += (double)stats_arr[i].ttft_ms;
+                ttft_n++;
+            }
+            if (stats_arr[i].tok_per_sec > 0.0) {
+                tok_sum += stats_arr[i].tok_per_sec;
+                tok_n++;
+            }
         }
-        if (parent->verbose) {
-            double ttft_sum = 0.0;
-            size_t ttft_n = 0;
-            double tok_sum = 0.0;
-            double tok_vals[PI_MAX_PARALLEL_SUBAGENTS];
-            size_t tok_n = 0;
+
+        if (map_reduce) {
+            /* 2-layer map-reduce: partition the n leaf workers into K squads and
+             * run one parallel Squad Lead reducer per squad. Final output is the
+             * K squad summaries only, plus the spill dir and overall counts. */
+            size_t k = (n + eff_squad_size - 1) / eff_squad_size;
+            char **squad_tasks = (char **)calloc(k, sizeof(char *));
+            char **squad_results = (char **)calloc(k, sizeof(char *));
+            bool *squad_oks = (bool *)calloc(k, sizeof(bool));
+            if (!squad_tasks || !squad_results || !squad_oks) {
+                free(squad_tasks); free(squad_results); free(squad_oks);
+                sb_puts(&merged, "subagent map-reduce allocation failed");
+                any_err = true;
+            } else {
+                for (size_t s = 0; s < k; s++) {
+                    size_t start = s * eff_squad_size;
+                    size_t count = n - start < eff_squad_size ? n - start : eff_squad_size;
+                    squad_tasks[s] = build_squad_lead_task(
+                        reduce_prompt, s, k, start, count, n,
+                        roles, results, oks, spill_dir);
+                }
+                const char *reduce_thinking = NULL;
+                if (reduce_model && strstr(reduce_model, "ultrafast") != NULL) {
+                    reduce_thinking = "off";
+                }
+                size_t ok_squads = run_squad_leads(
+                    parent, k, max_conc, squad_tasks,
+                    reduce_provider, reduce_model, reduce_thinking,
+                    squad_results, squad_oks);
+                (void)ok_squads;
+                for (size_t s = 0; s < k; s++) {
+                    if (s > 0) sb_puts(&merged, "\n\n");
+                    sb_printf(&merged, "--- squad lead #%zu/%zu (%s) ---\n%s",
+                        s + 1, k, squad_oks[s] ? "ok" : "err",
+                        squad_results[s] ? squad_results[s] : "");
+                }
+                if (spill_dir[0]) {
+                    sb_printf(&merged, "\n\n[spill dir: %s]", spill_dir);
+                }
+                sb_printf(&merged, "\n\n[map-reduce: %zu workers -> %zu squads, %zu/%zu ok]",
+                    n, k, ok_count, n);
+                for (size_t s = 0; s < k; s++) {
+                    free(squad_tasks[s]);
+                    free(squad_results[s]);
+                }
+                free(squad_tasks); free(squad_results); free(squad_oks);
+            }
             for (size_t i = 0; i < n; i++) {
-                if (!oks[i]) continue;
-                if (stats_arr[i].ttft_ms > 0) {
-                    ttft_sum += (double)stats_arr[i].ttft_ms;
-                    ttft_n++;
-                }
-                if (stats_arr[i].tok_per_sec > 0.0) {
-                    tok_sum += stats_arr[i].tok_per_sec;
-                    tok_vals[tok_n++] = stats_arr[i].tok_per_sec;
-                }
+                pi_subagent_log_add_ex(&parent->subagent_log, roles[i], task_strs[i], oks[i], elapsed_arr[i], &stats_arr[i]);
+                if (!oks[i]) any_err = true;
+                free(task_strs[i]);
+                free(roles[i]);
+                free(providers[i]);
+                free(models[i]);
+                free(thinkings[i]);
+                free(tools_arr[i]);
+                free_write_paths(write_paths[i], write_path_counts[i]);
+                free(results[i]);
             }
-            double avg_ttft = ttft_n > 0 ? ttft_sum / (double)ttft_n : 0.0;
-            double median_tps = 0.0;
-            if (tok_n > 0) {
-                /* Insertion sort: tok_n <= PI_MAX_PARALLEL_SUBAGENTS (128). */
-                for (size_t si = 1; si < tok_n; si++) {
-                    double v = tok_vals[si];
-                    size_t sj = si;
-                    while (sj > 0 && tok_vals[sj - 1] > v) {
-                        tok_vals[sj] = tok_vals[sj - 1];
-                        sj--;
+            if (parent->verbose) {
+                fprintf(stderr,
+                    "[subagent map-reduce: %zu workers -> %zu squads, %zu/%zu ok, wall=%lldms]\n",
+                    n, k, ok_count, n, (long long)wall_ms);
+            }
+        } else {
+            for (size_t i = 0; i < n; i++) {
+                pi_subagent_log_add_ex(&parent->subagent_log, roles[i], task_strs[i], oks[i], elapsed_arr[i], &stats_arr[i]);
+                if (!oks[i]) any_err = true;
+                if (i > 0) sb_puts(&merged, "\n\n");
+                sb_printf(&merged, "--- subagent #%zu (%s) ---\n%s", i + 1, roles[i], results[i] ? results[i] : "");
+                free(task_strs[i]);
+                free(roles[i]);
+                free(providers[i]);
+                free(models[i]);
+                free(thinkings[i]);
+                free(tools_arr[i]);
+                free_write_paths(write_paths[i], write_path_counts[i]);
+                free(results[i]);
+            }
+            if (parent->verbose) {
+                double avg_ttft = ttft_n > 0 ? ttft_sum / (double)ttft_n : 0.0;
+                double median_tps = 0.0;
+                if (tok_n > 0) {
+                    double *tok_vals = (double *)calloc(tok_n, sizeof(double));
+                    if (tok_vals) {
+                        size_t ti = 0;
+                        for (size_t i = 0; i < n && ti < tok_n; i++) {
+                            if (!oks[i]) continue;
+                            if (stats_arr[i].tok_per_sec > 0.0) {
+                                tok_vals[ti++] = stats_arr[i].tok_per_sec;
+                            }
+                        }
+                        /* Insertion sort: tok_n <= PI_MAX_PARALLEL_SUBAGENTS (512). */
+                        for (size_t si = 1; si < tok_n; si++) {
+                            double v = tok_vals[si];
+                            size_t sj = si;
+                            while (sj > 0 && tok_vals[sj - 1] > v) {
+                                tok_vals[sj] = tok_vals[sj - 1];
+                                sj--;
+                            }
+                            tok_vals[sj] = v;
+                        }
+                        median_tps = (tok_n % 2 == 1)
+                            ? tok_vals[tok_n / 2]
+                            : (tok_vals[tok_n / 2 - 1] + tok_vals[tok_n / 2]) / 2.0;
+                        free(tok_vals);
                     }
-                    tok_vals[sj] = v;
                 }
-                median_tps = (tok_n % 2 == 1)
-                    ? tok_vals[tok_n / 2]
-                    : (tok_vals[tok_n / 2 - 1] + tok_vals[tok_n / 2]) / 2.0;
+                fprintf(stderr,
+                    "[subagent batch: %zu/%zu ok, %zu err, wall=%lldms, avg_ttft=%lldms, median=%.0f tok/s, sum=%.0f tok/s]\n",
+                    ok_count, n, err_count, (long long)wall_ms,
+                    (long long)avg_ttft, median_tps, tok_sum);
             }
-            fprintf(stderr,
-                "[subagent batch: %zu/%zu ok, %zu err, wall=%lldms, avg_ttft=%lldms, median=%.0f tok/s, sum=%.0f tok/s]\n",
-                ok_count, n, err_count, (long long)wall_ms,
-                (long long)avg_ttft, median_tps, tok_sum);
         }
 
         free(task_strs); free(roles); free(providers); free(models); free(thinkings); free(tools_arr);
         free(write_paths); free(write_path_counts);
         free(turns); free(timeouts);
         free(results); free(oks); free(elapsed_arr); free(stats_arr);
+        free(reduce_prompt); free(reduce_model); free(reduce_provider);
 
         if (any_err && is_error) *is_error = true;
         return sb_take(&merged);

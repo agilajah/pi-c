@@ -844,6 +844,26 @@ char *pi_get_api_key(const char *provider, const char *override_key) {
     return resolve_custom_provider_api_key(provider);
 }
 
+bool pi_noosfera_vault_supports_provider(const char *provider) {
+    if (!provider || !provider[0]) return false;
+    const char *canon = pi_provider_canonical_name(provider);
+    if (!canon) canon = provider;
+    return strcmp(canon, "anthropic") == 0 ||
+           strcmp(canon, "openai") == 0 ||
+           strcmp(canon, "fireworks-ai") == 0 ||
+           strcmp(canon, "google") == 0 ||
+           strcmp(canon, "google-vertex") == 0 ||
+           strcmp(canon, "openrouter") == 0;
+}
+
+static bool noosfera_vault_active_for(const char *provider) {
+    if (getenv("PI_BASE_URL") && getenv("PI_BASE_URL")[0]) return false;
+    const char *vurl = getenv("NOOSFERA_VAULT_URL");
+    const char *vtok = getenv("NOOSFERA_VAULT_TOKEN");
+    if (!vurl || !vurl[0] || !vtok || !vtok[0]) return false;
+    return pi_noosfera_vault_supports_provider(provider);
+}
+
 char *pi_get_base_url(const PiModelInfo *model) {
     const char *override = getenv("PI_BASE_URL");
     if (override && override[0]) {
@@ -851,6 +871,19 @@ char *pi_get_base_url(const PiModelInfo *model) {
         size_t n = strlen(s);
         while (n > 1 && s[n - 1] == '/') s[--n] = '\0';
         return s;
+    }
+    if (model && noosfera_vault_active_for(model->provider)) {
+        const char *vurl = getenv("NOOSFERA_VAULT_URL");
+        const char *canon = pi_provider_canonical_name(model->provider);
+        if (!canon) canon = model->provider;
+        StrBuf sb;
+        sb_init(&sb);
+        sb_puts(&sb, vurl);
+        while (sb.len > 1 && sb.data[sb.len - 1] == '/') {
+            sb.data[--sb.len] = '\0';
+        }
+        sb_printf(&sb, "/%s", canon);
+        return sb_take(&sb);
     }
     if (strcmp(model->provider, "ollama") == 0) {
         const char *host = getenv("OLLAMA_HOST");
@@ -947,13 +980,18 @@ void pi_provider_build_endpoint(const PiModelInfo *model, const char *base_url, 
         if (!ver || !ver[0]) ver = "2024-10-21";
         sb_printf(url_out, "%s/openai/deployments/%s/chat/completions?api-version=%s", base, model->id, ver);
     } else if (strcmp(model->provider, "google-vertex") == 0) {
-        char *proj_owned = pi_vertex_resolve_project();
-        const char *proj = (proj_owned && proj_owned[0]) ? proj_owned : "PROJECT_ID";
-        const char *loc = getenv("GOOGLE_CLOUD_LOCATION");
-        if (!loc || !loc[0]) loc = "us-central1";
-        sb_printf(url_out, "%s/v1/projects/%s/locations/%s/publishers/google/models/%s:streamGenerateContent?alt=sse",
-            base, proj, loc, model->id);
-        free(proj_owned);
+        if (noosfera_vault_active_for(model->provider)) {
+            sb_printf(url_out, "%s/v1/publishers/google/models/%s:streamGenerateContent?alt=sse",
+                base, model->id);
+        } else {
+            char *proj_owned = pi_vertex_resolve_project();
+            const char *proj = (proj_owned && proj_owned[0]) ? proj_owned : "PROJECT_ID";
+            const char *loc = getenv("GOOGLE_CLOUD_LOCATION");
+            if (!loc || !loc[0]) loc = "us-central1";
+            sb_printf(url_out, "%s/v1/projects/%s/locations/%s/publishers/google/models/%s:streamGenerateContent?alt=sse",
+                base, proj, loc, model->id);
+            free(proj_owned);
+        }
     } else if (model->wire == PI_WIRE_BEDROCK) {
         sb_printf(url_out, "%s/model/", base);
         url_encode_path_seg(url_out, model->id);
@@ -2413,7 +2451,7 @@ bool pi_provider_stream(
     int hi = 0;
     headers[hi++] = "Content-Type: application/json";
 
-    if (vertex_express && !getenv("PI_BASE_URL")) {
+    if (vertex_express && !getenv("PI_BASE_URL") && !noosfera_vault_active_for(model->provider)) {
         sb_printf(&url, "https://aiplatform.googleapis.com/v1/publishers/google/models/%s:streamGenerateContent?alt=sse", model->id);
     } else {
         pi_provider_build_endpoint(model, eff_base, &url);

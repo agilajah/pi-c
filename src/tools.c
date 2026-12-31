@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -724,6 +725,110 @@ char *pi_tool_bash(const char *cwd, const char *args_json, volatile sig_atomic_t
     return job.result ? job.result : pi_strdup("(no output)");
 }
 
+/* ---------- parallel read-only batch (pthread pool) ---------- */
+/* pi_tool_read / pi_tool_grep / pi_tool_find / pi_tool_ls hold no shared
+ * mutable static state: every buffer, cursor and accumulator they use is
+ * stack- or heap-local, and the only static data in this translation unit is
+ * the read-only kBuiltinTools table. They are therefore safe to run
+ * concurrently, each on its own job slot. */
+
+#define MAX_CONCURRENT_READONLY 16
+
+typedef struct ReadonlyPool {
+    const char *cwd;
+    PiReadonlyJob *jobs;
+    size_t count;
+    size_t next_idx;
+    pthread_mutex_t mu;
+} ReadonlyPool;
+
+static char *readonly_exec_one(const char *cwd, const char *tool_name, const char *args_json, bool *is_error) {
+    if (!tool_name) {
+        if (is_error) *is_error = true;
+        return pi_strdup("missing tool name");
+    }
+    if (strcmp(tool_name, "read") == 0) return pi_tool_read(cwd, args_json, is_error);
+    if (strcmp(tool_name, "grep") == 0) return pi_tool_grep(cwd, args_json, is_error);
+    if (strcmp(tool_name, "find") == 0) return pi_tool_find(cwd, args_json, is_error);
+    if (strcmp(tool_name, "ls") == 0) return pi_tool_ls(cwd, args_json, is_error);
+    if (is_error) *is_error = true;
+    return err_str("tool '%s' is not a read-only tool", tool_name);
+}
+
+static void readonly_pool_run(ReadonlyPool *pool) {
+    for (;;) {
+        pthread_mutex_lock(&pool->mu);
+        size_t idx = pool->next_idx;
+        if (idx < pool->count) pool->next_idx = idx + 1;
+        pthread_mutex_unlock(&pool->mu);
+        if (idx >= pool->count) break;
+
+        PiReadonlyJob *job = &pool->jobs[idx];
+        int64_t t0 = pi_now_ms();
+        bool is_err = false;
+        char *res = readonly_exec_one(pool->cwd, job->tool_name, job->args_json, &is_err);
+        job->elapsed_ms = pi_now_ms() - t0;
+        job->is_error = is_err;
+        job->result = res ? res : pi_strdup("(no output)");
+    }
+}
+
+static void *readonly_worker(void *arg) {
+    readonly_pool_run((ReadonlyPool *)arg);
+    return NULL;
+}
+
+void pi_tool_readonly_batch(const char *cwd, PiReadonlyJob *jobs, size_t count) {
+    if (!jobs || count == 0) return;
+
+    for (size_t i = 0; i < count; i++) {
+        jobs[i].result = NULL;
+        jobs[i].is_error = false;
+        jobs[i].elapsed_ms = 0;
+    }
+
+    ReadonlyPool pool;
+    pool.cwd = cwd;
+    pool.jobs = jobs;
+    pool.count = count;
+    pool.next_idx = 0;
+
+    /* Tiny batches are not worth the thread setup cost. */
+    if (count <= 1) {
+        readonly_pool_run(&pool);
+        return;
+    }
+
+    if (pthread_mutex_init(&pool.mu, NULL) != 0) {
+        readonly_pool_run(&pool);
+        return;
+    }
+
+    /* The creating thread also works the queue, so N-1 extra threads gives
+     * min(count, 16) total workers. */
+    size_t n_workers = count < MAX_CONCURRENT_READONLY ? count : MAX_CONCURRENT_READONLY;
+    size_t extra_threads = n_workers > 0 ? n_workers - 1 : 0;
+    pthread_t threads[MAX_CONCURRENT_READONLY];
+    size_t started = 0;
+    for (size_t i = 0; i < extra_threads; i++) {
+        if (pthread_create(&threads[started], NULL, readonly_worker, &pool) != 0) break;
+        started++;
+    }
+
+    if (started == 0) {
+        /* Thread creation unavailable: fall back to inline execution. */
+        readonly_pool_run(&pool);
+    } else {
+        /* The creating thread joins the pool so no worker sits idle. */
+        readonly_pool_run(&pool);
+        for (size_t i = 0; i < started; i++) {
+            (void)pthread_join(threads[i], NULL);
+        }
+    }
+
+    pthread_mutex_destroy(&pool.mu);
+}
+
 /* ---------- grep ---------- */
 #define PI_MAX_WALK_DEPTH 32
 
@@ -963,7 +1068,7 @@ static const PiToolDef kBuiltinTools[] = {
     {
         "subagent",
         "Delegate a task (or parallel 'tasks' array) to isolated child agent(s) with fresh context.",
-        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"provider\":{\"type\":\"string\",\"description\":\"Optional provider override (e.g. fireworks-ai)\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override (provider/model or alias, e.g. fireworks/fw-deepseek-ultrafast, nexus)\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level (off|minimal|low|medium|high|xhigh; defaults to off for ultrafast models)\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional tool scope: readonly (read,grep,find,ls), all, or comma list (default: core 7 tools; tasks with write_paths default to read,edit,write,grep,find,ls)\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Optional per-task list of paths this worker may write (enforced via PI_WRITE_SCOPE). Must be disjoint across tasks in a batch; defaults tools to read,edit,write,grep,find,ls (no bash)\",\"items\":{\"type\":\"string\"}},\"concurrency\":{\"type\":\"integer\",\"description\":\"Max concurrent workers (1..64, default 8 or PI_SUBAGENT_CONCURRENCY; auto-throttles on 429)\"},\"max_output_chars\":{\"type\":\"integer\",\"description\":\"Per-worker inline output cap (default: auto-scaled 65536/n clamped 512..4096 when >8 tasks; full output is spilled to a private /tmp dir)\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 128 subagents via adaptive sliding pool\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"thinking\":{\"type\":\"string\"},\"tools\":{\"type\":\"string\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Paths this task may write; must not overlap other tasks' write_paths\",\"items\":{\"type\":\"string\"}},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
+        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"provider\":{\"type\":\"string\",\"description\":\"Optional provider override (e.g. fireworks-ai)\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override (provider/model or alias, e.g. fireworks/fw-deepseek-ultrafast, nexus)\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level (off|minimal|low|medium|high|xhigh; defaults to off for ultrafast models)\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional tool scope: readonly (read,grep,find,ls), all, or comma list (default: core 7 tools; tasks with write_paths default to read,edit,write,grep,find,ls)\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Optional per-task list of paths this worker may write (enforced via PI_WRITE_SCOPE). Must be disjoint across tasks in a batch; defaults tools to read,edit,write,grep,find,ls (no bash)\",\"items\":{\"type\":\"string\"}},\"concurrency\":{\"type\":\"integer\",\"description\":\"Max concurrent workers (1..128, default 8 or PI_SUBAGENT_CONCURRENCY; auto-throttles on 429)\"},\"topology\":{\"type\":\"string\",\"description\":\"Batch topology: flat (default; every task runs independently) or map_reduce (run the tasks as map workers, then fold their outputs into one final answer with reduce_prompt)\"},\"squad_size\":{\"type\":\"integer\",\"description\":\"Size of the worker squad for map_reduce (2..64, default 16)\"},\"reduce_prompt\":{\"type\":\"string\",\"description\":\"Instruction for the map_reduce reducer that folds worker outputs into the final answer (default: a concise synthesis)\"},\"reduce_model\":{\"type\":\"string\",\"description\":\"Optional model override for the reducer (provider/model or alias); defaults to the batch model\"},\"reduce_provider\":{\"type\":\"string\",\"description\":\"Optional provider override for the reducer (e.g. fireworks-ai); defaults to the batch provider\"},\"max_output_chars\":{\"type\":\"integer\",\"description\":\"Per-worker inline output cap (default: auto-scaled 65536/n clamped 512..4096 when >8 tasks; full output is spilled to a private /tmp dir)\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 512 subagents via adaptive sliding pool\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"thinking\":{\"type\":\"string\"},\"tools\":{\"type\":\"string\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Paths this task may write; must not overlap other tasks' write_paths\",\"items\":{\"type\":\"string\"}},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
     }
 };
 

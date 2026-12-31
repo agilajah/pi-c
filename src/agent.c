@@ -46,6 +46,14 @@ static bool is_readonly_tool_name(const char *name) {
            strcmp(name, "mcp_list_resources") == 0 || strcmp(name, "mcp_read_resource") == 0;
 }
 
+/* Built-in tools that hold no shared mutable state and can therefore run
+ * concurrently in a contiguous batch via pi_tool_readonly_batch(). */
+static bool is_parallel_readonly_tool(const char *name) {
+    if (!name) return false;
+    return strcmp(name, "read") == 0 || strcmp(name, "grep") == 0 ||
+           strcmp(name, "find") == 0 || strcmp(name, "ls") == 0;
+}
+
 static const char *mode_prompt_note(const char *mode_name) {
     if (!mode_name || !mode_name[0] || strcmp(mode_name, "default") == 0) return NULL;
     if (strcmp(mode_name, "plan") == 0) {
@@ -1333,6 +1341,101 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                             res = blocked_res[k];
                         } else {
                             PiBashJob *jb = &jobs[job_map[k]];
+                            is_err = jb->is_error;
+                            elapsed = jb->elapsed_ms;
+                            res = jb->result ? jb->result : pi_strdup("(no output)");
+                            if (pi_js_ext_has_listener(&ag->js_ext, "tool_execution_update")) {
+                                pi_js_ext_fire_tool_execution_update(&ag->js_ext, bk->id, bk->name, res);
+                            }
+                            pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_end", bk->name, res, is_err);
+                            if (inj[k].len > 0) {
+                                StrBuf merged;
+                                sb_init(&merged);
+                                sb_puts(&merged, res);
+                                sb_putc(&merged, '\n');
+                                sb_puts(&merged, inj[k].data);
+                                free(res);
+                                res = sb_take(&merged);
+                            }
+                        }
+                        sb_free(&inj[k]);
+                        pi_ext_fire_tool_result(&ag->ext, bk->name, res, is_err);
+                        pi_js_ext_fire_tool_result(&ag->js_ext, bk->name, &res, &is_err);
+                        if (events && events->on_tool_end) {
+                            events->on_tool_end(bk->id, bk->name, res, is_err, elapsed, events->userdata);
+                        }
+                        pi_msg_add_tool_result(&tmsg, bk->id, bk->name, res, is_err);
+                        free(res);
+                    }
+
+                    free(blocked_res);
+                    free(inj);
+                    free(job_map);
+                    free(jobs);
+                    i = run_end;
+                    continue;
+                }
+            }
+
+            /* Check for a contiguous run of >= 2 read-only (read/grep/find/ls) tool calls */
+            if (is_parallel_readonly_tool(b->name)) {
+                size_t run_end = i + 1;
+                while (run_end < amsg.block_count &&
+                       amsg.blocks[run_end].type == PI_BLOCK_TOOL_CALL &&
+                       is_parallel_readonly_tool(amsg.blocks[run_end].name)) {
+                    run_end++;
+                }
+                size_t run_len = run_end - i;
+                if (run_len >= 2) {
+                    char **blocked_res = (char **)calloc(run_len, sizeof(char *));
+                    StrBuf *inj = (StrBuf *)calloc(run_len, sizeof(StrBuf));
+                    int *job_map = (int *)calloc(run_len, sizeof(int));
+                    PiReadonlyJob *jobs = (PiReadonlyJob *)calloc(run_len, sizeof(PiReadonlyJob));
+                    size_t runnable = 0;
+
+                    for (size_t k = 0; k < run_len; k++) {
+                        const PiContentBlock *bk = &amsg.blocks[i + k];
+                        sb_init(&inj[k]);
+                        job_map[k] = -1;
+                        if (events && events->on_tool_start) {
+                            events->on_tool_start(bk->id, bk->name, bk->args_json, events->userdata);
+                        }
+                        char *t_block = NULL;
+                        if (agent_is_aborted(ag)) {
+                            blocked_res[k] = pi_strdup("[aborted]");
+                        } else if (!pi_ext_fire_tool_call(&ag->ext, bk->name, bk->args_json, &t_block, &inj[k]) ||
+                            !pi_js_ext_fire_tool_call(&ag->js_ext, bk->name, bk->args_json, &t_block, &inj[k])) {
+                            blocked_res[k] = t_block ? t_block : pi_strdup("blocked by extension");
+                        } else if (!pi_agent_tool_allowed(ag, bk->name)) {
+                            free(t_block);
+                            blocked_res[k] = pi_strdup("tool disabled by current mode or tool filter");
+                        } else if (!agent_confirm_tool(ag, bk->name, bk->args_json)) {
+                            free(t_block);
+                            blocked_res[k] = pi_strdup("tool call denied by user");
+                        } else {
+                            free(t_block);
+                            pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_start", bk->name, bk->args_json, false);
+                            job_map[k] = (int)runnable;
+                            jobs[runnable].tool_name = bk->name;
+                            jobs[runnable].args_json = bk->args_json;
+                            runnable++;
+                        }
+                    }
+
+                    if (runnable > 0) {
+                        pi_tool_readonly_batch(ag->cwd, jobs, runnable);
+                    }
+
+                    for (size_t k = 0; k < run_len; k++) {
+                        const PiContentBlock *bk = &amsg.blocks[i + k];
+                        bool is_err = false;
+                        char *res = NULL;
+                        int64_t elapsed = 0;
+                        if (job_map[k] < 0) {
+                            is_err = true;
+                            res = blocked_res[k];
+                        } else {
+                            PiReadonlyJob *jb = &jobs[job_map[k]];
                             is_err = jb->is_error;
                             elapsed = jb->elapsed_ms;
                             res = jb->result ? jb->result : pi_strdup("(no output)");

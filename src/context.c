@@ -71,27 +71,62 @@ static char *read_skill_description(const char *skill_md_path) {
     return NULL;
 }
 
+static int cmp_str_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
 static void scan_skills_dir(const char *dir, StrBuf *out) {
     DIR *d = opendir(dir);
     if (!d) return;
+
+    /* Collect candidate entry names first so output order is deterministic
+       (readdir order is filesystem-dependent). */
+    char **names = NULL;
+    size_t count = 0;
+    size_t cap = 0;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') continue;
         char *sub = pi_path_join(dir, ent->d_name);
         char *skill = pi_path_join(sub, "SKILL.md");
+        bool has_skill = pi_file_exists(skill);
+        free(skill);
+        free(sub);
+        if (!has_skill) continue;
+        if (count == cap) {
+            size_t ncap = cap ? cap * 2 : 16;
+            char **grown = (char **)realloc(names, ncap * sizeof(*names));
+            if (!grown) break;
+            names = grown;
+            cap = ncap;
+        }
+        char *dup = pi_strdup(ent->d_name);
+        if (!dup) break;
+        names[count++] = dup;
+    }
+    closedir(d);
+
+    if (count > 0) qsort(names, count, sizeof(*names), cmp_str_ptr);
+
+    for (size_t i = 0; i < count; i++) {
+        char *sub = pi_path_join(dir, names[i]);
+        char *skill = pi_path_join(sub, "SKILL.md");
         if (pi_file_exists(skill)) {
             char *desc = read_skill_description(skill);
             if (desc && desc[0]) {
-                sb_printf(out, "- %s: %s (%s)\n", ent->d_name, desc, skill);
+                sb_printf(out, "- %s: %s (%s)\n", names[i], desc, skill);
             } else {
-                sb_printf(out, "- %s (%s)\n", ent->d_name, skill);
+                sb_printf(out, "- %s (%s)\n", names[i], skill);
             }
             free(desc);
         }
         free(skill);
         free(sub);
+        free(names[i]);
     }
-    closedir(d);
+    free(names);
 }
 
 static void add_single_skill_path(const char *cwd, const char *path, StrBuf *out) {

@@ -18,7 +18,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -3716,6 +3719,329 @@ static void test_js_ext_calltool_and_settle_gate(void) {
     (void)system(rmcmd);
 }
 
+static void test_noosfera_vault(void) {
+    char tmpdir[128];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/pi_vault_test_%ld", (long)getpid());
+    const char *old_home = getenv("HOME");
+    char *saved_home = old_home ? pi_strdup(old_home) : NULL;
+    setenv("HOME", tmpdir, 1);
+    unsetenv("PI_BASE_URL");
+    unsetenv("FIREWORKS_API_KEY");
+    unsetenv("ANTHROPIC_API_KEY");
+    unsetenv("GOOGLE_CLOUD_API_KEY");
+    unsetenv("GOOGLE_VERTEX_ACCESS_TOKEN");
+    setenv("NOOSFERA_VAULT_URL", "https://api.cloud.noosfera.si/v1/vault/proxy/", 1);
+    setenv("NOOSFERA_VAULT_TOKEN", "nf_vlt_test_token_123456", 1);
+
+    const char *provs[] = { "anthropic", "openai", "fireworks-ai", "google", "google-vertex", "openrouter" };
+    for (size_t i = 0; i < sizeof(provs) / sizeof(provs[0]); i++) {
+        PiModelInfo m;
+        memset(&m, 0, sizeof(m));
+        m.provider = provs[i];
+        m.id = "test-model";
+        m.wire = (strcmp(provs[i], "anthropic") == 0) ? PI_WIRE_ANTHROPIC
+               : (strcmp(provs[i], "google") == 0 || strcmp(provs[i], "google-vertex") == 0) ? PI_WIRE_GOOGLE
+               : PI_WIRE_OPENAI;
+        m.default_base_url = "https://example.invalid";
+
+        char *burl = pi_get_base_url(&m);
+        char expected[256];
+        snprintf(expected, sizeof(expected), "https://api.cloud.noosfera.si/v1/vault/proxy/%s", provs[i]);
+        ASSERT_STREQ(burl, expected, "vault base url routed to proxy");
+
+        if (strcmp(provs[i], "google-vertex") == 0) {
+            StrBuf ep;
+            sb_init(&ep);
+            pi_provider_build_endpoint(&m, burl, &ep);
+            ASSERT_STREQ(
+                ep.data,
+                "https://api.cloud.noosfera.si/v1/vault/proxy/google-vertex/v1/publishers/google/models/test-model:streamGenerateContent?alt=sse",
+                "vertex vault endpoint avoids PROJECT_ID"
+            );
+            sb_free(&ep);
+        }
+        free(burl);
+
+        PiCredential cred;
+        ASSERT_TRUE(pi_auth_get_credential(provs[i], NULL, &cred), "vault token resolved");
+        ASSERT_STREQ(cred.token, "nf_vlt_test_token_123456", "vault token matches");
+        pi_cred_free(&cred);
+    }
+
+    unsetenv("NOOSFERA_VAULT_URL");
+    unsetenv("NOOSFERA_VAULT_TOKEN");
+    if (saved_home) { setenv("HOME", saved_home, 1); free(saved_home); }
+    else unsetenv("HOME");
+}
+
+/* SSE callback used by the HTTP pool client test: records every data payload. */
+static void pi_ut_sse_cb(const char *event, const char *data, void *userdata) {
+    (void)event;
+    StrBuf *seen = (StrBuf *)userdata;
+    if (seen && data) sb_puts(seen, data);
+}
+
+/* ---------- v0.1.2: swarm board, readonly batch, skill sort, HTTP pool client ---------- */
+static void test_v012_swarm_and_pool(void) {
+    /* ============ 1) pi_tool_readonly_batch: 4 mixed readonly jobs in parallel ============ */
+    {
+        char tmpl[] = "/tmp/pi_ut_ro_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        ASSERT_TRUE(dir != NULL, "mkdtemp for readonly batch test");
+        if (dir) {
+            char *fa = pi_path_join(dir, "alpha.txt");
+            char *fb = pi_path_join(dir, "beta.txt");
+            ASSERT_TRUE(pi_write_file(fa, "ALPHA_LINE\n", 11), "seed alpha.txt");
+            ASSERT_TRUE(pi_write_file(fb, "BETA_LINE\n", 10), "seed beta.txt");
+
+            PiReadonlyJob jobs[4];
+            memset(jobs, 0, sizeof(jobs));
+            jobs[0].tool_name = "read";  jobs[0].args_json = "{\"path\":\"alpha.txt\"}";
+            jobs[1].tool_name = "grep";  jobs[1].args_json = "{\"pattern\":\"BETA_LINE\"}";
+            jobs[2].tool_name = "find";  jobs[2].args_json = "{\"pattern\":\"*.txt\"}";
+            jobs[3].tool_name = "ls";    jobs[3].args_json = "{\"path\":\".\"}";
+            pi_tool_readonly_batch(dir, jobs, 4);
+
+            ASSERT_TRUE(!jobs[0].is_error && jobs[0].result &&
+                        strstr(jobs[0].result, "ALPHA_LINE") != NULL,
+                        "readonly batch: read alpha.txt succeeds");
+            ASSERT_TRUE(!jobs[1].is_error && jobs[1].result &&
+                        strstr(jobs[1].result, "beta.txt") != NULL &&
+                        strstr(jobs[1].result, "BETA_LINE") != NULL,
+                        "readonly batch: grep BETA_LINE succeeds");
+            ASSERT_TRUE(!jobs[2].is_error && jobs[2].result &&
+                        strstr(jobs[2].result, "alpha.txt") != NULL &&
+                        strstr(jobs[2].result, "beta.txt") != NULL,
+                        "readonly batch: find *.txt succeeds");
+            ASSERT_TRUE(!jobs[3].is_error && jobs[3].result &&
+                        strstr(jobs[3].result, "alpha.txt") != NULL &&
+                        strstr(jobs[3].result, "beta.txt") != NULL,
+                        "readonly batch: ls . succeeds");
+            for (int i = 0; i < 4; i++) free(jobs[i].result);
+
+            free(fa);
+            free(fb);
+            char rmcmd[256];
+            snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+            (void)system(rmcmd);
+        }
+    }
+
+    /* ============ 2) ext/board.c via PiExtRuntime: post/read/claim/release/complete/list ============ */
+    {
+        char tmpl[] = "/tmp/pi_ut_board_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        ASSERT_TRUE(dir != NULL, "mkdtemp for board test");
+        if (dir) {
+            char *bdir = pi_path_join(dir, "board");
+            pi_mkdir_p(bdir);
+            setenv("PI_BOARD_DIR", bdir, 1);
+
+            PiExtRuntime rt;
+            pi_ext_runtime_init(&rt, dir, false);
+            pi_ext_load_all(&rt);
+
+            ASSERT_TRUE(pi_ext_find_rpc_command(&rt, "board_post") != NULL, "board_post rpc registered");
+            ASSERT_TRUE(pi_ext_find_rpc_command(&rt, "board_read") != NULL, "board_read rpc registered");
+            ASSERT_TRUE(pi_ext_find_rpc_command(&rt, "board_claim_task") != NULL, "board_claim_task rpc registered");
+
+            volatile sig_atomic_t ab = 0;
+            bool err = false;
+
+            char *p1 = pi_tools_execute(dir, &rt, "board_post",
+                "{\"from\":\"peer-a\",\"kind\":\"note\",\"text\":\"note one\"}", &ab, &err);
+            ASSERT_TRUE(!err && p1 && strstr(p1, "\"ok\":true") != NULL && strstr(p1, "\"seq\":1") != NULL,
+                        "board_post note -> ok, seq 1");
+            free(p1);
+
+            char *p2 = pi_tools_execute(dir, &rt, "board_post",
+                "{\"from\":\"peer-b\",\"kind\":\"finding\",\"text\":\"finding two\"}", &ab, &err);
+            ASSERT_TRUE(!err && p2 && strstr(p2, "\"ok\":true") != NULL && strstr(p2, "\"seq\":2") != NULL,
+                        "board_post finding -> ok, seq 2");
+            free(p2);
+
+            char *rd = pi_tools_execute(dir, &rt, "board_read",
+                "{\"since_seq\":1,\"kind\":\"finding\"}", &ab, &err);
+            ASSERT_TRUE(!err && rd && strstr(rd, "finding two") != NULL,
+                        "board_read kind=finding includes seq 2");
+            ASSERT_TRUE(rd && strstr(rd, "note one") == NULL,
+                        "board_read since_seq=1 excludes seq 1");
+            free(rd);
+
+            char *c1 = pi_tools_execute(dir, &rt, "board_claim_task",
+                "{\"task_id\":\"t1\",\"owner\":\"peer-a\",\"action\":\"claim\"}", &ab, &err);
+            ASSERT_TRUE(!err && c1 && strstr(c1, "\"claimed\":true") != NULL,
+                        "peer-a claims t1 -> claimed:true");
+            free(c1);
+
+            char *c2 = pi_tools_execute(dir, &rt, "board_claim_task",
+                "{\"task_id\":\"t1\",\"owner\":\"peer-b\",\"action\":\"claim\"}", &ab, &err);
+            ASSERT_TRUE(!err && c2 && strstr(c2, "\"claimed\":false") != NULL,
+                        "peer-b claim t1 -> claimed:false, not error");
+            free(c2);
+
+            char *c3 = pi_tools_execute(dir, &rt, "board_claim_task",
+                "{\"task_id\":\"t1\",\"owner\":\"peer-a\",\"action\":\"release\"}", &ab, &err);
+            ASSERT_TRUE(!err && c3 && strstr(c3, "\"ok\":true") != NULL,
+                        "peer-a releases t1 -> ok:true");
+            free(c3);
+
+            char *c4 = pi_tools_execute(dir, &rt, "board_claim_task",
+                "{\"task_id\":\"t1\",\"owner\":\"peer-b\",\"action\":\"claim\"}", &ab, &err);
+            ASSERT_TRUE(!err && c4 && strstr(c4, "\"claimed\":true") != NULL,
+                        "peer-b claims t1 after release -> claimed:true");
+            free(c4);
+
+            char *c5 = pi_tools_execute(dir, &rt, "board_claim_task",
+                "{\"task_id\":\"t1\",\"owner\":\"peer-b\",\"action\":\"complete\",\"result\":\"done\"}", &ab, &err);
+            ASSERT_TRUE(!err && c5 && strstr(c5, "\"ok\":true") != NULL,
+                        "peer-b completes t1 with result done -> ok:true");
+            free(c5);
+
+            char *c6 = pi_tools_execute(dir, &rt, "board_claim_task",
+                "{\"action\":\"list\"}", &ab, &err);
+            ASSERT_TRUE(!err && c6 && strstr(c6, "t1") != NULL && strstr(c6, "completed") != NULL,
+                        "board_claim_task list shows t1 completed");
+            free(c6);
+
+            pi_ext_runtime_free(&rt);
+            unsetenv("PI_BOARD_DIR");
+            free(bdir);
+            char rmcmd[256];
+            snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+            (void)system(rmcmd);
+        }
+    }
+
+    /* ============ 3) deterministic skill sorting ============ */
+    {
+        char tmpl[] = "/tmp/pi_ut_skill_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        ASSERT_TRUE(dir != NULL, "mkdtemp for skill sort test");
+        if (dir) {
+            const char *names[3] = { "z-skill", "a-skill", "m-skill" };
+            char *sub = pi_path_join(dir, ".pi/skills");
+            pi_mkdir_p(sub);
+            for (int i = 0; i < 3; i++) {
+                char *sd = pi_path_join(sub, names[i]);
+                pi_mkdir_p(sd);
+                char *md = pi_path_join(sd, "SKILL.md");
+                const char *body = "---\nname: skill\ndescription: Test skill\n---\nBody\n";
+                pi_write_file(md, body, strlen(body));
+                free(md);
+                free(sd);
+            }
+            free(sub);
+            StrBuf sb;
+            sb_init(&sb);
+            pi_context_list_skills(dir, &sb);
+            const char *pa = sb.data ? strstr(sb.data, "a-skill") : NULL;
+            const char *pm = sb.data ? strstr(sb.data, "m-skill") : NULL;
+            const char *pz = sb.data ? strstr(sb.data, "z-skill") : NULL;
+            ASSERT_TRUE(pa && pm && pz && pa < pm && pm < pz,
+                        "pi_context_list_skills sorts a-skill < m-skill < z-skill");
+            sb_free(&sb);
+            char rmcmd[256];
+            snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+            (void)system(rmcmd);
+        }
+    }
+
+    /* ============ 4) unix-socket HTTP pool client ============ */
+    {
+        char sock_tmpl[] = "/tmp/pi_ut_pool_XXXXXX";
+        char *sockdir = mkdtemp(sock_tmpl);
+        ASSERT_TRUE(sockdir != NULL, "mkdtemp for pool sock dir");
+        if (sockdir) {
+            char sock_path[256];
+            snprintf(sock_path, sizeof(sock_path), "%s/pool.sock", sockdir);
+
+            int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+            ASSERT_TRUE(lfd >= 0, "unix socket created");
+            struct sockaddr_un addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+            bool bound = (lfd >= 0 && bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+            ASSERT_TRUE(bound, "unix socket bound");
+            ASSERT_TRUE(lfd >= 0 && listen(lfd, 4) == 0, "unix socket listening");
+
+            pid_t pid = -1;
+            if (bound) {
+                pid = fork();
+                ASSERT_TRUE(pid >= 0, "fork pool responder");
+                if (pid == 0) {
+                    int cfd = accept(lfd, NULL, NULL);
+                    if (cfd < 0) _exit(1);
+                    StrBuf req;
+                    sb_init(&req);
+                    char ch;
+                    while (read(cfd, &ch, 1) == 1 && ch != '\n') sb_putc(&req, ch);
+                    size_t body_len = 0;
+                    const char *bl = req.data ? strstr(req.data, "\"body_len\"") : NULL;
+                    if (bl) {
+                        const char *c = strchr(bl, ':');
+                        if (c) body_len = (size_t)strtoul(c + 1, NULL, 10);
+                    }
+                    if (body_len > 0) {
+                        char *body = (char *)malloc(body_len);
+                        if (body) {
+                            size_t got = 0;
+                            while (got < body_len) {
+                                ssize_t n = read(cfd, body + got, body_len - got);
+                                if (n <= 0) break;
+                                got += (size_t)n;
+                            }
+                            free(body);
+                        }
+                    }
+                    sb_free(&req);
+                    const char *hdr =
+                        "{\"status\":200,\"location\":\"\",\"error\":\"\",\"truncated\":false}\n"
+                        "data: {\"ok\":true}\n\n";
+                    (void)!write(cfd, hdr, strlen(hdr));
+                    close(cfd);
+                    close(lfd);
+                    _exit(0);
+                }
+            }
+            char *orig_sock = getenv("PI_HTTP_POOL_SOCK") ? pi_strdup(getenv("PI_HTTP_POOL_SOCK")) : NULL;
+            char *orig_all = getenv("PI_HTTP_POOL_ALL") ? pi_strdup(getenv("PI_HTTP_POOL_ALL")) : NULL;
+            setenv("PI_HTTP_POOL_SOCK", sock_path, 1);
+            setenv("PI_HTTP_POOL_ALL", "1", 1);
+
+            StrBuf seen;
+            sb_init(&seen);
+            StrBuf err;
+            sb_init(&err);
+            int status = 0;
+            bool ok = http_post_sse("http://pool.test/v1", NULL, "{\"x\":1}",
+                                    pi_ut_sse_cb, &seen, NULL, &status, &err);
+            ASSERT_TRUE(ok, "http_post_sse via pool sock returns ok");
+            ASSERT_TRUE(status == 200, "http_post_sse via pool sock status 200");
+            ASSERT_TRUE(seen.data && strstr(seen.data, "{\"ok\":true}") != NULL,
+                        "http_post_sse via pool sock delivered SSE data");
+
+            sb_free(&seen);
+            sb_free(&err);
+            if (orig_sock) { setenv("PI_HTTP_POOL_SOCK", orig_sock, 1); free(orig_sock); }
+            else unsetenv("PI_HTTP_POOL_SOCK");
+            if (orig_all) { setenv("PI_HTTP_POOL_ALL", orig_all, 1); free(orig_all); }
+            else unsetenv("PI_HTTP_POOL_ALL");
+
+            if (pid > 0) {
+                int wst = 0;
+                waitpid(pid, &wst, 0);
+            }
+            if (lfd >= 0) close(lfd);
+            unlink(sock_path);
+            char rmcmd[256];
+            snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", sockdir);
+            (void)system(rmcmd);
+        }
+    }
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -3743,6 +4069,8 @@ int main(void) {
     test_parity_100();
     test_fireworks_nexus_and_audit_fixes();
     test_js_ext_calltool_and_settle_gate();
+    test_noosfera_vault();
+    test_v012_swarm_and_pool();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
