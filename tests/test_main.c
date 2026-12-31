@@ -3162,8 +3162,40 @@ static void test_fireworks_nexus_and_audit_fixes(void) {
         ASSERT_TRUE(serr && sx && strstr(sx, "api.fireworks.ai") != NULL && strstr(sx, "127.0.0.1:9") == NULL,
                     "cross-provider subagent uses target provider base_url, not parent");
         free(sx);
+
+        serr = false;
+        char *sbth = pi_subagent_exec(&pag, "{\"task\":\"hi\",\"provider\":\"fireworks-ai\",\"model\":\"fw-deepseek-ultrafast\",\"thinking\":\"bogus\"}", &serr);
+        ASSERT_TRUE(serr && sbth && strstr(sbth, "invalid subagent thinking") != NULL,
+                    "subagent rejects invalid thinking level");
+        free(sbth);
         unsetenv("PI_OFFLINE");
         pi_agent_free(&pag);
+
+        /* Verify Fireworks emits explicit reasoning_effort for off/minimal/low while non-Fireworks omits off */
+        PiMessage umsg;
+        pi_msg_init(&umsg, PI_ROLE_USER);
+        pi_msg_add_text(&umsg, "hi");
+        StrBuf req;
+        sb_init(&req);
+        pi_build_request_json(ud1, NULL, &umsg, 1, NULL, 0, PI_THINK_OFF, &req);
+        ASSERT_TRUE(req.data && strstr(req.data, "\"reasoning_effort\":\"none\"") != NULL,
+                    "fireworks off emits reasoning_effort=none");
+        sb_reset(&req);
+        pi_build_request_json(ud1, NULL, &umsg, 1, NULL, 0, PI_THINK_MINIMAL, &req);
+        ASSERT_TRUE(req.data && strstr(req.data, "\"reasoning_effort\":\"minimal\"") != NULL,
+                    "fireworks minimal emits reasoning_effort=minimal");
+        sb_reset(&req);
+        pi_build_request_json(ud1, NULL, &umsg, 1, NULL, 0, PI_THINK_LOW, &req);
+        ASSERT_TRUE(req.data && strstr(req.data, "\"reasoning_effort\":\"low\"") != NULL,
+                    "fireworks low emits reasoning_effort=low");
+
+        PiModelInfo non_fw = { "openai", "gpt-5", NULL, PI_WIRE_OPENAI, 200000, 16384, true, 1.0, 4.0, "https://api.openai.com/v1" };
+        sb_reset(&req);
+        pi_build_request_json(&non_fw, NULL, &umsg, 1, NULL, 0, PI_THINK_OFF, &req);
+        ASSERT_TRUE(req.data && strstr(req.data, "\"reasoning_effort\"") == NULL,
+                    "non-fireworks openai wire omits reasoning_effort when off");
+        sb_free(&req);
+        pi_msg_free(&umsg);
     }
 
     /* 2) models.json custom gateway support */

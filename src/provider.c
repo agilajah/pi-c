@@ -1326,12 +1326,22 @@ static void build_openai_request(
     sb_puts(out, ",\"stream\":true");
     sb_puts(out, ",\"stream_options\":{\"include_usage\":true}");
 
-    if (model->supports_thinking && thinking != PI_THINK_OFF) {
-        const char *effort = pi_thinking_name(thinking);
-        if (thinking == PI_THINK_MINIMAL) effort = "low";
-        else if (thinking == PI_THINK_XHIGH && strcmp(model->provider, "openai") != 0 && strcmp(model->provider, "openai-codex") != 0) effort = "high";
-        sb_puts(out, ",\"reasoning_effort\":");
-        json_write_escaped(out, effort);
+    if (model->supports_thinking) {
+        if (strcmp(model->provider, "fireworks-ai") == 0) {
+            const char *effort = "none";
+            if (thinking == PI_THINK_MINIMAL) effort = "minimal";
+            else if (thinking == PI_THINK_LOW) effort = "low";
+            else if (thinking == PI_THINK_MEDIUM) effort = "medium";
+            else if (thinking == PI_THINK_HIGH || thinking == PI_THINK_XHIGH) effort = "high";
+            sb_puts(out, ",\"reasoning_effort\":");
+            json_write_escaped(out, effort);
+        } else if (thinking != PI_THINK_OFF) {
+            const char *effort = pi_thinking_name(thinking);
+            if (thinking == PI_THINK_MINIMAL) effort = "low";
+            else if (thinking == PI_THINK_XHIGH && strcmp(model->provider, "openai") != 0 && strcmp(model->provider, "openai-codex") != 0) effort = "high";
+            sb_puts(out, ",\"reasoning_effort\":");
+            json_write_escaped(out, effort);
+        }
     }
 
     sb_puts(out, ",\"messages\":[");

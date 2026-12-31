@@ -38,6 +38,7 @@ static void print_usage(void) {
         "      --mode <text|json|rpc>      Select output/control interface\n"
         "      --tui-mode <fullscreen|regular>  Select fullscreen TUI or inline REPL\n"
         "      --start-mode <name>         default | plan | review | fast\n"
+        "      --fast                      Fast agent invocation (skip MCP, ext, skills, templates, session; thinking=off)\n"
         "      --provider <name>           anthropic, openai, google, openrouter, ollama, ...\n"
         "      --model <pattern>           Model ID, alias, or provider/id:thinking\n"
         "      --models <patterns>         Comma-separated globs for Ctrl+P model cycling\n"
@@ -480,6 +481,7 @@ int main(int argc, char **argv) {
     bool no_prompt_templates = false;
     bool no_themes = false;
     bool offline = false;
+    bool fast_flag = false;
     bool verbose = false;
     const char *theme_path_opt = NULL;
     const char *use_theme_opt = NULL;
@@ -595,6 +597,8 @@ int main(int argc, char **argv) {
             no_themes = true;
         } else if (!stop_opts && strcmp(a, "--offline") == 0) {
             offline = true;
+        } else if (!stop_opts && strcmp(a, "--fast") == 0) {
+            fast_flag = true;
         } else if (!stop_opts && strcmp(a, "--verbose") == 0) {
             verbose = true;
         } else if (!stop_opts && strcmp(a, "--goal") == 0 && i + 1 < argc) {
@@ -615,6 +619,17 @@ int main(int argc, char **argv) {
     if (agent_dir_opt) pi_settings_set_agent_dir(agent_dir_opt);
     if (session_dir_opt) pi_settings_set_session_dir(session_dir_opt);
     if (offline) pi_settings_set_offline(true);
+    if (fast_flag) {
+        no_session = true;
+        no_mcp = true;
+        no_extensions = true;
+        no_skills = true;
+        no_prompt_templates = true;
+        if (!thinking_set) thinking = PI_THINK_OFF;
+        if (!start_mode && (!thinking_set || thinking == PI_THINK_OFF)) {
+            start_mode = "fast";
+        }
+    }
 
     if (export_in) {
         char *out = export_out ? pi_strdup(export_out) : NULL;
