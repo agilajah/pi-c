@@ -1031,6 +1031,27 @@ static bool has_cred(const char *provider, const char *override_key) {
     return ok;
 }
 
+static bool starts_with_ci_local(const char *s, const char *prefix) {
+    if (!s || !prefix) return false;
+    while (*prefix) {
+        if (!*s || tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return false;
+        s++;
+        prefix++;
+    }
+    return true;
+}
+
+static bool is_openai_responses_model(const char *id) {
+    if (!id || !id[0]) return false;
+    return starts_with_ci_local(id, "gpt-5") ||
+           starts_with_ci_local(id, "gpt-6") ||
+           starts_with_ci_local(id, "gpt-daybreak") ||
+           starts_with_ci_local(id, "o1") ||
+           starts_with_ci_local(id, "o3") ||
+           starts_with_ci_local(id, "o4") ||
+           pi_icontains(id, "codex");
+}
+
 static PiWireFormat wire_for_provider(const char *provider) {
     const CustomProviderMeta *cp = find_custom_provider(provider);
     if (cp && cp->has_wire) return cp->wire;
@@ -1199,6 +1220,10 @@ const PiModelInfo *pi_resolve_model(
         custom_out->context_window = 128000;
         custom_out->max_output = 8192;
         custom_out->supports_thinking = false;
+        if (strcmp(p, "openai") == 0 && is_openai_responses_model(mod)) {
+            custom_out->wire = PI_WIRE_OPENAI_RESPONSES;
+            custom_out->supports_thinking = true;
+        }
         custom_out->default_base_url = default_url_for_provider(p);
         free(prov); free(mod);
         return custom_out;
@@ -1768,7 +1793,10 @@ static void build_openai_responses_request(
 ) {
     sb_puts(out, "{\"model\":");
     json_write_escaped(out, model->id);
-    sb_puts(out, ",\"store\":false,\"stream\":true,\"tool_choice\":\"auto\",\"parallel_tool_calls\":true");
+    sb_puts(out, ",\"store\":false,\"stream\":true");
+    if (tool_count > 0) {
+        sb_puts(out, ",\"tool_choice\":\"auto\",\"parallel_tool_calls\":true");
+    }
 
     if (system_prompt && system_prompt[0]) {
         sb_puts(out, ",\"instructions\":");

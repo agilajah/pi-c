@@ -863,14 +863,28 @@ static char **build_transcript_lines(const TuiState *ts, int cols, size_t *out_c
             push_buf_line(&lines, &cnt, &cap, tmp.data);
             push_buf_line(&lines, &cnt, &cap, "");
         } else if (it->kind == ITEM_NOTICE) {
-            sb_reset(&tmp);
-            sb_printf(&tmp, "%s%s%s", PI_FG_DIM, it->text.data ? it->text.data : "", PI_RST);
-            push_buf_line(&lines, &cnt, &cap, tmp.data);
+            size_t wn = 0;
+            char **wl = pi_wrap_text(it->text.data ? it->text.data : "", cols, &wn);
+            for (size_t k = 0; k < wn; k++) {
+                sb_reset(&tmp);
+                sb_printf(&tmp, "%s%s%s", PI_FG_DIM, wl[k], PI_RST);
+                push_buf_line(&lines, &cnt, &cap, tmp.data);
+            }
+            pi_free_wrapped(wl, wn);
             push_buf_line(&lines, &cnt, &cap, "");
         } else if (it->kind == ITEM_ERROR) {
-            sb_reset(&tmp);
-            sb_printf(&tmp, "%serror: %s%s", PI_FG_RED, it->text.data ? it->text.data : "", PI_RST);
-            push_buf_line(&lines, &cnt, &cap, tmp.data);
+            StrBuf err_full;
+            sb_init(&err_full);
+            sb_printf(&err_full, "error: %s", it->text.data ? it->text.data : "");
+            size_t wn = 0;
+            char **wl = pi_wrap_text(err_full.data ? err_full.data : "", cols, &wn);
+            for (size_t k = 0; k < wn; k++) {
+                sb_reset(&tmp);
+                sb_printf(&tmp, "%s%s%s", PI_FG_RED, wl[k], PI_RST);
+                push_buf_line(&lines, &cnt, &cap, tmp.data);
+            }
+            pi_free_wrapped(wl, wn);
+            sb_free(&err_full);
             push_buf_line(&lines, &cnt, &cap, "");
         }
     }

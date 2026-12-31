@@ -52,11 +52,11 @@ FALLBACK_MODELS = [
 ]
 
 LOCAL_MODELS = [
-    ("openai-codex", "gpt-5.3-codex", "codex", "PI_WIRE_OPENAI", 200000, 32768, True, 0.0, 0.0, "https://api.openai.com/v1"),
-    ("openai-codex", "gpt-5.2-codex", None, "PI_WIRE_OPENAI", 200000, 32768, True, 0.0, 0.0, "https://api.openai.com/v1"),
-    ("openai-codex", "gpt-5.1-codex", None, "PI_WIRE_OPENAI", 200000, 32768, True, 0.0, 0.0, "https://api.openai.com/v1"),
-    ("openai-codex", "gpt-5-codex", None, "PI_WIRE_OPENAI", 200000, 32768, True, 0.0, 0.0, "https://api.openai.com/v1"),
-    ("openai-codex", "codex-mini-latest", None, "PI_WIRE_OPENAI", 200000, 32768, True, 0.0, 0.0, "https://api.openai.com/v1"),
+    ("openai-codex", "gpt-5.3-codex", "codex", "PI_WIRE_OPENAI_RESPONSES", 200000, 32768, True, 0.0, 0.0, "https://chatgpt.com/backend-api"),
+    ("openai-codex", "gpt-5.2-codex", None, "PI_WIRE_OPENAI_RESPONSES", 200000, 32768, True, 0.0, 0.0, "https://chatgpt.com/backend-api"),
+    ("openai-codex", "gpt-5.1-codex", None, "PI_WIRE_OPENAI_RESPONSES", 200000, 32768, True, 0.0, 0.0, "https://chatgpt.com/backend-api"),
+    ("openai-codex", "gpt-5-codex", None, "PI_WIRE_OPENAI_RESPONSES", 200000, 32768, True, 0.0, 0.0, "https://chatgpt.com/backend-api"),
+    ("openai-codex", "codex-mini-latest", None, "PI_WIRE_OPENAI_RESPONSES", 200000, 32768, True, 0.0, 0.0, "https://chatgpt.com/backend-api"),
     ("github-copilot", "gpt-4.1", "copilot-4.1", "PI_WIRE_OPENAI", 128000, 16384, False, 0.0, 0.0, "https://api.individual.githubcopilot.com"),
     ("github-copilot", "gpt-4o", "copilot-4o", "PI_WIRE_OPENAI", 128000, 16384, False, 0.0, 0.0, "https://api.individual.githubcopilot.com"),
     ("github-copilot", "claude-sonnet-4.5", "copilot-sonnet", "PI_WIRE_OPENAI", 200000, 16384, True, 0.0, 0.0, "https://api.individual.githubcopilot.com"),
@@ -175,11 +175,18 @@ def main():
             max_out = min(max_out, 1_000_000)
 
             reasoning = bool(meta.get("reasoning", False))
+            model_wire = wire
+            if prov == "openai" and (
+                reasoning
+                or low.startswith(("gpt-5", "gpt-6", "gpt-daybreak", "o1", "o3", "o4"))
+                or "codex" in low
+            ):
+                model_wire = "PI_WIRE_OPENAI_RESPONSES"
             cost = meta.get("cost") or {}
             in_cost = float(cost.get("input") or 0.0)
             out_cost = float(cost.get("output") or 0.0)
 
-            rows.append((prov, mid, alias, wire, ctx, max_out, reasoning, in_cost, out_cost, default_url))
+            rows.append((prov, mid, alias, model_wire, ctx, max_out, reasoning, in_cost, out_cost, default_url))
             pcount += 1
         counts[prov] = pcount
 

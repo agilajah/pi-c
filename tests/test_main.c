@@ -4068,6 +4068,52 @@ static void test_retry_delay_ms(void) {
     ASSERT_TRUE(pi_compute_retry_delay_ms(9, NULL, 3) <= 5250, "attempt beyond table is capped");
 }
 
+static void test_openai_responses_routing(void) {
+    char err[256];
+    PiThinkingLevel tl = PI_THINK_MEDIUM;
+    PiModelInfo custom;
+    const PiModelInfo *m = pi_resolve_model("openai", "gpt-6.3-astra", NULL, &tl, &custom, err, sizeof(err));
+    ASSERT_TRUE(m != NULL && m->wire == PI_WIRE_OPENAI_RESPONSES, "openai gpt-6.3-astra uses PI_WIRE_OPENAI_RESPONSES");
+    if (m) {
+        StrBuf ep;
+        sb_init(&ep);
+        pi_provider_build_endpoint(m, "https://api.openai.com/v1", &ep);
+        ASSERT_STREQ(ep.data, "https://api.openai.com/v1/responses", "gpt-6.3-astra endpoint is /v1/responses");
+        sb_free(&ep);
+
+        PiMessage msg;
+        pi_msg_init(&msg, PI_ROLE_USER);
+        pi_msg_add_text(&msg, "hi");
+        PiToolDef tool = { "read", "Read a file", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}" };
+
+        StrBuf req_tools;
+        sb_init(&req_tools);
+        pi_build_request_json(m, "sys", &msg, 1, &tool, 1, PI_THINK_MEDIUM, &req_tools);
+        ASSERT_TRUE(req_tools.data && strstr(req_tools.data, "\"reasoning\":{\"effort\":\"medium\"}") != NULL,
+                    "responses request sends reasoning.effort=medium");
+        ASSERT_TRUE(req_tools.data && strstr(req_tools.data, "\"tools\":[") != NULL,
+                    "responses request includes tools");
+        ASSERT_TRUE(req_tools.data && strstr(req_tools.data, "\"tool_choice\":\"auto\"") != NULL,
+                    "responses request includes tool_choice when tools present");
+        ASSERT_TRUE(req_tools.data && strstr(req_tools.data, "\"reasoning_effort\"") == NULL,
+                    "responses request omits chat-completions reasoning_effort");
+        sb_free(&req_tools);
+
+        StrBuf req_notools;
+        sb_init(&req_notools);
+        pi_build_request_json(m, "sys", &msg, 1, NULL, 0, PI_THINK_MEDIUM, &req_notools);
+        ASSERT_TRUE(req_notools.data && strstr(req_notools.data, "\"tool_choice\"") == NULL,
+                    "responses request omits tool_choice when no tools");
+        sb_free(&req_notools);
+        pi_msg_free(&msg);
+    }
+
+    PiModelInfo custom2;
+    const PiModelInfo *u = pi_resolve_model("openai", "gpt-6.9-test", NULL, &tl, &custom2, err, sizeof(err));
+    ASSERT_TRUE(u != NULL && u->wire == PI_WIRE_OPENAI_RESPONSES && u->supports_thinking,
+                "unlisted openai gpt-6.9-test routes to PI_WIRE_OPENAI_RESPONSES");
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4097,6 +4143,7 @@ int main(void) {
     test_js_ext_calltool_and_settle_gate();
     test_noosfera_vault();
     test_v012_swarm_and_pool();
+    test_openai_responses_routing();
     test_retry_delay_ms();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
