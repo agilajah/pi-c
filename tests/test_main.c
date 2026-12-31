@@ -3123,6 +3123,49 @@ static void test_fireworks_nexus_and_audit_fixes(void) {
     ASSERT_TRUE(fwk && strcmp(fwk, "fw_test_key_123") == 0, "nexus alias resolves FIREWORKS_API_KEY");
     free(fwk);
 
+    /* 1b) Short Fireworks Ultrafast aliases */
+    const PiModelInfo *ud1 = pi_resolve_model(NULL, "fw-deepseek-ultrafast", NULL, &tl, &custom_m, merr, sizeof(merr));
+    ASSERT_TRUE(ud1 && strcmp(ud1->provider, "fireworks-ai") == 0 &&
+                strcmp(ud1->id, "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast") == 0,
+                "fw-deepseek-ultrafast alias resolves");
+    const PiModelInfo *ud2 = pi_resolve_model(NULL, "fireworks/fw-deepseek-ultrafast", NULL, &tl, &custom_m, merr, sizeof(merr));
+    ASSERT_TRUE(ud2 && strcmp(ud2->provider, "fireworks-ai") == 0 &&
+                strcmp(ud2->id, "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast") == 0,
+                "fireworks/fw-deepseek-ultrafast resolves");
+    const PiModelInfo *ug = pi_resolve_model(NULL, "fw-glm-ultrafast", NULL, &tl, &custom_m, merr, sizeof(merr));
+    ASSERT_TRUE(ug && strcmp(ug->provider, "fireworks-ai") == 0 &&
+                strcmp(ug->id, "accounts/fireworks/routers/glm-5p3-flash-ultrafast") == 0,
+                "fw-glm-ultrafast alias resolves");
+    const PiModelInfo *uk = pi_resolve_model(NULL, "fw-kimi-ultrafast", NULL, &tl, &custom_m, merr, sizeof(merr));
+    ASSERT_TRUE(uk && strcmp(uk->provider, "fireworks-ai") == 0 &&
+                strcmp(uk->id, "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast") == 0,
+                "fw-kimi-ultrafast alias resolves");
+
+    /* 1c) Cross-provider subagent routing (does not leak parent base_url/api_key) */
+    {
+        PiModelInfo ant_m = { "anthropic", "claude-sonnet-4-5", NULL, PI_WIRE_ANTHROPIC, 200000, 8192, false, 3.0, 15.0, "https://api.anthropic.com" };
+        PiAgent pag;
+        pi_agent_init(&pag, dir, &ant_m, "sk-ant-parent", PI_THINK_OFF, false, false);
+        free(pag.base_url);
+        pag.base_url = pi_strdup("http://127.0.0.1:9/parent");
+        pag.no_extensions = true;
+
+        bool serr = false;
+        char *sbad = pi_subagent_exec(&pag, "{\"task\":\"hi\",\"provider\":\"bogus-prov\",\"model\":\"nope\"}", &serr);
+        ASSERT_TRUE(serr && sbad && strstr(sbad, "resolution failed") != NULL,
+                    "subagent rejects unknown explicit provider");
+        free(sbad);
+
+        setenv("PI_OFFLINE", "1", 1);
+        serr = false;
+        char *sx = pi_subagent_exec(&pag, "{\"task\":\"hi\",\"provider\":\"fireworks-ai\",\"model\":\"fw-deepseek-ultrafast\"}", &serr);
+        ASSERT_TRUE(serr && sx && strstr(sx, "api.fireworks.ai") != NULL && strstr(sx, "127.0.0.1:9") == NULL,
+                    "cross-provider subagent uses target provider base_url, not parent");
+        free(sx);
+        unsetenv("PI_OFFLINE");
+        pi_agent_free(&pag);
+    }
+
     /* 2) models.json custom gateway support */
     char *mjson = pi_path_join(adir, "models.json");
     const char *mjson_body =

@@ -833,14 +833,6 @@ bool pi_parse_thinking(const char *s, PiThinkingLevel *out) {
     return false;
 }
 
-static char *read_auth_json_key(const char *provider) {
-    PiCredential c;
-    if (!pi_auth_get_credential(provider, NULL, &c)) return NULL;
-    char *tok = c.token ? pi_strdup(c.token) : NULL;
-    pi_cred_free(&c);
-    return tok;
-}
-
 char *pi_get_api_key(const char *provider, const char *override_key) {
     PiCredential c;
     if (pi_auth_get_credential(provider, override_key, &c)) {

@@ -71,6 +71,7 @@ static char *run_single_subagent(
     PiAgent *parent,
     const char *task,
     const char *role,
+    const char *provider_opt,
     const char *model_opt,
     int max_turns,
     bool *is_error
@@ -83,21 +84,29 @@ static char *run_single_subagent(
     const PiModelInfo *use_model = parent->model;
     PiModelInfo custom_m;
     PiThinkingLevel tl = parent->thinking;
-    if (model_opt && model_opt[0]) {
-        char merr[128];
-        const PiModelInfo *resolved = pi_resolve_model(NULL, model_opt, parent->api_key, &tl, &custom_m, merr, sizeof(merr));
-        if (resolved) {
-            use_model = resolved;
+    if ((provider_opt && provider_opt[0]) || (model_opt && model_opt[0])) {
+        char merr[128] = {0};
+        const PiModelInfo *resolved = pi_resolve_model(provider_opt, model_opt, NULL, &tl, &custom_m, merr, sizeof(merr));
+        if (!resolved) {
+            if (is_error) *is_error = true;
+            StrBuf em;
+            sb_init(&em);
+            sb_printf(&em, "subagent model resolution failed: %s", merr[0] ? merr : "unknown model");
+            return sb_take(&em);
         }
+        use_model = resolved;
     }
 
-    pi_agent_init(&child, parent->cwd, use_model, parent->api_key, tl, false, false);
+    bool same_provider = (parent->model && use_model && strcmp(parent->model->provider, use_model->provider) == 0);
+    pi_agent_init(&child, parent->cwd, use_model, same_provider ? parent->api_key : NULL, tl, false, false);
     if (use_model == &custom_m) {
         child.custom_model = custom_m;
         child.model = &child.custom_model;
     }
-    free(child.base_url);
-    child.base_url = parent->base_url ? pi_strdup(parent->base_url) : pi_get_base_url(child.model);
+    if (same_provider && parent->base_url) {
+        free(child.base_url);
+        child.base_url = pi_strdup(parent->base_url);
+    }
     child.depth = parent->depth + 1;
     child.max_turns = max_turns;
     child.no_mcp = parent->no_mcp;
@@ -213,6 +222,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
 
         char **task_strs = (char **)calloc(n, sizeof(char *));
         char **roles = (char **)calloc(n, sizeof(char *));
+        char **providers = (char **)calloc(n, sizeof(char *));
         char **models = (char **)calloc(n, sizeof(char *));
         int *turns = (int *)calloc(n, sizeof(int));
         int *timeouts = (int *)calloc(n, sizeof(int));
@@ -224,12 +234,14 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             JsonVal *it = json_arr_get(tasks, i);
             const char *t = json_get_str(it, "task", "");
             const char *r = json_get_str(it, "role", "worker");
+            const char *pv = json_get_str(it, "provider", NULL);
             const char *m = json_get_str(it, "model", NULL);
             int tm = (int)json_get_num(it, "timeout_ms", default_timeout);
             if (tm < 1000) tm = 1000;
             if (tm > 600000) tm = 600000;
             task_strs[i] = pi_strdup(t);
             roles[i] = pi_strdup(r && r[0] ? r : "worker");
+            providers[i] = pv ? pi_strdup(pv) : NULL;
             models[i] = m ? pi_strdup(m) : NULL;
             turns[i] = (int)json_get_num(it, "max_turns", 15);
             timeouts[i] = tm;
@@ -246,7 +258,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                 }
                 int64_t t0 = pi_now_ms();
                 bool serr = false;
-                results[i] = run_single_subagent(parent, task_strs[i], roles[i], models[i], turns[i], &serr);
+                results[i] = run_single_subagent(parent, task_strs[i], roles[i], providers[i], models[i], turns[i], &serr);
                 elapsed_arr[i] = pi_now_ms() - t0;
                 oks[i] = !serr;
             }
@@ -287,7 +299,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     close_inherited_parent_fds(parent);
 
                     bool serr = false;
-                    char *sr = run_single_subagent(parent, task_strs[i], roles[i], models[i], turns[i], &serr);
+                    char *sr = run_single_subagent(parent, task_strs[i], roles[i], providers[i], models[i], turns[i], &serr);
                     unsigned char status_byte = serr ? 1 : 0;
                     ssize_t w0 = write(fds[1], &status_byte, 1);
                     (void)w0;
@@ -400,10 +412,11 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             sb_printf(&merged, "--- subagent #%zu (%s) ---\n%s", i + 1, roles[i], results[i] ? results[i] : "");
             free(task_strs[i]);
             free(roles[i]);
+            free(providers[i]);
             free(models[i]);
             free(results[i]);
         }
-        free(task_strs); free(roles); free(models); free(turns); free(timeouts);
+        free(task_strs); free(roles); free(providers); free(models); free(turns); free(timeouts);
         free(results); free(oks); free(elapsed_arr);
         if (any_err && is_error) *is_error = true;
         return sb_take(&merged);
@@ -411,6 +424,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
 
     const char *task = json_get_str(args, "task", NULL);
     const char *role = json_get_str(args, "role", "worker");
+    const char *provider_opt = json_get_str(args, "provider", NULL);
     const char *model_opt = json_get_str(args, "model", NULL);
     int max_turns = (int)json_get_num(args, "max_turns", 15);
     if (!task || !task[0]) {
@@ -420,12 +434,14 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
     }
     char *task_copy = pi_strdup(task);
     char *role_copy = pi_strdup(role && role[0] ? role : "worker");
+    char *provider_copy = provider_opt ? pi_strdup(provider_opt) : NULL;
     char *model_copy = model_opt ? pi_strdup(model_opt) : NULL;
     json_free(args);
 
-    char *res = run_single_subagent(parent, task_copy, role_copy, model_copy, max_turns, is_error);
+    char *res = run_single_subagent(parent, task_copy, role_copy, provider_copy, model_copy, max_turns, is_error);
     free(task_copy);
     free(role_copy);
+    free(provider_copy);
     free(model_copy);
     return res;
 }

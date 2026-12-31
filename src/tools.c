@@ -902,7 +902,7 @@ static const PiToolDef kBuiltinTools[] = {
     {
         "subagent",
         "Delegate a task (or parallel 'tasks' array) to isolated child agent(s) with fresh context.",
-        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 8 subagents in parallel\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
+        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"provider\":{\"type\":\"string\",\"description\":\"Optional provider override (e.g. fireworks-ai)\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override (provider/model or alias, e.g. fireworks/fw-deepseek-ultrafast, nexus)\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 8 subagents in parallel\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
     }
 };
 
