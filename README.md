@@ -37,12 +37,12 @@ Measured on Apple Silicon M1 Pro (macOS) with [`arhen/pi-blood`'s `bench/compare
 
 | Benchmark | pi 1.12.0 | pi-blood 0.1.5 | pi-c 0.1.0 |
 |---|---:|---:|---:|
-| Binary size | 99 MB | 14 MB | **1.9 MB** (2.3 MB current) |
-| Print a reply | 428 ms | 19.5 ms | **8.20 ms** |
-| Peak RAM (print reply) | 61.5 MB | 7.92 MB | **1.23 MB** |
-| Resume 2,000 messages | 478 ms | 55.5 ms | **15.2 ms** |
-| 10 reads & 10 edits | 634 ms | 66.4 ms | **18.2 ms** |
-| One HTTPS request (`example.com`) | 579 ms | 522 ms | **117 ms** |
+| Binary size | 99 MB | 14 MB | 🏆 **1.9 MB** (2.3 MB current) |
+| Print a reply | 428 ms | 19.5 ms | 🏆 **8.20 ms** |
+| Peak RAM (print reply) | 61.5 MB | 7.92 MB | 🏆 **1.23 MB** |
+| Resume 2,000 messages | 478 ms | 55.5 ms | 🏆 **15.2 ms** |
+| 10 reads & 10 edits | 634 ms | 66.4 ms | 🏆 **18.2 ms** |
+| One HTTPS request (`example.com`) | 579 ms | 522 ms | 🏆 **117 ms** |
 
 <details>
 <summary>Full 6-port comparison & caveats</summary>
@@ -51,25 +51,25 @@ Speed (ms unless noted, lower is better):
 
 | Benchmark | [pi 1.12.0](https://github.com/earendil-works/pi) | [pi-rust](https://github.com/yannelli/pi-rust) (0.13.26) | [rpi](https://github.com/bigfish1913/pi-rust) (1.5.0) | [pi_agent_rust](https://github.com/Dicklesworthstone/pi_agent_rust) (0.9.0) | [pi-blood](https://github.com/arhen/pi-blood) (0.1.5 / Blood 0.0.23) | pi-c (0.1.0 / FTLC) |
 |---|---:|---:|---:|---:|---:|---:|
-| Binary size | 99 MB | 69 MB | 54 MB | 58 MB | 14 MB | 1.9 MB |
-| Print a reply | 428 | 40.6 | 257 | 55.4 | 19.5 | 8.20 |
-| Print a reply (git + rules + 50 skills) | 478 | 48.7 | 270 | 66.4 | 32.9 | 8.92 |
-| Resume 2,000 messages | 478 | 79.6 | 365 | 789 | 55.5 | 15.2 |
-| 20 bash calls (1 call/turn) | 626 | 215 | 467 | 1,265 | 139 (21 conn) | 193 (1 conn) |
-| 10 reads & 10 edits | 634 | 77.5 | 331 | 326 | 66.4 | 18.2 |
-| Command printing 6.9 MB | 742 | 362 | 698 | 2,950 | 313 | 250 |
-| Codemode: JS CPU loop (20M) | 2,176 | 849 | - | - | 845 | 1,774 |
-| One HTTPS request (`example.com`) | 579 | 140 | 415 | 184 | 522 | 117 |
+| Binary size | 99 MB | 69 MB | 54 MB | 58 MB | 14 MB | 🏆 **1.9 MB** |
+| Print a reply | 428 | 40.6 | 257 | 55.4 | 19.5 | 🏆 **8.20** |
+| Print a reply (git + rules + 50 skills) | 478 | 48.7 | 270 | 66.4 | 32.9 | 🏆 **8.92** |
+| Resume 2,000 messages | 478 | 79.6 | 365 | 789 | 55.5 | 🏆 **15.2** |
+| 20 bash calls (1 call/turn) | 626 | 215 | 467 | 1,265 | 🏆 **139** (21 conn) | 193 (1 conn) |
+| 10 reads & 10 edits | 634 | 77.5 | 331 | 326 | 66.4 | 🏆 **18.2** |
+| Command printing 6.9 MB | 742 | 362 | 698 | 2,950 | 313 | 🏆 **250** |
+| Codemode: JS CPU loop (20M) | 2,176 | 849 | - | - | 🏆 **845** | 1,774 |
+| One HTTPS request (`example.com`) | 579 | 140 | 415 | 184 | 522 | 🏆 **117** |
 
 Peak memory (MB, lower is better):
 
 | Benchmark | pi 1.12.0 | pi-rust | rpi | pi_agent_rust | pi-blood | pi-c |
 |---|---:|---:|---:|---:|---:|---:|
-| Print a reply | 61.5 MB | 21.3 MB | 8.52 MB | 22.6 MB | 7.92 MB | 1.23 MB |
-| Resume 2,000 messages | 70.2 MB | 41.1 MB | 17.8 MB | 78.0 MB | 29.2 MB | 4.73 MB |
-| 10 reads & 10 edits | 65.4 MB | 21.8 MB | 10.8 MB | 23.4 MB | 9.86 MB | 1.58 MB |
-| Command printing 6.9 MB | 92.0 MB | 23.4 MB | 10.3 MB | 63.3 MB | 18.5 MB | 8.86 MB |
-| Codemode: JS CPU loop | 110 MB | 21.6 MB | - | - | 8.95 MB | 1.50 MB |
+| Print a reply | 61.5 MB | 21.3 MB | 8.52 MB | 22.6 MB | 7.92 MB | 🏆 **1.23 MB** |
+| Resume 2,000 messages | 70.2 MB | 41.1 MB | 17.8 MB | 78.0 MB | 29.2 MB | 🏆 **4.73 MB** |
+| 10 reads & 10 edits | 65.4 MB | 21.8 MB | 10.8 MB | 23.4 MB | 9.86 MB | 🏆 **1.58 MB** |
+| Command printing 6.9 MB | 92.0 MB | 23.4 MB | 10.3 MB | 63.3 MB | 18.5 MB | 🏆 **8.86 MB** |
+| Codemode: JS CPU loop | 110 MB | 21.6 MB | - | - | 8.95 MB | 🏆 **1.50 MB** |
 
 Caveats:
 - Most rows hit a local HTTP/1.1 mock server. Against real cloud models, inference latency dominates wall time.
