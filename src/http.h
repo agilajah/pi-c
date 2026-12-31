@@ -52,4 +52,17 @@ bool http_get_json(
     StrBuf *err_buf
 );
 
+bool http_get_bounded(
+    const char *url,
+    const char **headers,
+    size_t max_bytes,
+    bool follow_redirects,
+    StrBuf *resp_buf,
+    char **redirect_url_out,
+    bool *truncated_out,
+    volatile sig_atomic_t *abort_flag,
+    int *out_status,
+    StrBuf *err_buf
+);
+
 #endif /* PI_HTTP_H */

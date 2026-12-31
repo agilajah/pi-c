@@ -1514,13 +1514,28 @@ static void render_frame(TuiState *ts) {
     if (strcmp(ts->last_ui_title, ts->ag->js_ext.ui_title) != 0) {
         snprintf(ts->last_ui_title, sizeof(ts->last_ui_title), "%s", ts->ag->js_ext.ui_title);
         if (ts->last_ui_title[0]) {
-            fprintf(stdout, "\x1b]2;%s\x07", ts->last_ui_title);
-            fflush(stdout);
+            char safe_title[sizeof(ts->last_ui_title)];
+            size_t sti = 0;
+            for (size_t i = 0; ts->last_ui_title[i] && sti + 1 < sizeof(safe_title); i++) {
+                unsigned char c = (unsigned char)ts->last_ui_title[i];
+                if (c < 0x20 || c == 0x7f) continue;
+                safe_title[sti++] = (char)c;
+            }
+            safe_title[sti] = '\0';
+            if (safe_title[0]) {
+                fprintf(stdout, "\x1b]2;%s\x07", safe_title);
+                fflush(stdout);
+            }
         }
     }
 
     int footer_h = 2;
     int editor_box_h = ed_vis + 2; /* top border + input lines + bottom border */
+    int max_widgets = rows - footer_h - editor_box_h - ac_h - mod_h - 2;
+    if (max_widgets < 0) max_widgets = 0;
+    if ((int)w_above_n > max_widgets) w_above_n = (size_t)max_widgets;
+    int rem_widgets = max_widgets - (int)w_above_n;
+    if ((int)w_below_n > rem_widgets) w_below_n = (size_t)(rem_widgets > 0 ? rem_widgets : 0);
     int view_h = rows - footer_h - editor_box_h - ac_h - mod_h - (int)w_above_n - (int)w_below_n;
     if (view_h < 2) view_h = 2;
 

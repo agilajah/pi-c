@@ -77,7 +77,7 @@ Caveats:
 - `pi-c` uses native POSIX sockets with keep-alive for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library). On the HTTPS row, `PI_OFFLINE` was unset for all ports so `pi-c` hit `https://example.com` directly (`70.7 ms`, `68.1–73.9 ms`).
 - `pi-rust` (`844 ms`) and `pi-blood` (`970 ms`) beat `pi-c` (`1,105 ms`) on the 20M QuickJS CPU loop because FTLC compiles QuickJS with lighter codegen than LLVM/clang `-O2`. `rpi` (`51.7 ms`) and `pi-blood` (`62.9 ms`) edge out `pi-c` (`70.7 ms`) on the single HTTPS request.
 - Streaming bash capture uses a bounded head/tail ring buffer, keeping peak RAM on the 6.9 MB bash output test at `2.05 MB` (down from `8.86 MB`).
-- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 541 unit tests and 17 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent`, Swarm mode, `ask`, `web_fetch`/`web_search`, `checkpoint`/`/undo`, lazy `lsp`, `pi config`, project-trusted `thinkingBudgets`, 41/41 ExtensionAPI events, `ctx.ui` status/widgets/overlays, starter JS extensions, and bidirectional RPC). See [`parity/matrix.tsv`](parity/matrix.tsv) or run `make parity` (49/49 done, 100.0%).
+- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 580 unit tests and 17 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent`, Swarm mode, `ask`, `web_fetch`/`web_search`, `checkpoint`/`/undo`, lazy `lsp`, `pi config`, project-trusted `thinkingBudgets`, 41/41 ExtensionAPI events, `ctx.ui` status/widgets/overlays, starter JS extensions, and bidirectional RPC). See [`parity/matrix.tsv`](parity/matrix.tsv) or run `make parity` (49/49 done, 100.0%).
 
 </details>
 
@@ -126,7 +126,7 @@ PI_EXTENSION(hello) {
 
 - Account OAuth / device code: `openai-codex`, `github-copilot`, `kimi-coding`, `anthropic`.
 - Official Google CLIs over ACP stdio (no unofficial consumer OAuth): `agy-acp` (`agy acp --stdio`) and `gemini-acp` (`gemini --acp`).
-- API-key and local providers: `google`, `google-vertex` (Express API key and `gcloud` ADC), `opencode`, `opencode-go`, `ollama` (local and cloud), `amazon-bedrock` (pure-C SigV4), `openrouter`, and the rest of the upstream catalog.
+- API-key and local providers: `google`, `google-vertex` (Express API key and `gcloud` ADC), `fireworks-ai` (including Nexus auto router via `--provider fireworks-ai --model nexus` or `accounts/fireworks/routers/auto`), `opencode`, `opencode-go`, `ollama` (local and cloud), `amazon-bedrock` (pure-C SigV4), `openrouter`, custom `models.json` gateways (`api`, `apiKey`, `headers`, `cost`), and the rest of the upstream catalog.
 
 ## Extensions
 

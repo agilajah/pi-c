@@ -706,14 +706,56 @@ static void js_ext_emit_ui_change(PiJsExtRuntime *jrt, const char *kind, const c
     }
 }
 
+static char *sanitize_ui_text(const char *s) {
+    StrBuf sb;
+    sb_init(&sb);
+    const unsigned char *p = (const unsigned char *)(s ? s : "");
+    while (*p) {
+        if (*p == 0x1b) {
+            p++;
+            if (*p == '[') {
+                p++;
+                while (*p && !(*p >= 0x40 && *p <= 0x7e)) p++;
+                if (*p) p++;
+            } else if (*p == ']') {
+                p++;
+                while (*p) {
+                    if (*p == 0x07) { p++; break; }
+                    if (*p == 0x1b && p[1] == '\\') { p += 2; break; }
+                    p++;
+                }
+            }
+            continue;
+        }
+        if (*p == '\t' || *p == '\n' || *p == '\r') {
+            sb_putc(&sb, ' ');
+            p++;
+            continue;
+        }
+        if (*p < 0x20 || *p == 0x7f) {
+            p++;
+            continue;
+        }
+        sb_putc(&sb, (char)*p++);
+    }
+    return sb_take(&sb);
+}
+
 static JSValue js_ext_ui_set_status(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     PiJsExtRuntime *jrt = (PiJsExtRuntime *)JS_GetContextOpaque(ctx);
     if (!jrt || argc < 1 || !JS_IsString(argv[0])) return JS_UNDEFINED;
-    char *key = js_val_to_cstr(ctx, argv[0]);
+    char *raw_key = js_val_to_cstr(ctx, argv[0]);
+    char *key = sanitize_ui_text(raw_key);
+    free(raw_key);
     if (!key || !key[0]) { free(key); return JS_UNDEFINED; }
     bool clear = (argc < 2 || JS_IsUndefined(argv[1]) || JS_IsNull(argv[1]));
-    char *text = clear ? NULL : js_val_to_cstr(ctx, argv[1]);
+    char *text = NULL;
+    if (!clear) {
+        char *raw_text = js_val_to_cstr(ctx, argv[1]);
+        text = sanitize_ui_text(raw_text);
+        free(raw_text);
+    }
     if (clear || !text || !text[0]) {
         for (size_t i = 0; i < jrt->ui_status_count; i++) {
             if (strcmp(jrt->ui_statuses[i].key, key) == 0) {
@@ -771,7 +813,9 @@ static size_t js_val_to_widget_lines(JSContext *ctx, JSValueConst val, char ***o
             if (lines) {
                 for (uint32_t i = 0; i < alen; i++) {
                     JSValue it = JS_GetPropertyUint32(ctx, val, i);
-                    lines[n++] = js_val_to_cstr(ctx, it);
+                    char *raw = js_val_to_cstr(ctx, it);
+                    lines[n++] = sanitize_ui_text(raw);
+                    free(raw);
                     JS_FreeValue(ctx, it);
                 }
             }
@@ -785,7 +829,7 @@ static size_t js_val_to_widget_lines(JSContext *ctx, JSValueConst val, char ***o
                 while (*p && n < PI_JS_MAX_WIDGET_LINES) {
                     char *nl = strchr(p, '\n');
                     if (nl) *nl = '\0';
-                    lines[n++] = pi_strdup(p);
+                    lines[n++] = sanitize_ui_text(p);
                     if (!nl) break;
                     p = nl + 1;
                 }
@@ -909,7 +953,9 @@ static JSValue js_ext_ui_set_title(JSContext *ctx, JSValueConst this_val, int ar
     if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
         jrt->ui_title[0] = '\0';
     } else {
-        char *t = js_val_to_cstr(ctx, argv[0]);
+        char *raw_t = js_val_to_cstr(ctx, argv[0]);
+        char *t = sanitize_ui_text(raw_t);
+        free(raw_t);
         snprintf(jrt->ui_title, sizeof(jrt->ui_title), "%s", t ? t : "");
         free(t);
     }
@@ -927,7 +973,9 @@ static JSValue js_ext_ui_set_working_message(JSContext *ctx, JSValueConst this_v
     if (argc < 1 || JS_IsUndefined(argv[0]) || JS_IsNull(argv[0])) {
         jrt->ui_working_msg[0] = '\0';
     } else {
-        char *m = js_val_to_cstr(ctx, argv[0]);
+        char *raw_m = js_val_to_cstr(ctx, argv[0]);
+        char *m = sanitize_ui_text(raw_m);
+        free(raw_m);
         snprintf(jrt->ui_working_msg, sizeof(jrt->ui_working_msg), "%s", m ? m : "");
         free(m);
     }
@@ -1586,6 +1634,17 @@ static JSValue js_ext_get_usage(JSContext *ctx, JSValueConst this_val, int argc,
     return obj;
 }
 
+static JSValue js_ext_get_env(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_UNDEFINED;
+    char *name = js_val_to_cstr(ctx, argv[0]);
+    if (!name || !name[0]) { free(name); return JS_UNDEFINED; }
+    const char *val = getenv(name);
+    free(name);
+    if (!val) return JS_UNDEFINED;
+    return JS_NewString(ctx, val);
+}
+
 static bool ensure_js_ext_vm(PiJsExtRuntime *jrt) {
     if (jrt->rt && jrt->ctx) return true;
     JSRuntime *rt = JS_NewRuntime();
@@ -1612,6 +1671,7 @@ static bool ensure_js_ext_vm(PiJsExtRuntime *jrt) {
     JS_SetPropertyStr(ctx, pi_obj, "getCommands", JS_NewCFunction(ctx, js_ext_get_commands, "getCommands", 0));
     JS_SetPropertyStr(ctx, pi_obj, "getAllTools", JS_NewCFunction(ctx, js_ext_get_all_tools, "getAllTools", 0));
     JS_SetPropertyStr(ctx, pi_obj, "getUsage", JS_NewCFunction(ctx, js_ext_get_usage, "getUsage", 0));
+    JS_SetPropertyStr(ctx, pi_obj, "getEnv", JS_NewCFunction(ctx, js_ext_get_env, "getEnv", 1));
     JS_SetPropertyStr(ctx, global, "pi", pi_obj);
     JS_FreeValue(ctx, global);
 
@@ -2547,6 +2607,19 @@ static char *sanitize_header_part(const char *s) {
     return sb_take(&sb);
 }
 
+static bool is_blocked_ext_header(const char *name) {
+    static const char *const kBlocked[] = {
+        "host", "content-length", "transfer-encoding", "connection",
+        "authorization", "x-api-key", "x-goog-api-key", "api-key",
+        "proxy-authorization", "cookie", NULL
+    };
+    if (!name || !name[0]) return true;
+    for (int i = 0; kBlocked[i]; i++) {
+        if (pi_strcasecmp(name, kBlocked[i]) == 0) return true;
+    }
+    return false;
+}
+
 static void collect_headers_from_js_obj(JSContext *ctx, JSValueConst obj, char ***hdrs, size_t *count) {
     if (!JS_IsObject(obj)) return;
     JSPropertyEnum *tab = NULL;
@@ -2560,7 +2633,7 @@ static void collect_headers_from_js_obj(JSContext *ctx, JSValueConst obj, char *
             char *rawv = js_val_to_cstr(ctx, v);
             char *sv = sanitize_header_part(rawv);
             free(rawv);
-            if (sk[0] && !strchr(sk, ':')) {
+            if (sk[0] && !strchr(sk, ':') && !is_blocked_ext_header(sk)) {
                 StrBuf line; sb_init(&line);
                 sb_printf(&line, "%s: %s", sk, sv);
                 char **nh = (char **)realloc(*hdrs, (*count + 1) * sizeof(char *));

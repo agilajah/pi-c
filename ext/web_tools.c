@@ -3,15 +3,30 @@
 #include "../src/json.h"
 #include "../src/str.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+
+#define WEB_FETCH_MAX_BYTES  (2U * 1024U * 1024U)
+#define WEB_SEARCH_MAX_BYTES (1U * 1024U * 1024U)
+#define WEB_MAX_REDIRECTS    5
 
 static volatile sig_atomic_t *g_web_abort = NULL;
 
 static bool web_is_offline(void) {
     const char *v = getenv("PI_OFFLINE");
+    if (!v || !v[0]) return false;
+    return strcmp(v, "1") == 0 || pi_strcasecmp(v, "true") == 0;
+}
+
+static bool web_allow_private_fetch(void) {
+    const char *v = getenv("PI_ALLOW_PRIVATE_FETCH");
     if (!v || !v[0]) return false;
     return strcmp(v, "1") == 0 || pi_strcasecmp(v, "true") == 0;
 }
@@ -24,6 +39,175 @@ static bool is_valid_http_url(const char *url) {
         if (c <= 0x20 || c == 0x7f) return false;
     }
     return true;
+}
+
+static bool web_is_private_ipv4(uint32_t ip) {
+    uint8_t a = (uint8_t)((ip >> 24) & 0xff);
+    uint8_t b = (uint8_t)((ip >> 16) & 0xff);
+    uint8_t c = (uint8_t)((ip >> 8) & 0xff);
+    if (a == 0) return true;                          /* 0.0.0.0/8 */
+    if (a == 10) return true;                         /* 10.0.0.0/8 */
+    if (a == 100 && b >= 64 && b <= 127) return true; /* 100.64.0.0/10 */
+    if (a == 127) return true;                        /* 127.0.0.0/8 */
+    if (a == 169 && b == 254) return true;            /* 169.254.0.0/16 */
+    if (a == 172 && b >= 16 && b <= 31) return true;  /* 172.16.0.0/12 */
+    if (a == 192 && b == 0 && c == 0) return true;    /* 192.0.0.0/24 */
+    if (a == 192 && b == 168) return true;            /* 192.168.0.0/16 */
+    if (a >= 224) return true;                        /* 224.0.0.0/4 multicast + 240/4 reserved */
+    return false;
+}
+
+static bool web_is_private_ipv6(const uint8_t b[16]) {
+    bool all_zero = true;
+    for (int i = 0; i < 16; i++) {
+        if (b[i] != 0) { all_zero = false; break; }
+    }
+    if (all_zero) return true;                                  /* :: */
+    bool is_loopback = true;
+    for (int i = 0; i < 15; i++) {
+        if (b[i] != 0) { is_loopback = false; break; }
+    }
+    if (is_loopback && b[15] == 1) return true;                 /* ::1 */
+    if ((b[0] & 0xfe) == 0xfc) return true;                     /* fc00::/7 */
+    if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return true;     /* fe80::/10 */
+    if (b[0] == 0xff) return true;                              /* ff00::/8 */
+    bool is_v4_mapped = true;
+    for (int i = 0; i < 10; i++) {
+        if (b[i] != 0) { is_v4_mapped = false; break; }
+    }
+    if (is_v4_mapped && b[10] == 0xff && b[11] == 0xff) {
+        uint32_t ip = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                      ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+        return web_is_private_ipv4(ip);
+    }
+    return false;
+}
+
+static char *web_extract_host(const char *url) {
+    const char *p = strstr(url, "://");
+    if (!p) return NULL;
+    p += 3;
+    const char *end = p;
+    while (*end && *end != '/' && *end != '?' && *end != '#') end++;
+    const char *at = NULL;
+    for (const char *q = p; q < end; q++) {
+        if (*q == '@') at = q;
+    }
+    if (at) p = at + 1;
+    if (p >= end) return NULL;
+    if (*p == '[') {
+        const char *rb = (const char *)memchr(p + 1, ']', (size_t)(end - (p + 1)));
+        if (!rb) return NULL;
+        return pi_strndup(p + 1, (size_t)(rb - (p + 1)));
+    }
+    const char *col = (const char *)memchr(p, ':', (size_t)(end - p));
+    const char *hend = col ? col : end;
+    if (hend <= p) return NULL;
+    return pi_strndup(p, (size_t)(hend - p));
+}
+
+static bool web_is_blocked_hostname(const char *host) {
+    if (!host || !host[0]) return true;
+    char low[256];
+    size_t i = 0;
+    for (; host[i] && i + 1 < sizeof(low); i++) {
+        low[i] = (char)tolower((unsigned char)host[i]);
+    }
+    low[i] = '\0';
+    while (i > 0 && low[i - 1] == '.') low[--i] = '\0';
+    if (strcmp(low, "localhost") == 0) return true;
+    if (pi_ends_with(low, ".localhost")) return true;
+    if (pi_ends_with(low, ".local")) return true;
+    if (pi_ends_with(low, ".internal")) return true;
+    if (strcmp(low, "metadata.google.internal") == 0) return true;
+    if (strcmp(low, "metadata.goog") == 0) return true;
+    return false;
+}
+
+static bool web_validate_url_target(const char *url, char *reason_buf, size_t reason_cap) {
+    if (!is_valid_http_url(url)) {
+        snprintf(reason_buf, reason_cap, "web_fetch requires a valid http:// or https:// URL without spaces or control characters.");
+        return false;
+    }
+    if (web_allow_private_fetch()) return true;
+
+    char *host = web_extract_host(url);
+    if (!host || !host[0] || web_is_blocked_hostname(host)) {
+        snprintf(reason_buf, reason_cap, "web_fetch blocked private/local host '%s' (SSRF protection; set PI_ALLOW_PRIVATE_FETCH=1 to override).", host ? host : "");
+        free(host);
+        return false;
+    }
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    struct addrinfo *res = NULL;
+    int grc = getaddrinfo(host, NULL, &hints, &res);
+    if (grc != 0 || !res) {
+        snprintf(reason_buf, reason_cap, "web_fetch cannot resolve host '%s'.", host);
+        free(host);
+        return false;
+    }
+
+    bool blocked = false;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (ai->ai_family == AF_INET) {
+            struct sockaddr_in *sin = (struct sockaddr_in *)ai->ai_addr;
+            uint32_t ip = ntohl(sin->sin_addr.s_addr);
+            if (web_is_private_ipv4(ip)) { blocked = true; break; }
+        } else if (ai->ai_family == AF_INET6) {
+            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ai->ai_addr;
+            if (web_is_private_ipv6(sin6->sin6_addr.s6_addr)) { blocked = true; break; }
+        }
+    }
+    freeaddrinfo(res);
+    if (blocked) {
+        snprintf(reason_buf, reason_cap, "web_fetch blocked private/loopback/metadata target '%s' (SSRF protection; set PI_ALLOW_PRIVATE_FETCH=1 to override).", host);
+        free(host);
+        return false;
+    }
+    free(host);
+    return true;
+}
+
+static char *web_resolve_redirect_url(const char *base_url, const char *location) {
+    if (!location || !location[0]) return NULL;
+    if (pi_starts_with(location, "http://") || pi_starts_with(location, "https://")) {
+        return pi_strdup(location);
+    }
+    const char *sep = strstr(base_url, "://");
+    if (!sep) return NULL;
+    size_t scheme_len = (size_t)(sep - base_url);
+    if (location[0] == '/' && location[1] == '/') {
+        StrBuf sb; sb_init(&sb);
+        sb_putn(&sb, base_url, scheme_len);
+        sb_putc(&sb, ':');
+        sb_puts(&sb, location);
+        return sb_take(&sb);
+    }
+    const char *auth_start = sep + 3;
+    const char *path_start = strchr(auth_start, '/');
+    size_t origin_len = path_start ? (size_t)(path_start - base_url) : strlen(base_url);
+    StrBuf sb; sb_init(&sb);
+    sb_putn(&sb, base_url, origin_len);
+    if (location[0] == '/') {
+        sb_puts(&sb, location);
+    } else if (path_start) {
+        const char *q = strpbrk(path_start, "?#");
+        size_t plen = q ? (size_t)(q - path_start) : strlen(path_start);
+        const char *last_sl = NULL;
+        for (size_t i = 0; i < plen; i++) {
+            if (path_start[i] == '/') last_sl = path_start + i;
+        }
+        if (last_sl) sb_putn(&sb, path_start, (size_t)(last_sl - path_start) + 1);
+        else sb_putc(&sb, '/');
+        sb_puts(&sb, location);
+    } else {
+        sb_putc(&sb, '/');
+        sb_puts(&sb, location);
+    }
+    return sb_take(&sb);
 }
 
 static char *url_encode(const char *s) {
@@ -325,13 +509,7 @@ static char *web_fetch_execute(const char *args_json, void *userdata, bool *is_e
     if (max_chars < 256) max_chars = 256;
     if (max_chars > 100000) max_chars = 100000;
 
-    if (!is_valid_http_url(url)) {
-        json_free(args);
-        if (is_error) *is_error = true;
-        return pi_strdup("web_fetch requires a valid http:// or https:// URL without spaces or control characters.");
-    }
-
-    char *url_copy = pi_strdup(url);
+    char *url_copy = pi_strdup(url ? url : "");
     json_free(args);
 
     const char *headers[] = {
@@ -344,7 +522,51 @@ static char *web_fetch_execute(const char *args_json, void *userdata, bool *is_e
     sb_init(&resp);
     sb_init(&err);
     int status = 0;
-    bool ok = http_get_json(url_copy, headers, &resp, g_web_abort, &status, &err);
+    bool byte_trunc = false;
+    bool ok = false;
+
+    for (int hop = 0; hop <= WEB_MAX_REDIRECTS; hop++) {
+        char reason[256] = {0};
+        if (!web_validate_url_target(url_copy, reason, sizeof(reason))) {
+            if (is_error) *is_error = true;
+            free(url_copy);
+            sb_free(&resp);
+            sb_free(&err);
+            return pi_strdup(reason);
+        }
+        sb_reset(&resp);
+        sb_reset(&err);
+        char *redir = NULL;
+        byte_trunc = false;
+        status = 0;
+        ok = http_get_bounded(url_copy, headers, WEB_FETCH_MAX_BYTES, false, &resp, &redir, &byte_trunc, g_web_abort, &status, &err);
+        if (!ok) {
+            free(redir);
+            break;
+        }
+        bool is_redir = (status == 301 || status == 302 || status == 303 || status == 307 || status == 308);
+        if (is_redir && redir && redir[0]) {
+            if (hop == WEB_MAX_REDIRECTS) {
+                free(redir);
+                ok = false;
+                sb_puts(&err, "too many redirects");
+                break;
+            }
+            char *next_url = web_resolve_redirect_url(url_copy, redir);
+            free(redir);
+            if (!next_url) {
+                ok = false;
+                sb_puts(&err, "invalid redirect location");
+                break;
+            }
+            free(url_copy);
+            url_copy = next_url;
+            continue;
+        }
+        free(redir);
+        break;
+    }
+
     if (!ok) {
         if (is_error) *is_error = true;
         StrBuf msg;
@@ -377,6 +599,8 @@ static char *web_fetch_execute(const char *args_json, void *userdata, bool *is_e
     sb_printf(&out, "URL: %s (HTTP %d)\n\n%s", url_copy, status, body);
     if (truncated) {
         sb_printf(&out, "\n\n... (truncated at %d chars)", max_chars);
+    } else if (byte_trunc) {
+        sb_printf(&out, "\n\n... (response capped at %u bytes)", WEB_FETCH_MAX_BYTES);
     }
     free(url_copy);
     free(body);
@@ -592,7 +816,7 @@ static char *web_search_execute(const char *args_json, void *userdata, bool *is_
         sb_printf(&url, "%s%sq=%s&count=%d", override_url, strchr(override_url, '?') ? "&" : "?", enc, count);
         free(enc);
         const char *headers[] = { "User-Agent: pi-c/0.1", NULL };
-        ok = http_get_json(url.data, headers, &resp, g_web_abort, &status, &err);
+        ok = http_get_bounded(url.data, headers, WEB_SEARCH_MAX_BYTES, true, &resp, NULL, NULL, g_web_abort, &status, &err);
         sb_free(&url);
         used_backend = pi_strdup("custom");
     } else if (strcmp(prov, "tavily") == 0 || (strcmp(prov, "auto") == 0 && tavily_key && tavily_key[0])) {
@@ -626,7 +850,7 @@ static char *web_search_execute(const char *args_json, void *userdata, bool *is_
         sb_printf(&tok_hdr, "X-Subscription-Token: %s", brave_key);
         free(enc);
         const char *headers[] = { tok_hdr.data, "Accept: application/json", "User-Agent: pi-c/0.1", NULL };
-        ok = http_get_json(url.data, headers, &resp, g_web_abort, &status, &err);
+        ok = http_get_bounded(url.data, headers, WEB_SEARCH_MAX_BYTES, true, &resp, NULL, NULL, g_web_abort, &status, &err);
         sb_free(&url);
         sb_free(&tok_hdr);
         used_backend = pi_strdup("brave");
@@ -655,7 +879,7 @@ static char *web_search_execute(const char *args_json, void *userdata, bool *is_
         sb_printf(&url, "https://html.duckduckgo.com/html/?q=%s", enc);
         free(enc);
         const char *headers[] = { "User-Agent: Mozilla/5.0 pi-c/0.1", "Accept: text/html", NULL };
-        ok = http_get_json(url.data, headers, &resp, g_web_abort, &status, &err);
+        ok = http_get_bounded(url.data, headers, WEB_SEARCH_MAX_BYTES, true, &resp, NULL, NULL, g_web_abort, &status, &err);
         sb_free(&url);
         expect_ddg = true;
         used_backend = pi_strdup("ddg");

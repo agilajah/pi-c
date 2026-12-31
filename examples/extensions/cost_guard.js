@@ -15,9 +15,9 @@ export default function (pi) {
   let offsetCacheWrite = 0;
 
   try {
-    const r = pi.exec("printenv", ["PI_BUDGET_USD"], { timeout: 2000 });
-    if (r && r.code === 0) {
-      const parsed = parseFloat((r.stdout || "").trim());
+    const rawBudget = pi.getEnv ? pi.getEnv("PI_BUDGET_USD") : undefined;
+    if (rawBudget) {
+      const parsed = parseFloat(String(rawBudget).trim());
       if (isFinite(parsed) && parsed > 0) limitUsd = parsed;
     }
   } catch (_e) {}

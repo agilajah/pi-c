@@ -53,9 +53,22 @@ export default function (pi) {
   pi.on("tool_call", (ev, ctx) => {
     if (!ev || ev.toolName !== "bash") return;
     const cmd = (ev.input && ev.input.command) ? String(ev.input.command) : "";
-    if (!/\bgit\s+commit\b/.test(cmd)) return;
+    if (!/\bgit\b[\s\S]*\bcommit\b/.test(cmd)) return;
 
-    const r = runDiff(true, ctx && ctx.cwd);
+    let diffCwd = ctx && ctx.cwd;
+    const cm = cmd.match(/\bgit\s+(?:.*?\s)?-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/);
+    if (cm) {
+      const dir = cm[1] || cm[2] || cm[3];
+      if (dir) {
+        if (dir.startsWith("/") || !diffCwd) {
+          diffCwd = dir;
+        } else {
+          diffCwd = diffCwd.replace(/\/+$/, "") + "/" + dir;
+        }
+      }
+    }
+
+    const r = runDiff(true, diffCwd);
     if (r.ok && r.findings.length > 0) {
       return {
         block: true,

@@ -1,5 +1,6 @@
 #include "pi_ext.h"
 #include "../src/json.h"
+#include "../src/provider.h"
 #include "../src/str.h"
 #include "../src/tools.h"
 
@@ -129,12 +130,19 @@ static void parse_model_spec(
             *colon = '\0';
         }
 
-        /* Extract optional provider/model split on the first '/'. */
-        char *slash = strchr(p, '/');
+        /* Extract optional provider/model split on the first '/' only when no
+         * explicit provider is supplied and the prefix is a known provider. */
+        bool has_explicit_prov = (explicit_prov && explicit_prov[0]);
+        char *slash = has_explicit_prov ? NULL : strchr(p, '/');
         if (slash && slash != p && slash[1] != '\0') {
-            *slash = '\0';
-            *out_prov = pi_strdup(p);
-            *out_model = pi_strdup(slash + 1);
+            char *maybe_prov = pi_strndup(p, (size_t)(slash - p));
+            if (pi_provider_is_known(maybe_prov)) {
+                *out_prov = maybe_prov;
+                *out_model = pi_strdup(slash + 1);
+            } else {
+                free(maybe_prov);
+                *out_model = pi_strdup(p);
+            }
         } else if (p[0]) {
             *out_model = pi_strdup(p);
         }

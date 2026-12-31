@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,8 @@
 
 #define LSP_MAX_SERVERS 4
 #define LSP_MAX_DOCS 64
+#define LSP_MAX_MSG_BYTES (16U * 1024U * 1024U)
+#define LSP_MAX_RX_BYTES  (16U * 1024U * 1024U + 65536U)
 
 typedef struct LspDoc {
     char uri[640];
@@ -41,8 +44,15 @@ typedef struct LspServer {
 } LspServer;
 
 static LspServer g_servers[LSP_MAX_SERVERS];
+static const PiExtContext *g_lsp_ctx = NULL;
 static char g_lsp_cwd[512] = "";
 static bool g_lsp_atexit = false;
+
+static const char *lsp_effective_cwd(void) {
+    if (g_lsp_ctx && g_lsp_ctx->cwd && g_lsp_ctx->cwd[0]) return g_lsp_ctx->cwd;
+    if (g_lsp_cwd[0]) return g_lsp_cwd;
+    return ".";
+}
 
 static uint64_t fnv1a_hash(const char *s, size_t n) {
     uint64_t h = 1469598103934665603ULL;
@@ -303,25 +313,47 @@ static bool lsp_extract_message(LspServer *s, char **out_json) {
 
     size_t content_len = 0;
     bool found_cl = false;
+    bool bad_cl = false;
     const char *p = s->rx.data;
     while (p < hdr_end) {
         if ((size_t)(hdr_end - p) >= 15 && lsp_hdr_is_cl(p)) {
-            content_len = (size_t)strtoul(p + 15, NULL, 10);
-            found_cl = true;
+            const char *val = p + 15;
+            while (val < hdr_end && (*val == ' ' || *val == '\t')) val++;
+            if (val >= hdr_end || *val == '-' || !isdigit((unsigned char)*val)) {
+                bad_cl = true;
+            } else {
+                errno = 0;
+                char *ep = NULL;
+                unsigned long cl = strtoul(val, &ep, 10);
+                if (ep == val || errno == ERANGE || cl > LSP_MAX_MSG_BYTES) {
+                    bad_cl = true;
+                } else {
+                    content_len = (size_t)cl;
+                    found_cl = true;
+                }
+            }
             break;
         }
         const char *nl = (const char *)memchr(p, '\n', (size_t)(hdr_end - p));
         if (!nl) break;
         p = nl + 1;
     }
-    if (!found_cl) {
-        /* Skip malformed header block. */
+    if (!found_cl || bad_cl) {
+        /* Skip malformed or oversized header block without overflowing. */
         size_t drop = hdr_len + 4;
-        memmove(s->rx.data, s->rx.data + drop, s->rx.len - drop + 1);
-        s->rx.len -= drop;
+        if (drop >= s->rx.len) {
+            sb_reset(&s->rx);
+        } else {
+            memmove(s->rx.data, s->rx.data + drop, s->rx.len - drop + 1);
+            s->rx.len -= drop;
+        }
         return false;
     }
 
+    if (hdr_len > SIZE_MAX - 4 || content_len > SIZE_MAX - (hdr_len + 4)) {
+        sb_reset(&s->rx);
+        return false;
+    }
     size_t total = hdr_len + 4 + content_len;
     if (s->rx.len < total) return false;
 
@@ -384,6 +416,10 @@ static JsonVal *lsp_poll_until(LspServer *s, int want_id, const char *want_diags
             ssize_t n;
             bool got_any = false;
             while ((n = read(s->from_fd, buf, sizeof(buf))) > 0) {
+                if (s->rx.len + (size_t)n > LSP_MAX_RX_BYTES) {
+                    sb_reset(&s->rx);
+                    return NULL;
+                }
                 sb_putn(&s->rx, buf, (size_t)n);
                 got_any = true;
             }
@@ -416,8 +452,17 @@ static void lsp_stop_server(LspServer *s) {
         }
         if (s->pid > 0) {
             (void)kill(s->pid, SIGTERM);
-            (void)waitpid(s->pid, &st, 0);
-            s->pid = -1;
+            int64_t kill_end = pi_now_ms() + 500;
+            while (pi_now_ms() < kill_end) {
+                if (waitpid(s->pid, &st, WNOHANG) != 0) { s->pid = -1; break; }
+                struct pollfd pf = { .fd = -1, .events = 0, .revents = 0 };
+                (void)poll(&pf, 0, 20);
+            }
+            if (s->pid > 0) {
+                (void)kill(s->pid, SIGKILL);
+                (void)waitpid(s->pid, &st, 0);
+                s->pid = -1;
+            }
         }
     }
     for (int i = 0; i < s->doc_count; i++) free(s->docs[i].diags_text);
@@ -461,7 +506,7 @@ static LspServer *lsp_ensure_server(const char *ext, const char *root, char *err
         slot = 0;
     }
 
-    /* Split cmd on whitespace into argv (no shell). */
+    /* Split cmd into argv respecting single/double quotes (no shell). */
     char cmd_copy[256];
     snprintf(cmd_copy, sizeof(cmd_copy), "%s", cmd);
     char *argv[17];
@@ -470,9 +515,26 @@ static LspServer *lsp_ensure_server(const char *ext, const char *root, char *err
     while (*p && argc < 16) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
-        argv[argc++] = p;
-        while (*p && !isspace((unsigned char)*p)) p++;
-        if (*p) *p++ = '\0';
+        char *dst = p;
+        char *start = dst;
+        while (*p && !isspace((unsigned char)*p)) {
+            if (*p == '\'' || *p == '"') {
+                char q = *p++;
+                while (*p && *p != q) {
+                    if (q == '"' && *p == '\\' && (p[1] == '"' || p[1] == '\\')) p++;
+                    *dst++ = *p++;
+                }
+                if (*p == q) p++;
+            } else if (*p == '\\' && p[1]) {
+                p++;
+                *dst++ = *p++;
+            } else {
+                *dst++ = *p++;
+            }
+        }
+        if (*p) p++;
+        *dst = '\0';
+        argv[argc++] = start;
     }
     argv[argc] = NULL;
     if (argc == 0) {
@@ -766,7 +828,7 @@ static char *lsp_execute(const char *args_json, void *userdata, bool *is_error) 
         return lsp_status_text();
     }
 
-    const char *cwd = g_lsp_cwd[0] ? g_lsp_cwd : ".";
+    const char *cwd = lsp_effective_cwd();
     char *abs_path = (rel_path && rel_path[0]) ? pi_path_resolve(cwd, rel_path) : NULL;
     const char *ext = abs_path ? file_ext(abs_path) : ".c";
 
@@ -901,8 +963,9 @@ static char *lsp_execute(const char *args_json, void *userdata, bool *is_error) 
 
 static void lsp_on_session_start(PiExtContext *ctx, void *userdata) {
     (void)userdata;
+    g_lsp_ctx = ctx;
     if (ctx && ctx->cwd && ctx->cwd[0]) {
-        snprintf(g_lsp_cwd, sizeof(g_lsp_cwd), "%s", ctx->cwd);
+        g_lsp_cwd[0] = '\0';
     }
 }
 

@@ -1250,6 +1250,11 @@ class OmpHandler(http.server.BaseHTTPRequestHandler):
                 sse({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"v1","function":{"name":"verify_project","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})
             else:
                 sse({"choices":[{"delta":{"content":"RESULT:" + last_tool},"finish_reason":"stop"}]})
+        elif "CHECK_SSRF" in last_user_text:
+            if step == 0:
+                sse({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"sr1","function":{"name":"web_fetch","arguments":json.dumps({"url":f"http://127.0.0.1:{port}/page"})}}]},"finish_reason":"tool_calls"}]})
+            else:
+                sse({"choices":[{"delta":{"content":"RESULT:" + last_tool},"finish_reason":"stop"}]})
         elif step == 0:
             sse({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"f1","function":{"name":"web_fetch","arguments":json.dumps({"url":f"http://127.0.0.1:{port}/page"})}}]},"finish_reason":"tool_calls"}]})
         elif step == 1:
@@ -1274,6 +1279,7 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 env = dict(os.environ,
     PI_BASE_URL=f"http://127.0.0.1:{port}/v1",
     PI_WEB_SEARCH_URL=f"http://127.0.0.1:{port}/search",
+    PI_ALLOW_PRIVATE_FETCH="1",
     PI_LSP_CMD=mock_lsp
 )
 env.pop("PI_OFFLINE", None)
@@ -1343,8 +1349,31 @@ assert "MAKE_TEST_OK" in txt, f"auto_verify failed: {txt}"
 send({"id":"sh","type":"shutdown"})
 recv_until(lambda e: e.get("id") == "sh")
 p.wait(timeout=5)
+
+# F) Verify SSRF protection blocks localhost web_fetch when PI_ALLOW_PRIVATE_FETCH is unset
+ssrf_env = dict(env)
+ssrf_env.pop("PI_ALLOW_PRIVATE_FETCH", None)
+sp = subprocess.Popen(
+    [pi_bin, "--no-session", "--no-extensions",
+     "--provider", "openai-compat", "--model", "mock", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=proj, env=ssrf_env, text=True
+)
+sp.stdin.write(json.dumps({"id":"sr1","type":"prompt","message":"CHECK_SSRF"}) + "\n")
+sp.stdin.flush()
+stxt = ""
+for line in sp.stdout:
+    ev = json.loads(line)
+    if ev.get("type") == "text_delta":
+        stxt += ev.get("delta", "")
+    if ev.get("type") == "agent_end" and ev.get("request_id") == "sr1":
+        break
+sp.stdin.write(json.dumps({"id":"sh2","type":"shutdown"}) + "\n")
+sp.stdin.flush()
+sp.wait(timeout=5)
+assert "SSRF" in stxt, f"SSRF block missing: {stxt}"
+
 srv.shutdown()
-print("   OMP Extension Pack E2E verified: web_fetch/search, checkpoint RPC, lsp mock, cost_guard, git_review, auto_verify!")
+print("   OMP Extension Pack E2E verified: web_fetch/search, SSRF block, checkpoint RPC, lsp mock, cost_guard, git_review, auto_verify!")
 PY
 
 echo "17) E2E 100% Parity (41/41 events + ctx.ui status/widgets/overlay in RPC & PTY TUI)..."

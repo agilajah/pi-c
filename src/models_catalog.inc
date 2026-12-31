@@ -224,6 +224,7 @@
     { "togetherai", "moonshotai/Kimi-K3", NULL, PI_WIRE_OPENAI, 1048576, 1000000, true, 3, 15, "https://api.together.xyz/v1" },
     { "togetherai", "zai-org/GLM-5.2", NULL, PI_WIRE_OPENAI, 1048575, 164000, true, 1.4, 4.4, "https://api.together.xyz/v1" },
     { "togetherai", "Qwen/Qwen3.5-9B", NULL, PI_WIRE_OPENAI, 262144, 65536, true, 0.17, 0.25, "https://api.together.xyz/v1" },
+    { "fireworks-ai", "accounts/fireworks/routers/auto", "nexus", PI_WIRE_OPENAI, 1048576, 384000, true, 0.5, 2.0, "https://api.fireworks.ai/inference/v1" },
     { "fireworks-ai", "accounts/fireworks/models/hy4p1-flash", NULL, PI_WIRE_OPENAI, 524283, 65536, true, 0.07, 0.281, "https://api.fireworks.ai/inference/v1" },
     { "fireworks-ai", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us-spot", NULL, PI_WIRE_OPENAI, 1048576, 384000, true, 0.09375, 0.375, "https://api.fireworks.ai/inference/v1" },
     { "fireworks-ai", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us", NULL, PI_WIRE_OPENAI, 1048576, 384000, true, 0.1875, 0.75, "https://api.fireworks.ai/inference/v1" },

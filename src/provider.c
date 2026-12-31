@@ -91,15 +91,26 @@ static const char *const kProviderNames[] = {
     "ant-ling", "ollama", "lmstudio", "openai-compat", NULL
 };
 
+const char *pi_provider_canonical_name(const char *provider) {
+    if (!provider) return NULL;
+    if (strcmp(provider, "gemini") == 0) return "google";
+    if (strcmp(provider, "antigravity") == 0 || strcmp(provider, "agy") == 0) return "agy-acp";
+    if (strcmp(provider, "gemini-cli") == 0) return "gemini-acp";
+    if (strcmp(provider, "vertex") == 0) return "google-vertex";
+    if (strcmp(provider, "azure") == 0) return "azure-openai";
+    if (strcmp(provider, "together") == 0) return "togetherai";
+    if (strcmp(provider, "fireworks") == 0 ||
+        strcmp(provider, "fireworks_ai") == 0 ||
+        strcmp(provider, "fireworks-nexus") == 0 ||
+        strcmp(provider, "nexus") == 0) {
+        return "fireworks-ai";
+    }
+    return provider;
+}
+
 static const ProviderMeta *find_provider_meta(const char *provider) {
     if (!provider) return NULL;
-    if (strcmp(provider, "gemini") == 0) provider = "google";
-    else if (strcmp(provider, "antigravity") == 0 || strcmp(provider, "agy") == 0) provider = "agy-acp";
-    else if (strcmp(provider, "gemini-cli") == 0) provider = "gemini-acp";
-    else if (strcmp(provider, "vertex") == 0) provider = "google-vertex";
-    else if (strcmp(provider, "azure") == 0) provider = "azure-openai";
-    else if (strcmp(provider, "together") == 0) provider = "togetherai";
-    else if (strcmp(provider, "fireworks") == 0) provider = "fireworks-ai";
+    provider = pi_provider_canonical_name(provider);
     size_t n = sizeof(kProviderMeta) / sizeof(kProviderMeta[0]);
     for (size_t i = 0; i < n; i++) {
         if (strcmp(kProviderMeta[i].name, provider) == 0) return &kProviderMeta[i];
@@ -147,6 +158,101 @@ static const PiModelInfo kUpstreamModels[] = {
 
 static PiWireFormat wire_for_provider(const char *provider);
 static const char *default_url_for_provider(const char *provider);
+
+#define PI_MAX_CUSTOM_PROVIDERS 32
+#define PI_MAX_CUSTOM_HEADERS 16
+
+typedef struct CustomProviderMeta {
+    char name[64];
+    char base_url[512];
+    PiWireFormat wire;
+    bool has_wire;
+    char api_key_spec[256];
+    char *headers[PI_MAX_CUSTOM_HEADERS];
+    size_t header_count;
+} CustomProviderMeta;
+
+static CustomProviderMeta g_custom_providers[PI_MAX_CUSTOM_PROVIDERS];
+static size_t g_custom_provider_count = 0;
+
+static void clear_custom_providers(void) {
+    for (size_t i = 0; i < g_custom_provider_count; i++) {
+        for (size_t j = 0; j < g_custom_providers[i].header_count; j++) {
+            free(g_custom_providers[i].headers[j]);
+        }
+        memset(&g_custom_providers[i], 0, sizeof(g_custom_providers[i]));
+    }
+    g_custom_provider_count = 0;
+}
+
+static const CustomProviderMeta *find_custom_provider(const char *provider) {
+    if (!provider || !provider[0]) return NULL;
+    for (size_t i = 0; i < g_custom_provider_count; i++) {
+        if (strcmp(g_custom_providers[i].name, provider) == 0) return &g_custom_providers[i];
+    }
+    const char *canon = pi_provider_canonical_name(provider);
+    if (canon && strcmp(canon, provider) != 0) {
+        for (size_t i = 0; i < g_custom_provider_count; i++) {
+            if (strcmp(g_custom_providers[i].name, canon) == 0) return &g_custom_providers[i];
+        }
+    }
+    return NULL;
+}
+
+static bool parse_wire_name(const char *api, PiWireFormat *out) {
+    if (!api || !api[0] || !out) return false;
+    if (pi_strcasecmp(api, "anthropic-messages") == 0 || pi_strcasecmp(api, "anthropic") == 0) {
+        *out = PI_WIRE_ANTHROPIC; return true;
+    }
+    if (pi_strcasecmp(api, "openai-responses") == 0 || pi_strcasecmp(api, "responses") == 0) {
+        *out = PI_WIRE_OPENAI_RESPONSES; return true;
+    }
+    if (pi_strcasecmp(api, "openai-completions") == 0 || pi_strcasecmp(api, "openai") == 0 ||
+        pi_strcasecmp(api, "openai-compat") == 0 || pi_strcasecmp(api, "chat-completions") == 0) {
+        *out = PI_WIRE_OPENAI; return true;
+    }
+    if (pi_strcasecmp(api, "google-generative-ai") == 0 || pi_strcasecmp(api, "google") == 0 ||
+        pi_strcasecmp(api, "gemini") == 0) {
+        *out = PI_WIRE_GOOGLE; return true;
+    }
+    if (pi_strcasecmp(api, "bedrock-converse-stream") == 0 || pi_strcasecmp(api, "bedrock") == 0) {
+        *out = PI_WIRE_BEDROCK; return true;
+    }
+    return false;
+}
+
+static char *sanitize_cfg_header_part(const char *s, bool forbid_colon) {
+    StrBuf sb;
+    sb_init(&sb);
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        if (*p == '\r' || *p == '\n' || *p == '\0') continue;
+        if (forbid_colon && *p == ':') continue;
+        sb_putc(&sb, (char)*p);
+    }
+    return sb_take(&sb);
+}
+
+static bool looks_like_env_var_name(const char *s) {
+    if (!s || !s[0]) return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!(c0 >= 'A' && c0 <= 'Z')) return false;
+    bool has_underscore = false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '_') { has_underscore = true; continue; }
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9'))) return false;
+    }
+    return has_underscore;
+}
+
+static char *resolve_custom_provider_api_key(const char *provider) {
+    const CustomProviderMeta *cp = find_custom_provider(provider);
+    if (!cp || !cp->api_key_spec[0]) return NULL;
+    const char *spec = cp->api_key_spec;
+    const char *ev = getenv(spec);
+    if (ev && ev[0]) return pi_strdup(ev);
+    if (looks_like_env_var_name(spec)) return NULL;
+    return pi_strdup(spec);
+}
 
 static PiModelInfo *g_all_models = NULL;
 static size_t g_all_model_count = 0;
@@ -500,6 +606,7 @@ const PiModelInfo *pi_provider_list_all(size_t *out_count) {
     }
     g_custom_str_count = 0;
     g_all_model_count = 0;
+    clear_custom_providers();
 
     size_t built = sizeof(kModels) / sizeof(kModels[0]);
     for (size_t i = 0; i < built; i++) {
@@ -536,22 +643,69 @@ const PiModelInfo *pi_provider_list_all(size_t *out_count) {
                 for (size_t i = 0; i < provs->obj_len; i++) {
                     const char *pname = provs->obj_pairs[i].key;
                     JsonVal *pobj = provs->obj_pairs[i].val;
+                    if (!pname || !pname[0] || !pobj || pobj->type != JSON_OBJ) continue;
+
                     const char *burl = json_get_str(pobj, "baseUrl", default_url_for_provider(pname));
+                    const char *papi = json_get_str(pobj, "api", NULL);
+                    const char *pakey = json_get_str(pobj, "apiKey", NULL);
+
+                    PiWireFormat pwire = wire_for_provider(pname);
+                    bool has_pwire = parse_wire_name(papi, &pwire);
+
+                    if (g_custom_provider_count < PI_MAX_CUSTOM_PROVIDERS) {
+                        CustomProviderMeta *cp = &g_custom_providers[g_custom_provider_count++];
+                        memset(cp, 0, sizeof(*cp));
+                        snprintf(cp->name, sizeof(cp->name), "%s", pname);
+                        snprintf(cp->base_url, sizeof(cp->base_url), "%s", burl ? burl : "");
+                        cp->wire = pwire;
+                        cp->has_wire = has_pwire;
+                        if (pakey && pakey[0]) {
+                            snprintf(cp->api_key_spec, sizeof(cp->api_key_spec), "%s", pakey);
+                        }
+                        JsonVal *hdrs = json_obj_get(pobj, "headers");
+                        if (hdrs && hdrs->type == JSON_OBJ) {
+                            for (size_t hi = 0; hi < hdrs->obj_len && cp->header_count < PI_MAX_CUSTOM_HEADERS; hi++) {
+                                const char *hk = hdrs->obj_pairs[hi].key;
+                                JsonVal *hv = hdrs->obj_pairs[hi].val;
+                                if (!hk || !hk[0] || !hv || hv->type != JSON_STR || !hv->str_val) continue;
+                                char *sk = sanitize_cfg_header_part(hk, true);
+                                char *sv = sanitize_cfg_header_part(hv->str_val, false);
+                                if (sk[0]) {
+                                    StrBuf hline; sb_init(&hline);
+                                    sb_printf(&hline, "%s: %s", sk, sv);
+                                    cp->headers[cp->header_count++] = sb_take(&hline);
+                                }
+                                free(sk);
+                                free(sv);
+                            }
+                        }
+                    }
+
                     JsonVal *mlist = json_obj_get(pobj, "models");
                     size_t mlen = json_arr_len(mlist);
                     for (size_t j = 0; j < mlen; j++) {
                         JsonVal *mj = json_arr_get(mlist, j);
                         const char *mid = json_get_str(mj, "id", NULL);
                         if (!mid || !mid[0]) continue;
+                        const char *malias = json_get_str(mj, "alias", NULL);
+                        if (!malias || !malias[0]) malias = json_get_str(mj, "name", NULL);
+                        const char *mapi = json_get_str(mj, "api", NULL);
+                        PiWireFormat mwire = pwire;
+                        (void)parse_wire_name(mapi, &mwire);
+                        JsonVal *cost = json_obj_get(mj, "cost");
+                        double cin = cost ? json_get_num(cost, "input", 0.0) : 0.0;
+                        double cout = cost ? json_get_num(cost, "output", 0.0) : 0.0;
                         PiModelInfo info;
                         memset(&info, 0, sizeof(info));
                         info.provider = intern_model_str(pname);
                         info.id = intern_model_str(mid);
-                        info.alias = NULL;
-                        info.wire = wire_for_provider(pname);
+                        info.alias = (malias && malias[0]) ? intern_model_str(malias) : NULL;
+                        info.wire = mwire;
                         info.context_window = (int)json_get_num(mj, "contextWindow", 128000);
                         info.max_output = (int)json_get_num(mj, "maxTokens", 8192);
                         info.supports_thinking = json_get_bool(mj, "reasoning", false);
+                        info.input_cost_per_m = cin;
+                        info.output_cost_per_m = cout;
                         info.default_base_url = intern_model_str(burl);
                         push_all_model(&info);
                     }
@@ -689,13 +843,13 @@ static char *read_auth_json_key(const char *provider) {
 
 char *pi_get_api_key(const char *provider, const char *override_key) {
     PiCredential c;
-    if (!pi_auth_get_credential(provider, override_key, &c)) {
-        (void)read_auth_json_key;
-        return NULL;
+    if (pi_auth_get_credential(provider, override_key, &c)) {
+        char *tok = c.token ? pi_strdup(c.token) : NULL;
+        pi_cred_free(&c);
+        if (tok && tok[0]) return tok;
+        free(tok);
     }
-    char *tok = c.token ? pi_strdup(c.token) : NULL;
-    pi_cred_free(&c);
-    return tok;
+    return resolve_custom_provider_api_key(provider);
 }
 
 char *pi_get_base_url(const PiModelInfo *model) {
@@ -845,13 +999,23 @@ static bool has_cred(const char *provider, const char *override_key) {
 }
 
 static PiWireFormat wire_for_provider(const char *provider) {
+    const CustomProviderMeta *cp = find_custom_provider(provider);
+    if (cp && cp->has_wire) return cp->wire;
     const ProviderMeta *pm = find_provider_meta(provider);
     return pm ? pm->wire : PI_WIRE_OPENAI;
 }
 
 static const char *default_url_for_provider(const char *provider) {
+    const CustomProviderMeta *cp = find_custom_provider(provider);
+    if (cp && cp->base_url[0]) return cp->base_url;
     const ProviderMeta *pm = find_provider_meta(provider);
     return pm ? pm->default_base_url : "https://api.openai.com/v1";
+}
+
+bool pi_provider_is_known(const char *provider) {
+    if (!provider || !provider[0]) return false;
+    (void)pi_provider_list_all(NULL);
+    return find_provider_meta(provider) != NULL || find_custom_provider(provider) != NULL;
 }
 
 const PiModelInfo *pi_resolve_model(
@@ -867,6 +1031,11 @@ const PiModelInfo *pi_resolve_model(
     const PiModelInfo *catalog = pi_provider_list_all(&count);
     char *prov = provider_opt ? pi_strdup(provider_opt) : NULL;
     char *mod = model_opt ? pi_strdup(model_opt) : NULL;
+    bool requested_nexus = false;
+
+    if (prov && (strcmp(prov, "nexus") == 0 || strcmp(prov, "fireworks-nexus") == 0)) {
+        requested_nexus = true;
+    }
 
     if (mod) {
         /* Handle optional :thinking suffix (unless ollama tag with digits/short name) */
@@ -883,30 +1052,13 @@ const PiModelInfo *pi_resolve_model(
             char *slash = strchr(mod, '/');
             if (slash && slash != mod) {
                 char *maybe_prov = pi_strndup(mod, (size_t)(slash - mod));
-                if (find_provider_meta(maybe_prov) != NULL) {
-                    prov = maybe_prov;
-                    if (strcmp(prov, "gemini") == 0) {
-                        free(prov);
-                        prov = pi_strdup("google");
-                    } else if (strcmp(prov, "antigravity") == 0 || strcmp(prov, "agy") == 0) {
-                        free(prov);
-                        prov = pi_strdup("agy-acp");
-                    } else if (strcmp(prov, "gemini-cli") == 0) {
-                        free(prov);
-                        prov = pi_strdup("gemini-acp");
-                    } else if (strcmp(prov, "vertex") == 0) {
-                        free(prov);
-                        prov = pi_strdup("google-vertex");
-                    } else if (strcmp(prov, "azure") == 0) {
-                        free(prov);
-                        prov = pi_strdup("azure-openai");
-                    } else if (strcmp(prov, "together") == 0) {
-                        free(prov);
-                        prov = pi_strdup("togetherai");
-                    } else if (strcmp(prov, "fireworks") == 0) {
-                        free(prov);
-                        prov = pi_strdup("fireworks-ai");
+                if (pi_provider_is_known(maybe_prov)) {
+                    if (strcmp(maybe_prov, "nexus") == 0 || strcmp(maybe_prov, "fireworks-nexus") == 0) {
+                        requested_nexus = true;
                     }
+                    const char *canon = pi_provider_canonical_name(maybe_prov);
+                    prov = pi_strdup(canon);
+                    free(maybe_prov);
                     char *rest = pi_strdup(slash + 1);
                     free(mod);
                     mod = rest;
@@ -917,27 +1069,22 @@ const PiModelInfo *pi_resolve_model(
         }
     }
 
-    if (prov && strcmp(prov, "gemini") == 0) {
-        free(prov);
-        prov = pi_strdup("google");
-    } else if (prov && (strcmp(prov, "antigravity") == 0 || strcmp(prov, "agy") == 0)) {
-        free(prov);
-        prov = pi_strdup("agy-acp");
-    } else if (prov && strcmp(prov, "gemini-cli") == 0) {
-        free(prov);
-        prov = pi_strdup("gemini-acp");
-    } else if (prov && strcmp(prov, "vertex") == 0) {
-        free(prov);
-        prov = pi_strdup("google-vertex");
-    } else if (prov && strcmp(prov, "azure") == 0) {
-        free(prov);
-        prov = pi_strdup("azure-openai");
-    } else if (prov && strcmp(prov, "together") == 0) {
-        free(prov);
-        prov = pi_strdup("togetherai");
-    } else if (prov && strcmp(prov, "fireworks") == 0) {
-        free(prov);
-        prov = pi_strdup("fireworks-ai");
+    if (prov) {
+        const char *canon = pi_provider_canonical_name(prov);
+        if (canon && strcmp(canon, prov) != 0) {
+            free(prov);
+            prov = pi_strdup(canon);
+        }
+    }
+
+    if (prov && strcmp(prov, "fireworks-ai") == 0) {
+        if ((!mod || !mod[0]) && requested_nexus) {
+            free(mod);
+            mod = pi_strdup("accounts/fireworks/routers/auto");
+        } else if (mod && (pi_strcasecmp(mod, "auto") == 0 || pi_strcasecmp(mod, "nexus") == 0)) {
+            free(mod);
+            mod = pi_strdup("accounts/fireworks/routers/auto");
+        }
     }
 
     /* No model requested: pick first provider with credentials */
@@ -998,7 +1145,7 @@ const PiModelInfo *pi_resolve_model(
     }
 
     /* Reject unknown explicit provider unless PI_BASE_URL is configured */
-    if (prov && !getenv("PI_BASE_URL") && find_provider_meta(prov) == NULL) {
+    if (prov && !getenv("PI_BASE_URL") && !pi_provider_is_known(prov)) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "unknown provider '%s'", prov);
         free(prov); free(mod);
         return NULL;
@@ -2187,6 +2334,11 @@ bool pi_provider_stream(
         sb_free(&ref_err);
     }
     const char *eff_key = (have_cred && cred.token && cred.token[0]) ? cred.token : api_key;
+    char *custom_key = NULL;
+    if (!eff_key || !eff_key[0]) {
+        custom_key = resolve_custom_provider_api_key(model->provider);
+        if (custom_key && custom_key[0]) eff_key = custom_key;
+    }
     char *vertex_adc_tok = NULL;
     bool vertex_from_adc = false;
     if (strcmp(model->provider, "google-vertex") == 0 && (!eff_key || !eff_key[0])) {
@@ -2196,6 +2348,7 @@ bool pi_provider_stream(
             if (err_buf) sb_printf(err_buf, "Vertex AI ADC token failed: %s — run: pi auth login google-vertex", adc_err.data && adc_err.len ? adc_err.data : "not signed in");
             sb_free(&adc_err);
             free(vertex_adc_tok);
+            free(custom_key);
             pi_cred_free(&cred);
             return false;
         }
@@ -2208,6 +2361,7 @@ bool pi_provider_stream(
 
     if (model->wire != PI_WIRE_OPENAI && (!eff_key || !eff_key[0])) {
         if (err_buf) sb_printf(err_buf, "missing credentials for '%s' (run /login)", model->provider);
+        free(custom_key);
         pi_cred_free(&cred);
         return false;
     }
@@ -2230,10 +2384,13 @@ bool pi_provider_stream(
             if (err_buf) sb_printf(err_buf, "offline mode enabled (--offline / PI_OFFLINE); refusing request to '%s'", eff_base ? eff_base : model->provider);
             free(copilot_url);
             free(vertex_adc_tok);
+            free(custom_key);
             pi_cred_free(&cred);
             return false;
         }
     }
+
+    const CustomProviderMeta *custom_meta = find_custom_provider(model->provider);
 
     StrBuf url;
     sb_init(&url);
@@ -2296,7 +2453,7 @@ bool pi_provider_stream(
                 free(host);
                 sb_free(&h_date); sb_free(&h_sha); sb_free(&h_stok);
                 sb_free(&body); sb_free(&url); sb_free(&auth_hdr); sb_free(&extra_hdr);
-                free(copilot_url); pi_cred_free(&cred);
+                free(copilot_url); free(custom_key); pi_cred_free(&cred);
                 if (err_buf) sb_puts(err_buf, "AWS SigV4 signing failed");
                 return false;
             }
@@ -2314,6 +2471,13 @@ bool pi_provider_stream(
         } else if (eff_key && eff_key[0]) {
             sb_printf(&auth_hdr, "Authorization: Bearer %s", eff_key);
             headers[hi++] = auth_hdr.data;
+        }
+        if (custom_meta && custom_meta->header_count > 0) {
+            for (size_t ch = 0; ch < custom_meta->header_count && hi < 31; ch++) {
+                if (custom_meta->headers[ch] && custom_meta->headers[ch][0]) {
+                    headers[hi++] = custom_meta->headers[ch];
+                }
+            }
         }
         if (cbs && cbs->extra_headers && cbs->extra_header_count > 0) {
             for (size_t eh = 0; eh < cbs->extra_header_count && eh < 16 && hi < 31; eh++) {
@@ -2354,7 +2518,7 @@ bool pi_provider_stream(
         sb_free(&resp_buf);
         sb_free(&h_date); sb_free(&h_sha); sb_free(&h_stok);
         sb_free(&body); sb_free(&url); sb_free(&auth_hdr); sb_free(&extra_hdr);
-        free(copilot_url); pi_cred_free(&cred);
+        free(copilot_url); free(custom_key); pi_cred_free(&cred);
         return bok;
     }
 
@@ -2409,6 +2573,13 @@ bool pi_provider_stream(
     }
     if (strcmp(model->provider, "opencode") == 0 || strcmp(model->provider, "opencode-go") == 0) {
         headers[hi++] = "x-opencode-session: pi-c";
+    }
+    if (custom_meta && custom_meta->header_count > 0) {
+        for (size_t ch = 0; ch < custom_meta->header_count && hi < 31; ch++) {
+            if (custom_meta->headers[ch] && custom_meta->headers[ch][0]) {
+                headers[hi++] = custom_meta->headers[ch];
+            }
+        }
     }
     if (cbs && cbs->extra_headers && cbs->extra_header_count > 0) {
         for (size_t eh = 0; eh < cbs->extra_header_count && eh < 16 && hi < 31; eh++) {
@@ -2520,6 +2691,7 @@ stream_done:
     sb_free(&body);
     free(copilot_url);
     free(vertex_adc_tok);
+    free(custom_key);
     pi_cred_free(&cred);
     return ok;
 }

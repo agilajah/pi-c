@@ -129,6 +129,32 @@ static int parse_http_status_from_headers(const char *hdr_path) {
     return status;
 }
 
+static char *parse_last_location_from_headers(const char *hdr_path) {
+    size_t len = 0;
+    char *txt = pi_read_file(hdr_path, &len);
+    if (!txt) return NULL;
+    char *loc = NULL;
+    char *p = txt;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        size_t l = strlen(p);
+        while (l > 0 && (p[l - 1] == '\r' || p[l - 1] == ' ' || p[l - 1] == '\t')) p[--l] = '\0';
+        if (ascii_strncasecmp(p, "Location:", 9) == 0) {
+            char *val = p + 9;
+            while (*val == ' ' || *val == '\t') val++;
+            if (val[0]) {
+                free(loc);
+                loc = pi_strdup(val);
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(txt);
+    return loc;
+}
+
 typedef struct SseState {
     StrBuf line;
     StrBuf event;
@@ -451,10 +477,26 @@ static void emit_body_slice(
     HttpSseCallback sse_cb,
     SseState *sse,
     StrBuf *resp_buf,
+    size_t max_bytes,
+    bool *hit_cap_out,
+    bool *truncated_out,
     StrBuf *raw_err
 ) {
     if (len == 0) return;
-    if (resp_buf) sb_putn(resp_buf, data, len);
+    if (resp_buf) {
+        if (max_bytes > 0) {
+            size_t rem = (resp_buf->len < max_bytes) ? (max_bytes - resp_buf->len) : 0;
+            if (len > rem) {
+                if (rem > 0) sb_putn(resp_buf, data, rem);
+                if (hit_cap_out) *hit_cap_out = true;
+                if (truncated_out) *truncated_out = true;
+            } else {
+                sb_putn(resp_buf, data, len);
+            }
+        } else {
+            sb_putn(resp_buf, data, len);
+        }
+    }
     if (http_status >= 400 && raw_err && raw_err->len < 600) {
         size_t take = 600 - raw_err->len;
         if (take > len) take = len;
@@ -489,11 +531,15 @@ static bool chunk_dec_feed(
     HttpSseCallback sse_cb,
     SseState *sse,
     StrBuf *resp_buf,
+    size_t max_bytes,
+    bool *hit_cap_out,
+    bool *truncated_out,
     StrBuf *raw_err,
     bool *err_out
 ) {
     size_t i = 0;
     while (i < len && cd->phase != CH_DONE) {
+        if (hit_cap_out && *hit_cap_out) return true;
         if (cd->phase == CH_SIZE) {
             const char *nl = (const char *)memchr(buf + i, '\n', len - i);
             if (!nl) {
@@ -521,9 +567,10 @@ static bool chunk_dec_feed(
         } else if (cd->phase == CH_DATA) {
             size_t avail = len - i;
             size_t take = (avail < cd->rem) ? avail : cd->rem;
-            emit_body_slice(buf + i, take, http_status, sse_mode, sse_cb, sse, resp_buf, raw_err);
+            emit_body_slice(buf + i, take, http_status, sse_mode, sse_cb, sse, resp_buf, max_bytes, hit_cap_out, truncated_out, raw_err);
             i += take;
             cd->rem -= take;
+            if (hit_cap_out && *hit_cap_out) return true;
             if (cd->rem == 0) {
                 cd->phase = CH_CRLF;
                 cd->crlf_saw_cr = false;
@@ -569,6 +616,10 @@ static bool run_curl_request(
     HttpSseCallback sse_cb,
     StrBuf *resp_buf,
     void *userdata,
+    size_t max_bytes,
+    bool follow_redirects,
+    char **redirect_url_out,
+    bool *truncated_out,
     volatile sig_atomic_t *abort_flag,
     int *out_status,
     StrBuf *err_buf
@@ -583,10 +634,16 @@ static bool run_native_http_request(
     HttpSseCallback sse_cb,
     StrBuf *resp_buf,
     void *userdata,
+    size_t max_bytes,
+    bool follow_redirects,
+    char **redirect_url_out,
+    bool *truncated_out,
     volatile sig_atomic_t *abort_flag,
     int *out_status,
     StrBuf *err_buf
 ) {
+    if (redirect_url_out) *redirect_url_out = NULL;
+    if (truncated_out) *truncated_out = false;
     if (!g_sigpipe_ignored) {
         signal(SIGPIPE, SIG_IGN);
         g_sigpipe_ignored = true;
@@ -597,7 +654,7 @@ static bool run_native_http_request(
     char host_hdr[280];
     const char *path = NULL;
     if (!parse_http_url(url, host, sizeof(host), port, sizeof(port), host_hdr, sizeof(host_hdr), &path)) {
-        return run_curl_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, userdata, abort_flag, out_status, err_buf);
+        return run_curl_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, userdata, max_bytes, follow_redirects, redirect_url_out, truncated_out, abort_flag, out_status, err_buf);
     }
 
     if (out_status) *out_status = 0;
@@ -716,6 +773,7 @@ static bool run_native_http_request(
     bool is_chunked = false;
     bool conn_close = false;
     bool conn_keepalive = false;
+    char *loc_url = NULL;
 
     char *hdr_end_ptr = hdr_buf.data + hdr_end;
     char saved_ch = *hdr_end_ptr;
@@ -749,6 +807,9 @@ static bool run_native_http_request(
                 } else if (ascii_strncasecmp(line, "Connection", 10) == 0 && line[10] == '\0') {
                     if (ascii_contains_ci(val, "close")) conn_close = true;
                     if (ascii_contains_ci(val, "keep-alive")) conn_keepalive = true;
+                } else if (ascii_strncasecmp(line, "Location", 8) == 0 && line[8] == '\0') {
+                    free(loc_url);
+                    loc_url = pi_strdup(val);
                 }
             }
         }
@@ -758,13 +819,20 @@ static bool run_native_http_request(
 
     if (out_status) *out_status = http_status;
 
-    /* Fall back to curl on redirects so HTTPS or multi-hop redirects work seamlessly. */
+    /* Return redirect target when caller validates hops manually, else fall back to curl. */
     if (http_status == 301 || http_status == 302 || http_status == 303 ||
         http_status == 307 || http_status == 308) {
         close(fd);
         sb_free(&hdr_buf);
-        return run_curl_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, userdata, abort_flag, out_status, err_buf);
+        if (!follow_redirects) {
+            if (redirect_url_out && loc_url) *redirect_url_out = loc_url;
+            else free(loc_url);
+            return true;
+        }
+        free(loc_url);
+        return run_curl_request(method, url, headers, body, sse_mode, sse_cb, resp_buf, userdata, max_bytes, true, redirect_url_out, truncated_out, abort_flag, out_status, err_buf);
     }
+    free(loc_url);
 
     bool keep_alive = (is_http11 && !conn_close) || (!is_http11 && conn_keepalive);
 
@@ -781,6 +849,7 @@ static bool run_native_http_request(
 
     bool body_complete = false;
     bool chunk_err = false;
+    bool hit_cap = false;
     ChunkDec cd;
     memset(&cd, 0, sizeof(cd));
     sb_init(&cd.line);
@@ -792,42 +861,45 @@ static bool run_native_http_request(
         body_complete = true;
     } else if (is_chunked) {
         if (left_len > 0) {
-            body_complete = chunk_dec_feed(&cd, left_ptr, left_len, http_status, sse_mode, sse_cb, &sse, resp_buf, &raw_err, &chunk_err);
+            body_complete = chunk_dec_feed(&cd, left_ptr, left_len, http_status, sse_mode, sse_cb, &sse, resp_buf, max_bytes, &hit_cap, truncated_out, &raw_err, &chunk_err);
         }
-        while (!body_complete && !chunk_err) {
+        while (!body_complete && !chunk_err && !hit_cap) {
             ssize_t n = recv_http(fd, buf, sizeof(buf), abort_flag, &aborted, &timed_out);
             if (n <= 0) break;
-            body_complete = chunk_dec_feed(&cd, buf, (size_t)n, http_status, sse_mode, sse_cb, &sse, resp_buf, &raw_err, &chunk_err);
+            body_complete = chunk_dec_feed(&cd, buf, (size_t)n, http_status, sse_mode, sse_cb, &sse, resp_buf, max_bytes, &hit_cap, truncated_out, &raw_err, &chunk_err);
         }
+        if (hit_cap) { keep_alive = false; body_complete = true; }
     } else if (has_content_len) {
         size_t remaining = content_len;
         if (left_len > 0) {
             size_t take = (left_len < remaining) ? left_len : remaining;
-            emit_body_slice(left_ptr, take, http_status, sse_mode, sse_cb, &sse, resp_buf, &raw_err);
+            emit_body_slice(left_ptr, take, http_status, sse_mode, sse_cb, &sse, resp_buf, max_bytes, &hit_cap, truncated_out, &raw_err);
             remaining -= take;
         }
-        while (remaining > 0) {
+        while (remaining > 0 && !hit_cap) {
             size_t want = (remaining < sizeof(buf)) ? remaining : sizeof(buf);
             ssize_t n = recv_http(fd, buf, want, abort_flag, &aborted, &timed_out);
             if (n <= 0) break;
-            emit_body_slice(buf, (size_t)n, http_status, sse_mode, sse_cb, &sse, resp_buf, &raw_err);
+            emit_body_slice(buf, (size_t)n, http_status, sse_mode, sse_cb, &sse, resp_buf, max_bytes, &hit_cap, truncated_out, &raw_err);
             remaining -= (size_t)n;
         }
-        body_complete = (remaining == 0);
+        if (hit_cap) { keep_alive = false; body_complete = true; }
+        else body_complete = (remaining == 0);
     } else {
         keep_alive = false;
         if (left_len > 0) {
-            emit_body_slice(left_ptr, left_len, http_status, sse_mode, sse_cb, &sse, resp_buf, &raw_err);
+            emit_body_slice(left_ptr, left_len, http_status, sse_mode, sse_cb, &sse, resp_buf, max_bytes, &hit_cap, truncated_out, &raw_err);
         }
-        for (;;) {
+        while (!hit_cap) {
             ssize_t n = recv_http(fd, buf, sizeof(buf), abort_flag, &aborted, &timed_out);
             if (n == 0) {
                 body_complete = true;
                 break;
             }
             if (n < 0) break;
-            emit_body_slice(buf, (size_t)n, http_status, sse_mode, sse_cb, &sse, resp_buf, &raw_err);
+            emit_body_slice(buf, (size_t)n, http_status, sse_mode, sse_cb, &sse, resp_buf, max_bytes, &hit_cap, truncated_out, &raw_err);
         }
+        if (hit_cap) body_complete = true;
     }
 
     sb_free(&cd.line);
@@ -885,11 +957,17 @@ static bool run_curl_request(
     HttpSseCallback sse_cb,
     StrBuf *resp_buf,
     void *userdata,
+    size_t max_bytes,
+    bool follow_redirects,
+    char **redirect_url_out,
+    bool *truncated_out,
     volatile sig_atomic_t *abort_flag,
     int *out_status,
     StrBuf *err_buf
 ) {
     if (out_status) *out_status = 0;
+    if (redirect_url_out) *redirect_url_out = NULL;
+    if (truncated_out) *truncated_out = false;
 
     /* Keep credentials off disk by streaming curl config via stdin pipe (-K -). */
     StrBuf cfg_sb;
@@ -969,11 +1047,15 @@ static bool run_curl_request(
         char data_arg[128];
         snprintf(data_arg, sizeof(data_arg), "@%s", body_path);
 
-        char *argv[28];
+        char *argv[36];
         int argc = 0;
         argv[argc++] = (char *)"curl";
         argv[argc++] = (char *)"-sS";
-        argv[argc++] = (char *)"-L";
+        argv[argc++] = (char *)"--proto";
+        argv[argc++] = (char *)"=http,https";
+        argv[argc++] = (char *)"--proto-redir";
+        argv[argc++] = (char *)"=http,https";
+        if (follow_redirects) argv[argc++] = (char *)"-L";
         argv[argc++] = (char *)"--http2";
         argv[argc++] = (char *)"--happy-eyeballs-timeout-ms";
         argv[argc++] = (char *)"150";
@@ -1032,6 +1114,7 @@ static bool run_curl_request(
     size_t cfg_off = 0;
     bool out_open = true, err_open = true;
     bool aborted = false;
+    bool hit_cap = false;
     int cached_http_status = 0;
     char buf[8192];
 
@@ -1087,7 +1170,20 @@ static bool run_curl_request(
         if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n;
             while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0) {
-                if (resp_buf) sb_putn(resp_buf, buf, (size_t)n);
+                if (resp_buf) {
+                    if (max_bytes > 0) {
+                        size_t rem = (resp_buf->len < max_bytes) ? (max_bytes - resp_buf->len) : 0;
+                        if ((size_t)n > rem) {
+                            if (rem > 0) sb_putn(resp_buf, buf, rem);
+                            hit_cap = true;
+                            if (truncated_out) *truncated_out = true;
+                            kill(pid, SIGTERM);
+                            out_open = false;
+                            break;
+                        }
+                    }
+                    sb_putn(resp_buf, buf, (size_t)n);
+                }
                 /* Cap error excerpt buffer instead of double-buffering full multi-MB SSE stream. */
                 if (raw_out.len < 4096) {
                     size_t take = 4096 - raw_out.len;
@@ -1103,7 +1199,7 @@ static bool run_curl_request(
                     }
                 }
             }
-            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            if (hit_cap || n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                 out_open = false;
             }
         }
@@ -1140,10 +1236,20 @@ static bool run_curl_request(
     int http_status = parse_http_status_from_headers(hdr_path);
     if (out_status) *out_status = http_status;
 
+    bool is_redirect = (http_status == 301 || http_status == 302 || http_status == 303 ||
+                        http_status == 307 || http_status == 308);
+    if (!follow_redirects && is_redirect && redirect_url_out) {
+        *redirect_url_out = parse_last_location_from_headers(hdr_path);
+    }
+
     unlink(hdr_path); curl_tmp_unregister(hdr_slot);
     unlink(body_path); curl_tmp_unregister(body_slot);
 
-    bool ok = !aborted && exit_code == 0 && http_status >= 200 && http_status < 300;
+    bool ok = !aborted && (
+        (exit_code == 0 && http_status >= 200 && http_status < 300) ||
+        (hit_cap && http_status >= 200 && http_status < 300) ||
+        (!follow_redirects && exit_code == 0 && is_redirect)
+    );
     if (!ok && err_buf) {
         if (aborted) {
             sb_puts(err_buf, "request aborted");
@@ -1182,9 +1288,9 @@ bool http_post_sse(
     StrBuf *err_buf
 ) {
     if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
-        return run_native_http_request("POST", url, headers, body, true, sse_cb, NULL, userdata, abort_flag, out_status, err_buf);
+        return run_native_http_request("POST", url, headers, body, true, sse_cb, NULL, userdata, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
     }
-    return run_curl_request("POST", url, headers, body, true, sse_cb, NULL, userdata, abort_flag, out_status, err_buf);
+    return run_curl_request("POST", url, headers, body, true, sse_cb, NULL, userdata, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
 }
 
 bool http_post_json(
@@ -1197,9 +1303,9 @@ bool http_post_json(
     StrBuf *err_buf
 ) {
     if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
-        return run_native_http_request("POST", url, headers, body, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
+        return run_native_http_request("POST", url, headers, body, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
     }
-    return run_curl_request("POST", url, headers, body, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
+    return run_curl_request("POST", url, headers, body, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
 }
 
 bool http_post_form(
@@ -1212,9 +1318,9 @@ bool http_post_form(
     StrBuf *err_buf
 ) {
     if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
-        return run_native_http_request("POST", url, headers, form_body, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
+        return run_native_http_request("POST", url, headers, form_body, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
     }
-    return run_curl_request("POST", url, headers, form_body, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
+    return run_curl_request("POST", url, headers, form_body, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
 }
 
 bool http_get_json(
@@ -1226,7 +1332,25 @@ bool http_get_json(
     StrBuf *err_buf
 ) {
     if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
-        return run_native_http_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
+        return run_native_http_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
     }
-    return run_curl_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, abort_flag, out_status, err_buf);
+    return run_curl_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, 0, true, NULL, NULL, abort_flag, out_status, err_buf);
+}
+
+bool http_get_bounded(
+    const char *url,
+    const char **headers,
+    size_t max_bytes,
+    bool follow_redirects,
+    StrBuf *resp_buf,
+    char **redirect_url_out,
+    bool *truncated_out,
+    volatile sig_atomic_t *abort_flag,
+    int *out_status,
+    StrBuf *err_buf
+) {
+    if (url && ascii_strncasecmp(url, "http://", 7) == 0) {
+        return run_native_http_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, max_bytes, follow_redirects, redirect_url_out, truncated_out, abort_flag, out_status, err_buf);
+    }
+    return run_curl_request("GET", url, headers, NULL, false, NULL, resp_buf, NULL, max_bytes, follow_redirects, redirect_url_out, truncated_out, abort_flag, out_status, err_buf);
 }

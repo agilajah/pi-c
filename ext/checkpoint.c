@@ -25,7 +25,7 @@ typedef struct CkptEntry {
 static CkptEntry g_ckpts[CKPT_MAX];
 static int g_ckpt_count = 0;
 static int g_ckpt_next_id = 1;
-static int g_ckpt_tmp_seq = 0;
+static const PiExtContext *g_ckpt_ctx = NULL;
 static char g_ckpt_cwd[512] = "";
 static bool g_turn_auto_saved = false;
 
@@ -115,6 +115,7 @@ static int ckpt_run_git(
 
 static const char *effective_cwd(void) {
     if (g_ckpt_cwd[0]) return g_ckpt_cwd;
+    if (g_ckpt_ctx && g_ckpt_ctx->cwd && g_ckpt_ctx->cwd[0]) return g_ckpt_ctx->cwd;
     return ".";
 }
 
@@ -147,10 +148,27 @@ static char *ckpt_git_dir(const char *repo_root) {
     return abs;
 }
 
+static bool ckpt_make_tmp_index(char dir_out[64], char idx_out[96]) {
+    snprintf(dir_out, 64, "/tmp/pi_ckpt_XXXXXX");
+    if (!mkdtemp(dir_out)) {
+        dir_out[0] = '\0';
+        idx_out[0] = '\0';
+        return false;
+    }
+    (void)chmod(dir_out, 0700);
+    snprintf(idx_out, 96, "%s/index", dir_out);
+    return true;
+}
+
+static void ckpt_cleanup_tmp_index(const char *dir, const char *idx) {
+    if (idx && idx[0]) unlink(idx);
+    if (dir && dir[0]) rmdir(dir);
+}
+
 static bool copy_file_bytes(const char *src, const char *dst) {
     int in_fd = open(src, O_RDONLY);
     if (in_fd < 0) return false;
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (out_fd < 0) {
         close(in_fd);
         return false;
@@ -185,9 +203,13 @@ static bool ckpt_capture_tree(const char *repo_root, char out_hash[48], StrBuf *
         return false;
     }
 
-    char tmp_idx[128];
-    snprintf(tmp_idx, sizeof(tmp_idx), "/tmp/pi_ckpt_idx_%ld_%d", (long)getpid(), ++g_ckpt_tmp_seq);
-    unlink(tmp_idx);
+    char tmp_dir[64];
+    char tmp_idx[96];
+    if (!ckpt_make_tmp_index(tmp_dir, tmp_idx)) {
+        free(git_dir);
+        if (err_out) sb_puts(err_out, "failed to create private temp checkpoint directory");
+        return false;
+    }
 
     char *real_idx = pi_path_join(git_dir, "index");
     free(git_dir);
@@ -199,7 +221,7 @@ static bool ckpt_capture_tree(const char *repo_root, char out_hash[48], StrBuf *
     char *add_argv[] = { (char *)"git", (char *)"add", (char *)"-A", NULL };
     int rc = ckpt_run_git(repo_root, tmp_idx, add_argv, NULL, err_out);
     if (rc != 0) {
-        unlink(tmp_idx);
+        ckpt_cleanup_tmp_index(tmp_dir, tmp_idx);
         return false;
     }
 
@@ -207,7 +229,7 @@ static bool ckpt_capture_tree(const char *repo_root, char out_hash[48], StrBuf *
     StrBuf hash_sb;
     sb_init(&hash_sb);
     rc = ckpt_run_git(repo_root, tmp_idx, wt_argv, &hash_sb, err_out);
-    unlink(tmp_idx);
+    ckpt_cleanup_tmp_index(tmp_dir, tmp_idx);
     if (rc != 0 || hash_sb.len < 7) {
         sb_free(&hash_sb);
         return false;
@@ -240,12 +262,28 @@ static CkptEntry *ckpt_find_by_id(int id) {
     return NULL;
 }
 
-static CkptEntry *ckpt_find_latest(bool skip_before_undo) {
+static CkptEntry *ckpt_find_latest(bool skip_before_undo, const char *repo_root) {
+    CkptEntry *fallback = NULL;
     for (int i = g_ckpt_count - 1; i >= 0; i--) {
+        if (repo_root && repo_root[0] && strcmp(g_ckpts[i].repo_root, repo_root) != 0) continue;
+        if (!fallback) fallback = &g_ckpts[i];
         if (skip_before_undo && strcmp(g_ckpts[i].label, "before-undo") == 0) continue;
         return &g_ckpts[i];
     }
-    return g_ckpt_count > 0 ? &g_ckpts[g_ckpt_count - 1] : NULL;
+    return fallback;
+}
+
+static void ckpt_prune_empty_parents(const char *repo_root, const char *full_path) {
+    size_t rlen = strlen(repo_root);
+    char *dir = pi_strdup(full_path);
+    for (;;) {
+        char *sl = strrchr(dir, '/');
+        if (!sl || sl == dir) break;
+        *sl = '\0';
+        if (strlen(dir) <= rlen || strncmp(dir, repo_root, rlen) != 0) break;
+        if (rmdir(dir) != 0) break;
+    }
+    free(dir);
 }
 
 static bool is_safe_rel_path(const char *rel) {
@@ -287,7 +325,10 @@ static bool ckpt_restore_entry(const CkptEntry *target, bool skip_backup, StrBuf
             size_t rlen = strlen(rel);
             if (rlen > 0 && is_safe_rel_path(rel)) {
                 char *full = pi_path_join(target->repo_root, rel);
-                if (unlink(full) == 0) removed_files++;
+                if (unlink(full) == 0) {
+                    removed_files++;
+                    ckpt_prune_empty_parents(target->repo_root, full);
+                }
                 free(full);
             }
             pos += rlen + 1;
@@ -295,21 +336,24 @@ static bool ckpt_restore_entry(const CkptEntry *target, bool skip_backup, StrBuf
     }
     sb_free(&added_buf);
 
-    /* Restore all files from target tree using a temporary index. */
-    char tmp_idx[128];
-    snprintf(tmp_idx, sizeof(tmp_idx), "/tmp/pi_ckpt_idx_%ld_%d", (long)getpid(), ++g_ckpt_tmp_seq);
-    unlink(tmp_idx);
+    /* Restore all files from target tree using a private temporary index. */
+    char tmp_dir[64];
+    char tmp_idx[96];
+    if (!ckpt_make_tmp_index(tmp_dir, tmp_idx)) {
+        if (err_out) sb_puts(err_out, "failed to create private temp checkpoint directory");
+        return false;
+    }
 
     char *rt_argv[] = { (char *)"git", (char *)"read-tree", (char *)target->tree_hash, NULL };
     rc = ckpt_run_git(target->repo_root, tmp_idx, rt_argv, NULL, err_out);
     if (rc != 0) {
-        unlink(tmp_idx);
+        ckpt_cleanup_tmp_index(tmp_dir, tmp_idx);
         return false;
     }
 
     char *co_argv[] = { (char *)"git", (char *)"checkout-index", (char *)"-a", (char *)"-f", NULL };
     rc = ckpt_run_git(target->repo_root, tmp_idx, co_argv, NULL, err_out);
-    unlink(tmp_idx);
+    ckpt_cleanup_tmp_index(tmp_dir, tmp_idx);
     if (rc != 0) return false;
 
     char *stat_argv[] = { (char *)"git", (char *)"diff", (char *)"--stat", cur_hash, (char *)target->tree_hash, NULL };
@@ -390,7 +434,9 @@ static char *ckpt_execute(const char *args_json, void *userdata, bool *is_error)
     }
 
     if (strcmp(act_copy, "diff") == 0) {
-        CkptEntry *target = id > 0 ? ckpt_find_by_id(id) : ckpt_find_latest(true);
+        char *cur_root = ckpt_repo_root(effective_cwd());
+        CkptEntry *target = id > 0 ? ckpt_find_by_id(id) : ckpt_find_latest(true, cur_root);
+        free(cur_root);
         free(act_copy); free(lbl_copy);
         if (!target) {
             if (is_error) *is_error = true;
@@ -416,7 +462,9 @@ static char *ckpt_execute(const char *args_json, void *userdata, bool *is_error)
     }
 
     if (strcmp(act_copy, "restore") == 0) {
-        CkptEntry *target = id > 0 ? ckpt_find_by_id(id) : ckpt_find_latest(true);
+        char *cur_root = ckpt_repo_root(effective_cwd());
+        CkptEntry *target = id > 0 ? ckpt_find_by_id(id) : ckpt_find_latest(true, cur_root);
+        free(cur_root);
         free(act_copy); free(lbl_copy);
         if (!target) {
             if (is_error) *is_error = true;
@@ -442,10 +490,46 @@ static char *ckpt_execute(const char *args_json, void *userdata, bool *is_error)
     return pi_strdup("unknown checkpoint action (expected save|list|restore|diff)");
 }
 
+static bool is_obviously_readonly_bash(const char *args_json) {
+    if (!args_json || !args_json[0]) return false;
+    char jerr[128];
+    JsonVal *v = json_parse(args_json, jerr, sizeof(jerr));
+    if (!v) return false;
+    const char *cmd = json_get_str(v, "command", NULL);
+    bool ro = false;
+    if (cmd && cmd[0]) {
+        while (*cmd == ' ' || *cmd == '\t') cmd++;
+        bool meta = false;
+        for (const char *p = cmd; *p; p++) {
+            if (*p == '>' || *p == '<' || *p == '|' || *p == ';' ||
+                *p == '&' || *p == '`' || *p == '$' || *p == '\n' || *p == '\r') {
+                meta = true;
+                break;
+            }
+        }
+        if (!meta) {
+            static const char *const kPrefixes[] = {
+                "ls", "pwd", "cat", "head", "tail", "wc", "which", "uname", "rg", "grep",
+                "git status", "git log", "git diff", "git show", "git branch", NULL
+            };
+            for (int i = 0; kPrefixes[i]; i++) {
+                size_t pl = strlen(kPrefixes[i]);
+                if (strncmp(cmd, kPrefixes[i], pl) == 0 && (cmd[pl] == '\0' || cmd[pl] == ' ' || cmd[pl] == '\t')) {
+                    ro = true;
+                    break;
+                }
+            }
+        }
+    }
+    json_free(v);
+    return ro;
+}
+
 static void ckpt_on_session_start(PiExtContext *ctx, void *userdata) {
     (void)userdata;
+    g_ckpt_ctx = ctx;
     if (ctx && ctx->cwd && ctx->cwd[0]) {
-        snprintf(g_ckpt_cwd, sizeof(g_ckpt_cwd), "%s", ctx->cwd);
+        g_ckpt_cwd[0] = '\0';
     } else {
         char *cwd = pi_get_cwd();
         if (cwd) {
@@ -458,22 +542,27 @@ static void ckpt_on_session_start(PiExtContext *ctx, void *userdata) {
 
 static void ckpt_on_before_turn(PiExtContext *ctx, const char *user_prompt, PiExtHookResult *out, void *userdata) {
     (void)user_prompt; (void)out; (void)userdata;
-    if (ctx && ctx->cwd && ctx->cwd[0]) {
-        snprintf(g_ckpt_cwd, sizeof(g_ckpt_cwd), "%s", ctx->cwd);
+    if (ctx) {
+        g_ckpt_ctx = ctx;
+        if (ctx->cwd && ctx->cwd[0]) g_ckpt_cwd[0] = '\0';
     }
     g_turn_auto_saved = false;
 }
 
 static void ckpt_on_tool_call(PiExtContext *ctx, const char *tool_name, const char *args_json, PiExtHookResult *out, void *userdata) {
-    (void)args_json; (void)out; (void)userdata;
+    (void)out; (void)userdata;
+    if (ctx) g_ckpt_ctx = ctx;
     if (g_turn_auto_saved || !tool_name) return;
     if (strcmp(tool_name, "write") != 0 &&
         strcmp(tool_name, "edit") != 0 &&
         strcmp(tool_name, "bash") != 0) {
         return;
     }
+    if (strcmp(tool_name, "bash") == 0 && is_obviously_readonly_bash(args_json)) {
+        return;
+    }
     const char *cwd = (ctx && ctx->cwd && ctx->cwd[0]) ? ctx->cwd : effective_cwd();
-    snprintf(g_ckpt_cwd, sizeof(g_ckpt_cwd), "%s", cwd);
+    if (ctx && ctx->cwd && ctx->cwd[0]) g_ckpt_cwd[0] = '\0';
     char *root = ckpt_repo_root(cwd);
     if (!root) {
         g_turn_auto_saved = true;
@@ -562,11 +651,12 @@ static char *rpc_checkpoint_save(const char *params_json, void *userdata, bool *
     JsonVal *p = json_parse(params_json && params_json[0] ? params_json : "{}", jerr, sizeof(jerr));
     const char *lbl = p ? json_get_str(p, "label", "manual") : "manual";
     const char *cwd = p ? json_get_str(p, "cwd", NULL) : NULL;
-    if (cwd && cwd[0]) snprintf(g_ckpt_cwd, sizeof(g_ckpt_cwd), "%s", cwd);
+    char *cwd_copy = (cwd && cwd[0]) ? pi_strdup(cwd) : NULL;
     char *lbl_copy = pi_strdup(lbl);
     if (p) json_free(p);
 
-    char *root = ckpt_repo_root(effective_cwd());
+    char *root = ckpt_repo_root(cwd_copy ? cwd_copy : effective_cwd());
+    free(cwd_copy);
     if (!root) {
         free(lbl_copy);
         if (is_error) *is_error = true;
@@ -605,7 +695,9 @@ static char *rpc_checkpoint_restore(const char *params_json, void *userdata, boo
     bool skip_backup = p ? json_get_bool(p, "skip_backup", false) : false;
     if (p) json_free(p);
 
-    CkptEntry *target = id > 0 ? ckpt_find_by_id(id) : ckpt_find_latest(true);
+    char *cur_root = ckpt_repo_root(effective_cwd());
+    CkptEntry *target = id > 0 ? ckpt_find_by_id(id) : ckpt_find_latest(true, cur_root);
+    free(cur_root);
     if (!target) {
         if (is_error) *is_error = true;
         return pi_strdup("{\"error\":\"checkpoint not found\"}");

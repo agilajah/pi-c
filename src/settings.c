@@ -541,6 +541,8 @@ bool pi_auth_get_credential(const char *provider, const char *override_key, PiCr
         return true;
     }
     if (!provider || !provider[0]) return false;
+    const char *canon = pi_provider_canonical_name(provider);
+    bool diff = (canon && strcmp(canon, provider) != 0);
 
     /* 1. Primary ~/.pi/agent/auth.json (mtime+size cached) */
     char *p1 = primary_auth_path();
@@ -548,6 +550,7 @@ bool pi_auth_get_credential(const char *provider, const char *override_key, PiCr
     free(p1);
     if (r1) {
         JsonVal *e = json_obj_get(r1, provider);
+        if (!e && diff) e = json_obj_get(r1, canon);
         if (parse_cred_entry(e, out)) return true;
     }
 
@@ -557,12 +560,13 @@ bool pi_auth_get_credential(const char *provider, const char *override_key, PiCr
     free(p2);
     if (r2) {
         JsonVal *e = json_obj_get(r2, provider);
+        if (!e && diff) e = json_obj_get(r2, canon);
         if (parse_cred_entry(e, out)) return true;
     }
 
     /* 3. Environment variable */
     bool optional = false;
-    const char *env = env_key_for_provider(provider, &optional);
+    const char *env = env_key_for_provider(canon ? canon : provider, &optional);
     if (env && env[0]) {
         out->type = PI_CRED_API_KEY;
         out->token = pi_strdup(env);
