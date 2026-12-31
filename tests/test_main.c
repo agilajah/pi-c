@@ -1,6 +1,7 @@
 #include "acp.h"
 #include "agent.h"
 #include "context.h"
+#include "http.h"
 #include "json.h"
 #include "keybindings.h"
 #include "oauth.h"
