@@ -53,6 +53,7 @@ typedef struct PiJsExtHost {
     char *(*list_commands_json)(void *userdata);
     void (*get_usage)(int64_t *in_tok, int64_t *out_tok, int64_t *cache_read, int64_t *cache_write, void *userdata);
     void (*on_ui_change)(const char *kind, const char *key, const char *payload_json, void *userdata);
+    char *(*call_tool)(const char *name, const char *args_json, bool *is_error, void *userdata);
 } PiJsExtHost;
 
 #define PI_JS_MAX_UI_STATUS 16
@@ -173,6 +174,7 @@ void pi_js_ext_fire_session_event(PiJsExtRuntime *jrt, const char *event_name, c
 void pi_js_ext_fire_context_with_system(PiJsExtRuntime *jrt, size_t msg_count, const char *sys_prompt, char **sys_override_out);
 void pi_js_ext_fire_provider_event(PiJsExtRuntime *jrt, const char *event_name, const char *provider, const char *model, bool ok);
 void pi_js_ext_fire_lifecycle_event(PiJsExtRuntime *jrt, const char *event_name, const char *detail);
+bool pi_js_ext_fire_before_settle(PiJsExtRuntime *jrt, const char *stop_reason, const char *assistant_text, char **nudge_out);
 bool pi_js_ext_fire_project_trust(PiJsExtRuntime *jrt, const char *cwd, bool default_trusted);
 bool pi_js_ext_has_listener(const PiJsExtRuntime *jrt, const char *event_name);
 void pi_js_ext_fire_before_provider_headers(PiJsExtRuntime *jrt, const char *provider, const char *model, char ***extra_hdrs_out, size_t *extra_count_out);

@@ -388,6 +388,101 @@ static int run_git_argv(const char *cwd, char *const argv[], StrBuf *out, int ti
     return -1;
 }
 
+static int run_shell_in_dir(const char *cwd, const char *cmd, StrBuf *out, int timeout_ms) {
+    if (!cmd || !cmd[0]) return -1;
+    if (timeout_ms <= 0) timeout_ms = 60000;
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        if (cwd && cwd[0]) {
+            if (chdir(cwd) != 0) _exit(127);
+        }
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            close(devnull);
+        }
+        (void)dup2(pfd[1], STDOUT_FILENO);
+        (void)dup2(pfd[1], STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        char *argv[] = { "sh", "-c", (char *)cmd, NULL };
+        execvp("sh", argv);
+        _exit(127);
+    }
+
+    (void)setpgid(pid, pid);
+    close(pfd[1]);
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+
+    int64_t deadline = pi_now_ms() + timeout_ms;
+    bool eof = false;
+    bool timed_out = false;
+    int status = -1;
+    bool reaped = false;
+    char buf[4096];
+
+    while (!eof || !reaped) {
+        if (!eof) {
+            for (;;) {
+                ssize_t n = read(pfd[0], buf, sizeof(buf));
+                if (n > 0) {
+                    if (out && out->len < SWARM_GIT_CAP) {
+                        size_t take = (size_t)n;
+                        if (out->len + take > SWARM_GIT_CAP) take = SWARM_GIT_CAP - out->len;
+                        sb_putn(out, buf, take);
+                    }
+                } else if (n == 0) {
+                    eof = true;
+                    break;
+                } else {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+            }
+        }
+        if (!reaped) {
+            pid_t wp = waitpid(pid, &status, WNOHANG);
+            if (wp == pid) {
+                reaped = true;
+                continue;
+            } else if (wp < 0 && errno != EINTR) {
+                reaped = true;
+                status = -1;
+                break;
+            }
+        }
+        if (pi_now_ms() >= deadline) {
+            timed_out = true;
+            kill_and_reap_group(pid);
+            reaped = true;
+            break;
+        }
+        if (!eof || !reaped) {
+            struct pollfd pf;
+            pf.fd = eof ? -1 : pfd[0];
+            pf.events = POLLIN;
+            pf.revents = 0;
+            (void)poll(&pf, eof ? 0 : 1, 25);
+        }
+    }
+
+    close(pfd[0]);
+    if (timed_out) return 124;
+    if (status < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+}
+
 static char *git_repo_root(const char *cwd) {
     StrBuf out;
     sb_init(&out);
@@ -1279,34 +1374,30 @@ static char *tool_swarm_read(const char *args_json, void *userdata, bool *is_err
     return sb_take(&out);
 }
 
-static bool targets_all_done(JsonVal *names_arr) {
-    if (!names_arr || names_arr->type != JSON_ARR || json_arr_len(names_arr) == 0) {
+static bool targets_all_done_list(const char *const *names, size_t count) {
+    if (!names || count == 0) {
         for (size_t i = 0; i < g_swarm.worker_count; i++) {
             if (g_swarm.workers[i].used && g_swarm.workers[i].status == SWARM_RUNNING) return false;
         }
         return true;
     }
-    size_t n = json_arr_len(names_arr);
-    for (size_t i = 0; i < n; i++) {
-        JsonVal *it = json_arr_get(names_arr, i);
-        if (it && it->type == JSON_STR && it->str_val) {
-            SwarmWorker *w = find_worker(it->str_val);
+    for (size_t i = 0; i < count; i++) {
+        if (names[i] && names[i][0]) {
+            SwarmWorker *w = find_worker(names[i]);
             if (w && w->status == SWARM_RUNNING) return false;
         }
     }
     return true;
 }
 
-static char *tool_swarm_wait(const char *args_json, void *userdata, bool *is_error) {
-    if (is_error) *is_error = false;
-    PiExtContext *ctx = resolve_ctx(userdata);
-
-    char jerr[128];
-    JsonVal *args = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
-    if (!args) return make_err_json(jerr, is_error);
-
-    JsonVal *names_arr = json_obj_get(args, "names");
-    int timeout_ms = (int)json_get_num(args, "timeout_ms", SWARM_DEFAULT_TIMEOUT_MS);
+static void wait_for_workers_list(
+    const char *const *names,
+    size_t count,
+    int timeout_ms,
+    PiExtContext *ctx,
+    bool *aborted_out,
+    bool *timed_out_out
+) {
     if (timeout_ms < 100) timeout_ms = 100;
     if (timeout_ms > SWARM_MAX_TIMEOUT_MS) timeout_ms = SWARM_MAX_TIMEOUT_MS;
 
@@ -1316,7 +1407,7 @@ static char *tool_swarm_wait(const char *args_json, void *userdata, bool *is_err
 
     for (;;) {
         swarm_poll_workers();
-        if (targets_all_done(names_arr)) break;
+        if (targets_all_done_list(names, count)) break;
         if (ctx && ctx->abort_flag && *ctx->abort_flag) {
             aborted = true;
             break;
@@ -1332,6 +1423,37 @@ static char *tool_swarm_wait(const char *args_json, void *userdata, bool *is_err
         (void)poll(&p, 0, 50);
         pi_fire_poll_tick();
     }
+    if (aborted_out) *aborted_out = aborted;
+    if (timed_out_out) *timed_out_out = timed_out;
+}
+
+static char *tool_swarm_wait(const char *args_json, void *userdata, bool *is_error) {
+    if (is_error) *is_error = false;
+    PiExtContext *ctx = resolve_ctx(userdata);
+
+    char jerr[128];
+    JsonVal *args = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
+    if (!args) return make_err_json(jerr, is_error);
+
+    JsonVal *names_arr = json_obj_get(args, "names");
+    int timeout_ms = (int)json_get_num(args, "timeout_ms", SWARM_DEFAULT_TIMEOUT_MS);
+
+    const char *names_list[SWARM_MAX_WORKERS];
+    size_t names_count = 0;
+    if (names_arr && names_arr->type == JSON_ARR) {
+        size_t nn = json_arr_len(names_arr);
+        if (nn > SWARM_MAX_WORKERS) nn = SWARM_MAX_WORKERS;
+        for (size_t i = 0; i < nn; i++) {
+            JsonVal *it = json_arr_get(names_arr, i);
+            if (it && it->type == JSON_STR && it->str_val && it->str_val[0]) {
+                names_list[names_count++] = it->str_val;
+            }
+        }
+    }
+
+    bool aborted = false;
+    bool timed_out = false;
+    wait_for_workers_list(names_count > 0 ? names_list : NULL, names_count, timeout_ms, ctx, &aborted, &timed_out);
 
     json_free(args);
 
@@ -1350,6 +1472,441 @@ static char *tool_swarm_wait(const char *args_json, void *userdata, bool *is_err
         return sb_take(&sb);
     }
     return status_json;
+}
+
+static char *tool_swarm_race(const char *args_json, void *userdata, bool *is_error) {
+    if (is_error) *is_error = false;
+    if (swarm_depth_env() >= 1) {
+        return make_err_json("swarm workers cannot spawn nested races (PI_SWARM_DEPTH >= 1)", is_error);
+    }
+    PiExtContext *ctx = resolve_ctx(userdata);
+    const char *cwd = resolve_cwd(userdata);
+
+    char jerr[128];
+    JsonVal *args = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
+    if (!args) return make_err_json(jerr, is_error);
+
+    const char *base_name = json_get_str(args, "name", "");
+    const char *brief = json_get_str(args, "brief", "");
+    const char *model_spec = json_get_str(args, "model", NULL);
+    const char *explicit_prov = json_get_str(args, "provider", NULL);
+    const char *explicit_think = json_get_str(args, "thinking", NULL);
+    const char *verify_cmd = json_get_str(args, "verify_cmd", NULL);
+    bool do_wait = json_get_bool(args, "wait", true);
+    int timeout_ms = (int)json_get_num(args, "timeout_ms", SWARM_DEFAULT_TIMEOUT_MS);
+    int verify_timeout_ms = (int)json_get_num(args, "verify_timeout_ms", 60000);
+    if (verify_timeout_ms < 1000) verify_timeout_ms = 1000;
+    if (verify_timeout_ms > 300000) verify_timeout_ms = 300000;
+
+    if (!base_name[0] || !brief[0]) {
+        json_free(args);
+        return make_err_json("swarm_race requires 'name' and 'brief'", is_error);
+    }
+    if (strlen(base_name) > 18 || !is_valid_worker_name(base_name)) {
+        json_free(args);
+        return make_err_json("invalid race 'name' (use 1-18 chars [a-z0-9_-], starting with [a-z0-9])", is_error);
+    }
+
+    JsonVal *cands = json_obj_get(args, "candidates");
+    const char *cand_specs[6];
+    size_t n = 0;
+    if (cands && cands->type == JSON_ARR && json_arr_len(cands) > 0) {
+        size_t cn = json_arr_len(cands);
+        if (cn < 2 || cn > 6) {
+            json_free(args);
+            return make_err_json("swarm_race 'candidates' must contain 2 to 6 model specs", is_error);
+        }
+        for (size_t i = 0; i < cn; i++) {
+            JsonVal *it = json_arr_get(cands, i);
+            cand_specs[n++] = (it && it->type == JSON_STR && it->str_val && it->str_val[0]) ? it->str_val : model_spec;
+        }
+    } else {
+        int cnt = (int)json_get_num(args, "count", 3);
+        if (cnt < 2 || cnt > 6) {
+            json_free(args);
+            return make_err_json("swarm_race 'count' must be between 2 and 6", is_error);
+        }
+        n = (size_t)cnt;
+        for (size_t i = 0; i < n; i++) cand_specs[i] = model_spec;
+    }
+
+    char *probe_root = g_swarm.repo_root ? pi_strdup(g_swarm.repo_root) : git_repo_root(cwd);
+    if (!probe_root || !probe_root[0]) {
+        free(probe_root);
+        json_free(args);
+        return make_err_json("swarm_race requires a git repository", is_error);
+    }
+    free(probe_root);
+
+    char ebuf[512];
+    ebuf[0] = '\0';
+    if (!ensure_swarm(cwd, brief, ebuf, sizeof(ebuf))) {
+        json_free(args);
+        return make_err_json(ebuf, is_error);
+    }
+    if (!g_swarm.repo_root || !g_swarm.repo_root[0]) {
+        json_free(args);
+        return make_err_json("swarm_race requires a git repository", is_error);
+    }
+
+    size_t racer_idxs[6];
+    const char *racer_names[6];
+    char name_bufs[6][32];
+    size_t spawned = 0;
+    for (size_t i = 0; i < n; i++) {
+        snprintf(name_bufs[i], sizeof(name_bufs[i]), "%s-%zu", base_name, i + 1);
+        StrBuf rbrief;
+        sb_init(&rbrief);
+        sb_printf(&rbrief,
+            "%s\n\n[Best-of-N candidate %zu/%zu in isolated git worktree. Implement the best complete solution and verify before finishing.]",
+            brief, i + 1, n);
+        bool ok = spawn_one_worker(
+            userdata, name_bufs[i], "racer", rbrief.data,
+            cand_specs[i],
+            cand_specs[i] ? NULL : explicit_prov,
+            explicit_think,
+            "worktree", false, timeout_ms,
+            ebuf, sizeof(ebuf)
+        );
+        sb_free(&rbrief);
+        if (!ok) {
+            json_free(args);
+            return make_err_json(ebuf, is_error);
+        }
+        racer_idxs[spawned] = g_swarm.worker_count - 1;
+        racer_names[spawned] = g_swarm.workers[racer_idxs[spawned]].name;
+        spawned++;
+    }
+
+    bool wait_aborted = false;
+    bool wait_timed_out = false;
+    if (do_wait) {
+        wait_for_workers_list(racer_names, spawned, timeout_ms, ctx, &wait_aborted, &wait_timed_out);
+    }
+
+    bool has_verify = (verify_cmd && verify_cmd[0] != '\0');
+    bool verify_ran[6] = {0};
+    bool verify_ok[6] = {0};
+    int verify_exit[6] = {0};
+    int64_t verify_ms[6] = {0};
+    char *verify_out[6] = {0};
+
+    int winner_i = -1;
+    int64_t winner_elapsed = INT64_MAX;
+
+    if (do_wait) {
+        for (size_t i = 0; i < spawned; i++) {
+            SwarmWorker *w = &g_swarm.workers[racer_idxs[i]];
+            if (w->workspace_mode && strcmp(w->workspace_mode, "worktree") == 0 &&
+                w->worktree_path && !w->worktree_cleaned && pi_is_dir(w->worktree_path)) {
+                free(w->diff_summary);
+                w->diff_summary = git_worktree_diff_summary(w->worktree_path);
+            }
+            if (has_verify && w->status != SWARM_RUNNING &&
+                w->worktree_path && !w->worktree_cleaned && pi_is_dir(w->worktree_path)) {
+                StrBuf vout;
+                sb_init(&vout);
+                int64_t vt0 = pi_now_ms();
+                int vrc = run_shell_in_dir(w->worktree_path, verify_cmd, &vout, verify_timeout_ms);
+                verify_ms[i] = pi_now_ms() - vt0;
+                verify_ran[i] = true;
+                verify_exit[i] = vrc;
+                verify_ok[i] = (vrc == 0);
+                if (vout.len > 2000) {
+                    verify_out[i] = pi_strndup(vout.data + (vout.len - 2000), 2000);
+                } else {
+                    verify_out[i] = sb_take(&vout);
+                    vout.data = NULL; vout.len = 0; vout.cap = 0;
+                }
+                sb_free(&vout);
+            }
+
+            bool has_diff = (w->diff_summary && w->diff_summary[0] != '\0');
+            if (!has_diff && g_swarm.repo_root && w->branch && w->branch[0]) {
+                char rng[256];
+                snprintf(rng, sizeof(rng), "HEAD..%s", w->branch);
+                StrBuf cnt_out; sb_init(&cnt_out);
+                char *argv_cnt[] = { "git", "-C", g_swarm.repo_root, "rev-list", "--count", rng, NULL };
+                int crc = run_git_argv(g_swarm.repo_root, argv_cnt, &cnt_out, SWARM_GIT_TIMEOUT_MS);
+                if (crc == 0 && cnt_out.data && atoi(pi_trim_inplace(cnt_out.data)) > 0) {
+                    has_diff = true;
+                    free(w->diff_summary);
+                    w->diff_summary = pi_strdup("(committed changes on branch)");
+                }
+                sb_free(&cnt_out);
+            }
+            bool qualifies = (w->status == SWARM_DONE && has_diff && (!has_verify || verify_ok[i]));
+            if (qualifies) {
+                int64_t el = (w->finished_ms >= w->started_ms) ? (w->finished_ms - w->started_ms) : 0;
+                if (el < winner_elapsed) {
+                    winner_elapsed = el;
+                    winner_i = (int)i;
+                }
+            }
+        }
+        if (g_swarm.board_path) {
+            StrBuf sum;
+            sb_init(&sum);
+            sb_printf(&sum, "race '%s' finished (%zu candidates, winner=%s)",
+                base_name, spawned, winner_i >= 0 ? g_swarm.workers[racer_idxs[winner_i]].name : "none");
+            (void)board_append(g_swarm.board_path, "coordinator", "*", "race", sum.data);
+            sb_free(&sum);
+        }
+    }
+
+    StrBuf out;
+    sb_init(&out);
+    sb_puts(&out, "{\"swarm_id\":");
+    json_write_escaped(&out, g_swarm.swarm_id ? g_swarm.swarm_id : "");
+    sb_puts(&out, ",\"board_path\":");
+    json_write_escaped(&out, g_swarm.board_path ? g_swarm.board_path : "");
+    sb_puts(&out, ",\"verify_cmd\":");
+    json_write_escaped(&out, has_verify ? verify_cmd : "");
+    sb_printf(&out, ",\"wait_aborted\":%s,\"wait_timed_out\":%s,\"recommended_winner\":",
+        wait_aborted ? "true" : "false", wait_timed_out ? "true" : "false");
+    if (winner_i >= 0) json_write_escaped(&out, g_swarm.workers[racer_idxs[winner_i]].name);
+    else sb_puts(&out, "null");
+    sb_puts(&out, ",\"racers\":[");
+    for (size_t i = 0; i < spawned; i++) {
+        SwarmWorker *w = &g_swarm.workers[racer_idxs[i]];
+        int64_t end_t = (w->status == SWARM_RUNNING) ? pi_now_ms() : w->finished_ms;
+        int64_t el = (w->started_ms > 0 && end_t >= w->started_ms) ? (end_t - w->started_ms) : 0;
+        if (i > 0) sb_putc(&out, ',');
+        sb_puts(&out, "{\"name\":");
+        json_write_escaped(&out, w->name);
+        sb_puts(&out, ",\"provider\":");
+        json_write_escaped(&out, w->provider ? w->provider : "");
+        sb_puts(&out, ",\"model\":");
+        json_write_escaped(&out, w->model ? w->model : "");
+        sb_puts(&out, ",\"thinking\":");
+        json_write_escaped(&out, w->thinking ? w->thinking : "");
+        sb_puts(&out, ",\"branch\":");
+        json_write_escaped(&out, w->branch ? w->branch : "");
+        sb_puts(&out, ",\"worktree_path\":");
+        json_write_escaped(&out, w->worktree_path ? w->worktree_path : "");
+        sb_puts(&out, ",\"status\":");
+        json_write_escaped(&out, status_name(w->status));
+        sb_printf(&out, ",\"exit_code\":%d,\"elapsed_ms\":%lld,\"diff_summary\":", w->exit_code, (long long)el);
+        json_write_escaped(&out, w->diff_summary ? w->diff_summary : "");
+        sb_printf(&out, ",\"verify_ran\":%s,\"verify_ok\":%s,\"verify_exit\":%d,\"verify_ms\":%lld,\"verify_output\":",
+            verify_ran[i] ? "true" : "false", verify_ok[i] ? "true" : "false",
+            verify_exit[i], (long long)verify_ms[i]);
+        json_write_escaped(&out, verify_out[i] ? verify_out[i] : "");
+        sb_putc(&out, '}');
+        free(verify_out[i]);
+    }
+    sb_puts(&out, "]}");
+    json_free(args);
+    return sb_take(&out);
+}
+
+static char *tool_swarm_pick(const char *args_json, void *userdata, bool *is_error) {
+    (void)userdata;
+    if (is_error) *is_error = false;
+    if (swarm_depth_env() >= 1) {
+        return make_err_json("swarm workers cannot pick race winners (PI_SWARM_DEPTH >= 1)", is_error);
+    }
+
+    char jerr[128];
+    JsonVal *args = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
+    if (!args) return make_err_json(jerr, is_error);
+
+    const char *winner_name = json_get_str(args, "winner", "");
+    const char *mode = json_get_str(args, "mode", "squash");
+    bool cleanup_losers = json_get_bool(args, "cleanup_losers", true);
+    bool cleanup_winner = json_get_bool(args, "cleanup_winner", false);
+
+    if (!winner_name[0]) {
+        json_free(args);
+        return make_err_json("swarm_pick requires 'winner'", is_error);
+    }
+    bool use_merge = (mode && strcmp(mode, "merge") == 0);
+    if (!use_merge && mode && strcmp(mode, "squash") != 0) {
+        json_free(args);
+        return make_err_json("swarm_pick 'mode' must be 'squash' or 'merge'", is_error);
+    }
+
+    swarm_poll_workers();
+    SwarmWorker *win = find_worker(winner_name);
+    if (!win) {
+        json_free(args);
+        return make_err_json("winner worker not found", is_error);
+    }
+    if (win->status == SWARM_RUNNING) {
+        json_free(args);
+        return make_err_json("winner worker is still running", is_error);
+    }
+    if (!g_swarm.repo_root || !g_swarm.repo_root[0] ||
+        !win->workspace_mode || strcmp(win->workspace_mode, "worktree") != 0 ||
+        !win->branch || !win->branch[0] || !win->worktree_path || !win->worktree_path[0]) {
+        json_free(args);
+        return make_err_json("winner worker does not have a git worktree branch", is_error);
+    }
+
+    /* Commit dirty changes inside winner worktree if present. */
+    if (!win->worktree_cleaned && pi_is_dir(win->worktree_path)) {
+        StrBuf st_out;
+        sb_init(&st_out);
+        char *argv_st[] = { "git", "-C", win->worktree_path, "status", "--porcelain", NULL };
+        int src = run_git_argv(win->worktree_path, argv_st, &st_out, SWARM_GIT_TIMEOUT_MS);
+        bool dirty = (src == 0 && st_out.data && pi_trim_inplace(st_out.data)[0] != '\0');
+        sb_free(&st_out);
+        if (dirty) {
+            StrBuf gout;
+            sb_init(&gout);
+            char *argv_add[] = { "git", "-C", win->worktree_path, "add", "-A", NULL };
+            int arc = run_git_argv(win->worktree_path, argv_add, &gout, SWARM_GIT_TIMEOUT_MS);
+            if (arc != 0) {
+                char *msg = pi_strdup(gout.data && gout.data[0] ? pi_trim_inplace(gout.data) : "git add failed");
+                sb_free(&gout);
+                json_free(args);
+                char *res = make_err_json(msg, is_error);
+                free(msg);
+                return res;
+            }
+            sb_free(&gout);
+            sb_init(&gout);
+            char cmsg[128];
+            snprintf(cmsg, sizeof(cmsg), "swarm(%s): candidate changes", win->name);
+            char *argv_ci[] = {
+                "git", "-C", win->worktree_path,
+                "-c", "user.name=pi-swarm",
+                "-c", "user.email=swarm@pi-c.local",
+                "commit", "-m", cmsg, NULL
+            };
+            int crc = run_git_argv(win->worktree_path, argv_ci, &gout, SWARM_GIT_TIMEOUT_MS);
+            if (crc != 0) {
+                char *msg = pi_strdup(gout.data && gout.data[0] ? pi_trim_inplace(gout.data) : "git commit failed");
+                sb_free(&gout);
+                json_free(args);
+                char *res = make_err_json(msg, is_error);
+                free(msg);
+                return res;
+            }
+            sb_free(&gout);
+        }
+    }
+
+    /* Check that winner branch has commits ahead of HEAD. */
+    char range_buf[256];
+    snprintf(range_buf, sizeof(range_buf), "HEAD..%s", win->branch);
+    StrBuf cnt_out;
+    sb_init(&cnt_out);
+    char *argv_cnt[] = { "git", "-C", g_swarm.repo_root, "rev-list", "--count", range_buf, NULL };
+    int cnt_rc = run_git_argv(g_swarm.repo_root, argv_cnt, &cnt_out, SWARM_GIT_TIMEOUT_MS);
+    int ahead = (cnt_rc == 0 && cnt_out.data) ? atoi(pi_trim_inplace(cnt_out.data)) : 0;
+    sb_free(&cnt_out);
+    if (ahead <= 0) {
+        char ebuf[128];
+        snprintf(ebuf, sizeof(ebuf), "winner '%s' has no changes to apply", win->name);
+        json_free(args);
+        return make_err_json(ebuf, is_error);
+    }
+
+    StrBuf merge_out;
+    sb_init(&merge_out);
+    int mrc = -1;
+    if (use_merge) {
+        char *argv_m[] = { "git", "-C", g_swarm.repo_root, "merge", "--no-edit", win->branch, NULL };
+        mrc = run_git_argv(g_swarm.repo_root, argv_m, &merge_out, SWARM_GIT_TIMEOUT_MS);
+        if (mrc != 0) {
+            StrBuf ab_out; sb_init(&ab_out);
+            char *argv_ab[] = { "git", "-C", g_swarm.repo_root, "merge", "--abort", NULL };
+            (void)run_git_argv(g_swarm.repo_root, argv_ab, &ab_out, SWARM_GIT_TIMEOUT_MS);
+            sb_free(&ab_out);
+        }
+    } else {
+        char *argv_sq[] = { "git", "-C", g_swarm.repo_root, "merge", "--squash", win->branch, NULL };
+        mrc = run_git_argv(g_swarm.repo_root, argv_sq, &merge_out, SWARM_GIT_TIMEOUT_MS);
+        if (mrc != 0) {
+            StrBuf ab_out; sb_init(&ab_out);
+            char *argv_ab[] = { "git", "-C", g_swarm.repo_root, "reset", "--merge", NULL };
+            (void)run_git_argv(g_swarm.repo_root, argv_ab, &ab_out, SWARM_GIT_TIMEOUT_MS);
+            sb_free(&ab_out);
+        }
+    }
+    if (mrc != 0) {
+        char *msg = pi_strdup(merge_out.data && merge_out.data[0] ? pi_trim_inplace(merge_out.data) : "git merge failed");
+        sb_free(&merge_out);
+        json_free(args);
+        char *res = make_err_json(msg, is_error);
+        free(msg);
+        return res;
+    }
+
+    int cleaned = 0;
+    if (cleanup_losers) {
+        for (size_t i = 0; i < g_swarm.worker_count; i++) {
+            SwarmWorker *o = &g_swarm.workers[i];
+            if (!o->used || o == win) continue;
+            if (o->status == SWARM_RUNNING && o->pid > 0) {
+                kill_and_reap_group(o->pid);
+                finish_worker_entry(o, SWARM_STOPPED, 137, false);
+            }
+            if (o->workspace_mode && strcmp(o->workspace_mode, "worktree") == 0 &&
+                o->worktree_path && !o->worktree_cleaned) {
+                StrBuf gout; sb_init(&gout);
+                char *argv_rm[] = { "git", "-C", g_swarm.repo_root, "worktree", "remove", "--force", o->worktree_path, NULL };
+                int rc = run_git_argv(g_swarm.repo_root, argv_rm, &gout, SWARM_GIT_TIMEOUT_MS);
+                sb_free(&gout);
+                if (rc == 0 || !pi_is_dir(o->worktree_path)) {
+                    o->worktree_cleaned = true;
+                    cleaned++;
+                }
+            }
+            if (o->branch && o->branch[0]) {
+                StrBuf gout; sb_init(&gout);
+                char *argv_bd[] = { "git", "-C", g_swarm.repo_root, "branch", "-D", o->branch, NULL };
+                (void)run_git_argv(g_swarm.repo_root, argv_bd, &gout, SWARM_GIT_TIMEOUT_MS);
+                sb_free(&gout);
+            }
+        }
+    }
+    if (cleanup_winner && win->worktree_path && !win->worktree_cleaned) {
+        StrBuf gout; sb_init(&gout);
+        char *argv_rm[] = { "git", "-C", g_swarm.repo_root, "worktree", "remove", "--force", win->worktree_path, NULL };
+        int rc = run_git_argv(g_swarm.repo_root, argv_rm, &gout, SWARM_GIT_TIMEOUT_MS);
+        sb_free(&gout);
+        if (rc == 0 || !pi_is_dir(win->worktree_path)) {
+            win->worktree_cleaned = true;
+            cleaned++;
+        }
+        if (win->branch && win->branch[0]) {
+            sb_init(&gout);
+            char *argv_bd[] = { "git", "-C", g_swarm.repo_root, "branch", "-D", win->branch, NULL };
+            (void)run_git_argv(g_swarm.repo_root, argv_bd, &gout, SWARM_GIT_TIMEOUT_MS);
+            sb_free(&gout);
+        }
+    }
+    if (cleaned > 0) {
+        StrBuf gout; sb_init(&gout);
+        char *argv_pr[] = { "git", "-C", g_swarm.repo_root, "worktree", "prune", NULL };
+        (void)run_git_argv(g_swarm.repo_root, argv_pr, &gout, SWARM_GIT_TIMEOUT_MS);
+        sb_free(&gout);
+    }
+
+    if (g_swarm.board_path) {
+        StrBuf note;
+        sb_init(&note);
+        sb_printf(&note, "picked winner '%s' (%s, cleaned=%d)", win->name, use_merge ? "merge" : "squash", cleaned);
+        (void)board_append(g_swarm.board_path, "coordinator", "*", "pick", note.data);
+        sb_free(&note);
+    }
+
+    StrBuf out;
+    sb_init(&out);
+    sb_puts(&out, "{\"ok\":true,\"winner\":");
+    json_write_escaped(&out, win->name);
+    sb_puts(&out, ",\"branch\":");
+    json_write_escaped(&out, win->branch);
+    sb_puts(&out, ",\"mode\":");
+    json_write_escaped(&out, use_merge ? "merge" : "squash");
+    sb_printf(&out, ",\"cleaned_worktrees\":%d,\"output\":", cleaned);
+    json_write_escaped(&out, merge_out.data ? pi_trim_inplace(merge_out.data) : "");
+    sb_putc(&out, '}');
+    sb_free(&merge_out);
+    json_free(args);
+    return sb_take(&out);
 }
 
 static char *tool_swarm_stop(const char *args_json, void *userdata, bool *is_error) {
@@ -1452,6 +2009,14 @@ static char *rpc_swarm_stop(const char *params_json, void *userdata, bool *is_er
     return tool_swarm_stop(params_json, userdata, is_error);
 }
 
+static char *rpc_swarm_race(const char *params_json, void *userdata, bool *is_error) {
+    return tool_swarm_race(params_json, userdata, is_error);
+}
+
+static char *rpc_swarm_pick(const char *params_json, void *userdata, bool *is_error) {
+    return tool_swarm_pick(params_json, userdata, is_error);
+}
+
 static int swarm_cmd(const char *args, void *userdata) {
     const char *a = args ? args : "";
     while (*a == ' ' || *a == '\t') a++;
@@ -1540,7 +2105,74 @@ static int swarm_cmd(const char *args, void *userdata) {
         return err ? 1 : 0;
     }
 
-    printf("Usage: /swarm [status|start <goal>|board [n]|stop [--cleanup]|help]\n");
+    if (pi_starts_with(a, "race")) {
+        const char *rest = a + 4;
+        while (*rest == ' ' || *rest == '\t') rest++;
+        if (!rest[0]) {
+            printf("Usage: /swarm race <name> <brief>\n");
+            return 1;
+        }
+        const char *sp = rest;
+        while (*sp && *sp != ' ' && *sp != '\t') sp++;
+        char rname[32];
+        size_t nl = (size_t)(sp - rest);
+        if (nl >= sizeof(rname)) nl = sizeof(rname) - 1;
+        memcpy(rname, rest, nl);
+        rname[nl] = '\0';
+        while (*sp == ' ' || *sp == '\t') sp++;
+        if (!sp[0]) {
+            printf("Usage: /swarm race <name> <brief>\n");
+            return 1;
+        }
+        StrBuf jb;
+        sb_init(&jb);
+        sb_puts(&jb, "{\"name\":");
+        json_write_escaped(&jb, rname);
+        sb_puts(&jb, ",\"brief\":");
+        json_write_escaped(&jb, sp);
+        sb_puts(&jb, ",\"wait\":false}");
+        bool err = false;
+        char *res = tool_swarm_race(jb.data, userdata, &err);
+        sb_free(&jb);
+        printf("%s\n", res ? res : "");
+        free(res);
+        return err ? 1 : 0;
+    }
+
+    if (pi_starts_with(a, "pick")) {
+        const char *rest = a + 4;
+        while (*rest == ' ' || *rest == '\t') rest++;
+        if (!rest[0]) {
+            printf("Usage: /swarm pick <winner> [--merge] [--keep-losers] [--cleanup-winner]\n");
+            return 1;
+        }
+        const char *sp = rest;
+        while (*sp && *sp != ' ' && *sp != '\t') sp++;
+        char wname[32];
+        size_t nl = (size_t)(sp - rest);
+        if (nl >= sizeof(wname)) nl = sizeof(wname) - 1;
+        memcpy(wname, rest, nl);
+        wname[nl] = '\0';
+        bool use_merge = (strstr(sp, "--merge") != NULL);
+        bool keep_losers = (strstr(sp, "--keep-losers") != NULL);
+        bool clean_winner = (strstr(sp, "--cleanup-winner") != NULL);
+        StrBuf jb;
+        sb_init(&jb);
+        sb_puts(&jb, "{\"winner\":");
+        json_write_escaped(&jb, wname);
+        sb_printf(&jb, ",\"mode\":\"%s\",\"cleanup_losers\":%s,\"cleanup_winner\":%s}",
+            use_merge ? "merge" : "squash",
+            keep_losers ? "false" : "true",
+            clean_winner ? "true" : "false");
+        bool err = false;
+        char *res = tool_swarm_pick(jb.data, userdata, &err);
+        sb_free(&jb);
+        printf("%s\n", res ? res : "");
+        free(res);
+        return err ? 1 : 0;
+    }
+
+    printf("Usage: /swarm [status|start <goal>|board [n]|race <name> <brief>|pick <winner> [--merge] [--keep-losers] [--cleanup-winner]|stop [--cleanup]|help]\n");
     return 0;
 }
 
@@ -1663,9 +2295,42 @@ PI_EXTENSION(swarm) {
     };
     api->register_tool(api, &t_stop);
 
+    PiExtTool t_race = {
+        "swarm_race",
+        "Run a Best-of-N race across isolated git worktrees, optionally verify each candidate with verify_cmd, and recommend the fastest passing winner.",
+        "{\"type\":\"object\",\"properties\":{"
+            "\"name\":{\"type\":\"string\",\"description\":\"Base race name (1-18 chars [a-z0-9_-], starting with [a-z0-9])\"},"
+            "\"brief\":{\"type\":\"string\",\"description\":\"Shared task brief for all competing candidates\"},"
+            "\"candidates\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional 2-6 model specs (e.g. ['fireworks-ai/fw-deepseek-ultrafast','fireworks-ai/fw-glm-ultrafast'])\"},"
+            "\"count\":{\"type\":\"integer\",\"description\":\"Number of racers when candidates is omitted (2-6, default 3)\"},"
+            "\"model\":{\"type\":\"string\",\"description\":\"Optional default model spec\"},"
+            "\"provider\":{\"type\":\"string\",\"description\":\"Optional default provider\"},"
+            "\"thinking\":{\"type\":\"string\",\"enum\":[\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"description\":\"Optional default thinking level\"},"
+            "\"verify_cmd\":{\"type\":\"string\",\"description\":\"Optional shell command run in each finished racer worktree\"},"
+            "\"wait\":{\"type\":\"boolean\",\"description\":\"Wait for racers and run verification (default true)\"},"
+            "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Worker timeout in ms (default 300000)\"},"
+            "\"verify_timeout_ms\":{\"type\":\"integer\",\"description\":\"Verify command timeout in ms (1000-300000, default 60000)\"}"
+        "},\"required\":[\"name\",\"brief\"]}",
+        tool_swarm_race, rt_ud, false
+    };
+    api->register_tool(api, &t_race);
+
+    PiExtTool t_pick = {
+        "swarm_pick",
+        "Apply a winning swarm worktree candidate (squash or merge) into the repository root and optionally clean up loser worktrees and branches.",
+        "{\"type\":\"object\",\"properties\":{"
+            "\"winner\":{\"type\":\"string\",\"description\":\"Name of the winning worker\"},"
+            "\"mode\":{\"type\":\"string\",\"enum\":[\"squash\",\"merge\"],\"description\":\"How to apply the winner branch (default 'squash')\"},"
+            "\"cleanup_losers\":{\"type\":\"boolean\",\"description\":\"Remove loser worktrees and branches (default true)\"},"
+            "\"cleanup_winner\":{\"type\":\"boolean\",\"description\":\"Remove winner worktree and branch after applying (default false)\"}"
+        "},\"required\":[\"winner\"]}",
+        tool_swarm_pick, rt_ud, false
+    };
+    api->register_tool(api, &t_pick);
+
     PiExtCommand cmd = {
         "swarm",
-        "Manage swarm mode (/swarm [status|start <goal>|board [n]|stop [--cleanup]|help])",
+        "Manage swarm mode (/swarm [status|start <goal>|board [n]|race <name> <brief>|pick <winner>|stop [--cleanup]|help])",
         swarm_cmd, rt_ud
     };
     api->register_command(api, &cmd);
@@ -1676,11 +2341,15 @@ PI_EXTENSION(swarm) {
         PiExtRpcCommand r3 = { "swarm_spawn",  "Spawn swarm worker(s)",             rpc_swarm_spawn,  rt_ud };
         PiExtRpcCommand r4 = { "swarm_post",   "Post message to swarm board",       rpc_swarm_post,   rt_ud };
         PiExtRpcCommand r5 = { "swarm_stop",   "Stop swarm worker(s)",              rpc_swarm_stop,   rt_ud };
+        PiExtRpcCommand r6 = { "swarm_race",   "Run Best-of-N swarm race",          rpc_swarm_race,   rt_ud };
+        PiExtRpcCommand r7 = { "swarm_pick",   "Pick and apply winning candidate",  rpc_swarm_pick,   rt_ud };
         api->register_rpc_command(api, &r1);
         api->register_rpc_command(api, &r2);
         api->register_rpc_command(api, &r3);
         api->register_rpc_command(api, &r4);
         api->register_rpc_command(api, &r5);
+        api->register_rpc_command(api, &r6);
+        api->register_rpc_command(api, &r7);
     }
 
     PiExtHooks hooks;

@@ -56,6 +56,37 @@ static bool parent_aborted(const PiAgent *parent) {
     return parent && (parent->abort_flag || (parent->abort_ptr && *parent->abort_ptr));
 }
 
+static void emit_subagent_progress(
+    PiAgent *parent,
+    size_t done,
+    size_t total,
+    size_t active,
+    size_t ok_count,
+    size_t err_count,
+    const char *role,
+    bool last_ok,
+    int64_t elapsed_ms
+) {
+    if (!parent) return;
+    const char *rname = (role && role[0]) ? role : "worker";
+    if (parent->verbose) {
+        fprintf(stderr, "[subagent %zu/%zu ok=%zu err=%zu active=%zu] %s %s (%lldms)\n",
+            done, total, ok_count, err_count, active, rname, last_ok ? "ok" : "err", (long long)elapsed_ms);
+    }
+    if (parent->active_events && parent->active_events->on_subagent_progress) {
+        parent->active_events->on_subagent_progress(
+            done, total, active, ok_count, err_count, rname, last_ok, elapsed_ms,
+            parent->active_events->userdata
+        );
+    }
+    if (pi_js_ext_has_listener(&parent->js_ext, "tool_execution_update")) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "[subagent %zu/%zu ok=%zu err=%zu active=%zu] %s %s (%lldms)",
+            done, total, ok_count, err_count, active, rname, last_ok ? "ok" : "err", (long long)elapsed_ms);
+        pi_js_ext_fire_tool_execution_update(&parent->js_ext, "", "subagent", buf);
+    }
+}
+
 void pi_subagent_log_init(PiSubagentLog *log) {
     memset(log, 0, sizeof(*log));
 }
@@ -362,11 +393,14 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         json_free(args);
 
         /* When approval gating is active, run tasks sequentially in-process so interactive RPC approvals work safely. */
+        size_t done_count = 0, ok_count = 0, err_count = 0;
         if (parent->require_approve) {
             for (size_t i = 0; i < n; i++) {
                 if (parent_aborted(parent)) {
                     oks[i] = false;
                     results[i] = pi_strdup("[aborted]");
+                    done_count++; err_count++;
+                    emit_subagent_progress(parent, done_count, n, 0, ok_count, err_count, roles[i], false, 0);
                     continue;
                 }
                 int64_t t0 = pi_now_ms();
@@ -374,6 +408,9 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                 results[i] = run_single_subagent(parent, task_strs[i], roles[i], providers[i], models[i], thinkings[i], tools_arr[i], turns[i], &serr);
                 elapsed_arr[i] = pi_now_ms() - t0;
                 oks[i] = !serr;
+                done_count++;
+                if (oks[i]) ok_count++; else err_count++;
+                emit_subagent_progress(parent, done_count, n, 0, ok_count, err_count, roles[i], oks[i], elapsed_arr[i]);
             }
         } else {
             SubProc procs[PI_MAX_CONCURRENT_SUBAGENTS];
@@ -390,6 +427,8 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         size_t i = next_to_launch++;
                         oks[i] = false;
                         results[i] = pi_strdup("[aborted]");
+                        done_count++; err_count++;
+                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0);
                         continue;
                     }
                     if (pi_now_ms() < cooldown_until_ms) {
@@ -401,6 +440,8 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     int fds[2];
                     if (pipe(fds) != 0) {
                         results[i] = pi_strdup("pipe() failed");
+                        done_count++; err_count++;
+                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0);
                         continue;
                     }
                     fcntl(fds[0], F_SETFD, FD_CLOEXEC);
@@ -409,6 +450,8 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     if (pid < 0) {
                         close(fds[0]); close(fds[1]);
                         results[i] = pi_strdup("fork() failed");
+                        done_count++; err_count++;
+                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0);
                         continue;
                     }
                     if (pid == 0) {
@@ -535,6 +578,9 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         sb_free(&procs[i].cap);
                         active--;
                         if (i < active) procs[i] = procs[active];
+                        done_count++;
+                        if (oks[idx]) ok_count++; else err_count++;
+                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[idx], oks[idx], elapsed_arr[idx]);
                     } else {
                         i++;
                     }

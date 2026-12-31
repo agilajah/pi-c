@@ -310,6 +310,30 @@ static void j_error(const char *msg, void *ud) {
     sb_free(&sb);
 }
 
+static void j_subagent_progress(
+    size_t done,
+    size_t total,
+    size_t active,
+    size_t ok_count,
+    size_t err_count,
+    const char *role,
+    bool last_ok,
+    int64_t elapsed_ms,
+    void *ud
+) {
+    RpcState *rpc = (RpcState *)ud;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"type\":\"subagent_progress\",\"done\":%zu,\"total\":%zu,\"active\":%zu,\"ok\":%zu,\"err\":%zu,\"role\":",
+        done, total, active, ok_count, err_count);
+    json_write_escaped(&sb, role ? role : "worker");
+    sb_printf(&sb, ",\"last_ok\":%s,\"elapsed_ms\":%lld",
+        last_ok ? "true" : "false", (long long)elapsed_ms);
+    append_req_id(&sb, rpc);
+    sb_putc(&sb, '}');
+    rpc_emit_line(rpc, sb.data);
+    sb_free(&sb);
+}
+
 static void emit_session_event(RpcState *rpc, const PiAgent *ag) {
     StrBuf hdr; sb_init(&hdr);
     sb_puts(&hdr, "{\"type\":\"session\",\"id\":");
@@ -337,6 +361,7 @@ int pi_run_json(PiAgent *ag, const char *prompt) {
         .on_tool_end = j_tool_end,
         .on_turn_end = j_turn_end,
         .on_error = j_error,
+        .on_subagent_progress = j_subagent_progress,
         .userdata = NULL
     };
     StrBuf err; sb_init(&err);
@@ -942,6 +967,7 @@ static void rpc_exec_single_prompt(RpcState *rpc, const char *req_id, const char
         .on_tool_end = j_tool_end,
         .on_turn_end = j_turn_end,
         .on_error = j_error,
+        .on_subagent_progress = j_subagent_progress,
         .userdata = rpc
     };
     StrBuf err; sb_init(&err);

@@ -1524,4 +1524,192 @@ assert "WIDGET_LINE_100" in raw_tui, "WIDGET_LINE_100 missing from PTY TUI frame
 print("   100% Parity E2E verified: 41/41 events, wire header injection, cost_guard ui_status, RPC & PTY TUI widgets!")
 PY
 
+echo "18) Extension Workflows E2E: auto_verify settle gate, subagent_map + progress, swarm_race + swarm_pick..."
+python3 - "$PI" "$PWD" <<'PY'
+import http.server, json, os, shutil, subprocess, sys, tempfile, threading
+
+pi_bin = sys.argv[1]
+repo_root = sys.argv[2]
+tmp_dir = tempfile.mkdtemp(prefix="pi_ext_wf_")
+try:
+    def send_sse(handler, delta=None, tool_call=None, finish="stop", usage=None):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        if tool_call is not None:
+            tc_id, name, args_str = tool_call
+            obj = {"choices":[{"delta":{"tool_calls":[{"index":0,"id":tc_id,"function":{"name":name,"arguments":args_str}}]},"finish_reason":"tool_calls"}]}
+        else:
+            obj = {"choices":[{"delta":{"content":delta or "ok"},"finish_reason":finish}]}
+        if usage:
+            obj["usage"] = usage
+        handler.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+        handler.wfile.write(b"data: [DONE]\n\n")
+        handler.wfile.flush()
+
+    class MockServer(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            msgs = req.get("messages", [])
+            sys_txt = " ".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+            user_txts = [str(m.get("content", "")) for m in msgs if m.get("role") == "user"]
+            tool_cnt = sum(1 for m in msgs if m.get("role") == "tool")
+            joined_users = "\n".join(user_txts)
+            model = str(req.get("model", ""))
+
+            # Subagent worker from subagent_map
+            if "Inspect these file(s):" in joined_users:
+                send_sse(self, delta="SCANNED_FILE_OK", usage={"prompt_tokens":20,"completion_tokens":5})
+                return
+
+            # Swarm race workers
+            if "Best-of-N candidate" in joined_users:
+                if tool_cnt == 0:
+                    if "bad" in model:
+                        content = "BAD_IMPL\n"
+                    else:
+                        content = "GOOD_IMPL\n"
+                    send_sse(self, tool_call=("w1", "write", json.dumps({"path": "answer.txt", "content": content})))
+                else:
+                    send_sse(self, delta="CANDIDATE_DONE", usage={"prompt_tokens":30,"completion_tokens":10})
+                return
+
+            # auto_verify settle gate test
+            if "RUN_AUTO_VERIFY_GATE" in joined_users:
+                if tool_cnt == 0:
+                    mk = "test:\n\t@echo BROKEN_MK && exit 1\n"
+                    send_sse(self, tool_call=("av1", "write", json.dumps({"path": "Makefile", "content": mk})))
+                elif "Auto-verification failed" not in joined_users:
+                    send_sse(self, delta="PREMATURE_STOP", usage={"prompt_tokens":20,"completion_tokens":5})
+                elif tool_cnt == 1:
+                    mk = "test:\n\t@echo FIXED_MK\n"
+                    send_sse(self, tool_call=("av2", "write", json.dumps({"path": "Makefile", "content": mk})))
+                else:
+                    send_sse(self, delta="ALL_FIXED_NOW", usage={"prompt_tokens":25,"completion_tokens":5})
+                return
+
+            # subagent_map fan-out test
+            if "RUN_SUBAGENT_MAP" in joined_users:
+                if tool_cnt == 0:
+                    send_sse(self, tool_call=("sm1", "subagent_map", json.dumps({"glob": "*.c", "prompt": "check", "concurrency": 2})))
+                else:
+                    send_sse(self, delta="MAP_COMPLETE", usage={"prompt_tokens":40,"completion_tokens":10})
+                return
+
+            send_sse(self, delta="DEFAULT_OK")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockServer)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    env = dict(os.environ, PI_BASE_URL=f"http://127.0.0.1:{port}/v1")
+
+    # A) auto_verify.js settle gate blocks premature stop and lets agent fix Makefile
+    av_dir = os.path.join(tmp_dir, "av")
+    os.makedirs(av_dir)
+    out = subprocess.check_output(
+        [pi_bin, "--no-session", "--no-extensions",
+         "-e", os.path.join(repo_root, "examples/extensions/auto_verify.js"),
+         "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+         "--mode", "json", "-p", "RUN_AUTO_VERIFY_GATE"],
+        cwd=av_dir, env=env, text=True
+    )
+    evs = [json.loads(line) for line in out.splitlines() if line.strip()]
+    texts = "".join(e.get("delta", "") for e in evs if e.get("type") == "text_delta")
+    assert "PREMATURE_STOP" in texts and "ALL_FIXED_NOW" in texts, f"auto_verify settle gate did not re-prompt: {texts}"
+    assert "FIXED_MK" in open(os.path.join(av_dir, "Makefile")).read(), "Makefile was not fixed after settle gate nudge"
+
+    # B) subagent_map.js fan-out + live subagent_progress events in --mode json
+    map_dir = os.path.join(tmp_dir, "map")
+    os.makedirs(map_dir)
+    for fn in ("a.c", "b.c", "c.c", "skip.txt"):
+        with open(os.path.join(map_dir, fn), "w") as f:
+            f.write(f"// {fn}\n")
+    out = subprocess.check_output(
+        [pi_bin, "--no-session", "--no-extensions",
+         "-e", os.path.join(repo_root, "examples/extensions/subagent_map.js"),
+         "--provider", "openai-compat", "--model", "mock", "--api-key", "k",
+         "--mode", "json", "-p", "RUN_SUBAGENT_MAP"],
+        cwd=map_dir, env=env, text=True
+    )
+    evs = [json.loads(line) for line in out.splitlines() if line.strip()]
+    prog = [e for e in evs if e.get("type") == "subagent_progress"]
+    assert len(prog) == 3, f"expected 3 subagent_progress events, got {len(prog)}: {prog}"
+    assert prog[-1]["done"] == 3 and prog[-1]["total"] == 3 and prog[-1]["ok"] == 3, f"bad final progress: {prog[-1]}"
+    texts = "".join(e.get("delta", "") for e in evs if e.get("type") == "text_delta")
+    assert "MAP_COMPLETE" in texts, f"subagent_map final text missing: {texts}"
+
+    # C) swarm_race + swarm_pick in a temp git repo
+    sw_dir = os.path.join(tmp_dir, "sw")
+    os.makedirs(sw_dir)
+    subprocess.run(["git", "-C", sw_dir, "init", "-q"], check=True)
+    subprocess.run(["git", "-C", sw_dir, "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", sw_dir, "config", "user.name", "t"], check=True)
+    with open(os.path.join(sw_dir, "answer.txt"), "w") as f:
+        f.write("INIT\n")
+    subprocess.run(["git", "-C", sw_dir, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", sw_dir, "commit", "-q", "-m", "init"], check=True)
+
+    sw_env = dict(env, OPENAI_COMPAT_API_KEY="k")
+    p = subprocess.Popen(
+        [pi_bin, "--no-session", "--no-extensions",
+         "--provider", "openai-compat", "--model", "good-model", "--api-key", "k",
+         "--mode", "rpc"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=sw_dir, env=sw_env, text=True
+    )
+    def rpc(o):
+        p.stdin.write(json.dumps(o) + "\n")
+        p.stdin.flush()
+        for line in p.stdout:
+            ev = json.loads(line)
+            if ev.get("type") == "response" and ev.get("id") == o["id"]:
+                return ev
+        raise RuntimeError("EOF waiting for RPC response")
+    for line in p.stdout:
+        if json.loads(line).get("type") == "session":
+            break
+
+    race_res = rpc({
+        "id": "r1",
+        "type": "swarm_race",
+        "name": "best",
+        "brief": "write answer.txt",
+        "candidates": ["openai-compat/bad-model:off", "openai-compat/good-model:off"],
+        "verify_cmd": "grep -q GOOD_IMPL answer.txt",
+        "wait": True,
+        "timeout_ms": 20000
+    })
+    assert race_res["success"], f"swarm_race RPC failed: {race_res}"
+    rdata = race_res["data"]
+    if isinstance(rdata, str): rdata = json.loads(rdata)
+    assert rdata["recommended_winner"] == "best-2", f"expected best-2 winner, got: {rdata}"
+    by_name = {r["name"]: r for r in rdata["racers"]}
+    assert not by_name["best-1"]["verify_ok"] and by_name["best-2"]["verify_ok"], f"bad verify results: {rdata}"
+
+    pick_res = rpc({
+        "id": "p1",
+        "type": "swarm_pick",
+        "winner": "best-2",
+        "mode": "squash",
+        "cleanup_losers": True,
+        "cleanup_winner": True
+    })
+    assert pick_res["success"], f"swarm_pick RPC failed: {pick_res}"
+    pdata = pick_res["data"]
+    if isinstance(pdata, str): pdata = json.loads(pdata)
+    assert pdata["ok"] and pdata["cleaned_worktrees"] == 2, f"bad pick payload: {pdata}"
+    assert "GOOD_IMPL" in open(os.path.join(sw_dir, "answer.txt")).read(), "winner changes not applied to repo root"
+    assert not os.path.exists(by_name["best-1"]["worktree_path"]), "loser worktree was not cleaned"
+    assert not os.path.exists(by_name["best-2"]["worktree_path"]), "winner worktree was not cleaned"
+
+    rpc({"id": "sh", "type": "shutdown"})
+    p.wait(timeout=5)
+    srv.shutdown()
+    print("   Extension Workflows E2E verified: auto_verify settle gate, subagent_map + 3 progress events, swarm_race + swarm_pick!")
+finally:
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+PY
+
 echo "ALL E2E TESTS PASSED!"

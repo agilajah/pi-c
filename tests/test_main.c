@@ -2353,9 +2353,9 @@ static void test_swarm_extension(void) {
 
     ASSERT_TRUE(pi_ext_find_command(&rt, "swarm") != NULL, "/swarm command registered");
 
-    const char *tools_rw[3] = { "swarm_spawn", "swarm_post", "swarm_stop" };
+    const char *tools_rw[5] = { "swarm_spawn", "swarm_post", "swarm_stop", "swarm_race", "swarm_pick" };
     const char *tools_ro[2] = { "swarm_read", "swarm_wait" };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 5; i++) {
         bool found = false;
         for (size_t j = 0; j < rt.tool_count; j++) {
             if (rt.tools[j].name && strcmp(rt.tools[j].name, tools_rw[i]) == 0) found = true;
@@ -2372,8 +2372,8 @@ static void test_swarm_extension(void) {
         ASSERT_TRUE(pi_ext_tool_is_readonly(&rt, tools_ro[i]), "swarm ro tool is_readonly=true");
     }
 
-    const char *rpcs[5] = { "swarm_status", "swarm_board", "swarm_spawn", "swarm_post", "swarm_stop" };
-    for (int i = 0; i < 5; i++) {
+    const char *rpcs[7] = { "swarm_status", "swarm_board", "swarm_spawn", "swarm_post", "swarm_stop", "swarm_race", "swarm_pick" };
+    for (int i = 0; i < 7; i++) {
         ASSERT_TRUE(pi_ext_find_rpc_command(&rt, rpcs[i]) != NULL, "swarm RPC command registered");
     }
 
@@ -2389,6 +2389,20 @@ static void test_swarm_extension(void) {
         ASSERT_TRUE(err && r && strstr(r, "invalid worker name") != NULL, "swarm rejects bad worker name");
         free(r);
     }
+
+    /* Best-of-N validation */
+    char *rb1 = pi_tools_execute(dir, &rt, "swarm_race", "{\"name\":\"r1\"}", &ab, &err);
+    ASSERT_TRUE(err && rb1 && strstr(rb1, "requires 'name' and 'brief'") != NULL, "swarm_race rejects missing brief");
+    free(rb1);
+    char *rb2 = pi_tools_execute(dir, &rt, "swarm_race", "{\"name\":\"r1\",\"brief\":\"go\",\"count\":1}", &ab, &err);
+    ASSERT_TRUE(err && rb2 && strstr(rb2, "between 2 and 6") != NULL, "swarm_race rejects invalid count");
+    free(rb2);
+    char *rb3 = pi_tools_execute(dir, &rt, "swarm_race", "{\"name\":\"r1\",\"brief\":\"go\",\"count\":2}", &ab, &err);
+    ASSERT_TRUE(err && rb3 && strstr(rb3, "git repository") != NULL, "swarm_race rejects non-git repo");
+    free(rb3);
+    char *pk1 = pi_tools_execute(dir, &rt, "swarm_pick", "{\"winner\":\"missing-1\"}", &ab, &err);
+    ASSERT_TRUE(err && pk1 && strstr(pk1, "not found") != NULL, "swarm_pick rejects unknown winner");
+    free(pk1);
 
     /* Board persistence & since_seq filtering */
     char *p1 = pi_tools_execute(dir, &rt, "swarm_post", "{\"text\":\"hello one\",\"to\":\"coder-a\"}", &ab, &err);
@@ -3460,6 +3474,137 @@ static void test_fireworks_nexus_and_audit_fixes(void) {
     (void)system(rmcmd);
 }
 
+static void test_js_ext_calltool_and_settle_gate(void) {
+    char tmpl[] = "/tmp/pi_c_ext_gate_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "mkdtemp for callTool/settle gate test");
+
+    char *sample = pi_path_join(dir, "sample.txt");
+    ASSERT_TRUE(pi_write_file(sample, "HELLO_CALLTOOL\n", 15), "write sample.txt");
+
+    /* 1) pi.callTool invokes builtin read tool and guards recursion depth */
+    char *ext_ct = pi_path_join(dir, "ct.js");
+    const char *ct_src =
+        "export default function(pi) {\n"
+        "  pi.registerCommand('ct_read', {\n"
+        "    handler() {\n"
+        "      const r = pi.callTool('read', { path: 'sample.txt' });\n"
+        "      return JSON.stringify(r);\n"
+        "    }\n"
+        "  });\n"
+        "  pi.registerTool({\n"
+        "    name: 'ct_loop',\n"
+        "    description: 'recurse',\n"
+        "    parameters: { type: 'object', properties: {} },\n"
+        "    execute() {\n"
+        "      const r = pi.callTool('ct_loop', {});\n"
+        "      return { isError: r.isError, content: [{ type: 'text', text: r.text }] };\n"
+        "    }\n"
+        "  });\n"
+        "  pi.on('agent_before_settle', (ev) => {\n"
+        "    if (ev && ev.text && ev.text.includes('NEED_MORE')) {\n"
+        "      return { block: true, reason: 'Finish remaining files' };\n"
+        "    }\n"
+        "  });\n"
+        "}\n";
+    ASSERT_TRUE(pi_write_file(ext_ct, ct_src, strlen(ct_src)), "write ct.js");
+
+    PiModelInfo custom_m;
+    PiThinkingLevel tl = PI_THINK_OFF;
+    const PiModelInfo *m1 = pi_resolve_model("openai-compat", "mock", NULL, &tl, &custom_m, NULL, 0);
+    ASSERT_TRUE(m1 != NULL, "resolve mock model");
+
+    PiAgent ag;
+    pi_agent_init(&ag, dir, m1, "k", tl, false, false);
+    ag.no_extensions = true;
+    const char *exts[1] = { ext_ct };
+    pi_agent_load_js_ext(&ag, exts, 1);
+
+    bool found = false, err = false;
+    char *cres = pi_js_ext_run_command(&ag.js_ext, "ct_read", "", &found, &err);
+    ASSERT_TRUE(found && !err && cres && strstr(cres, "HELLO_CALLTOOL") != NULL && strstr(cres, "\"isError\":false") != NULL,
+                "pi.callTool reads file via builtin tool");
+    free(cres);
+
+    bool lerr = false;
+    char *lres = pi_agent_exec_tool(&ag, "ct_loop", "{}", &lerr);
+    ASSERT_TRUE(lerr && lres && strstr(lres, "recursion depth") != NULL, "pi.callTool enforces recursion depth limit");
+    free(lres);
+
+    char *nudge = NULL;
+    bool allow1 = pi_js_ext_fire_before_settle(&ag.js_ext, "stop", "NEED_MORE work", &nudge);
+    ASSERT_TRUE(!allow1 && nudge && strcmp(nudge, "Finish remaining files") == 0, "before_settle blocks with reason");
+    free(nudge);
+
+    nudge = NULL;
+    bool allow2 = pi_js_ext_fire_before_settle(&ag.js_ext, "stop", "ALL_DONE", &nudge);
+    ASSERT_TRUE(allow2 && nudge == NULL, "before_settle allows clean finish");
+    pi_agent_free(&ag);
+
+    /* 2) Upgraded auto_verify.js tracks edits and blocks agent_before_settle on failing Makefile */
+    char *mk = pi_path_join(dir, "Makefile");
+    const char *mk_fail = "test:\n\t@echo BROKEN_TEST && exit 1\n";
+    ASSERT_TRUE(pi_write_file(mk, mk_fail, strlen(mk_fail)), "write failing Makefile");
+
+    char *cur_cwd = pi_get_cwd();
+    char *av_path = pi_path_join(cur_cwd, "examples/extensions/auto_verify.js");
+    char *sm_path = pi_path_join(cur_cwd, "examples/extensions/subagent_map.js");
+    free(cur_cwd);
+
+    PiAgent aag;
+    pi_agent_init(&aag, dir, m1, "k", tl, false, false);
+    aag.no_extensions = true;
+    const char *aexts[1] = { av_path };
+    pi_agent_load_js_ext(&aag, aexts, 1);
+
+    char *st = pi_js_ext_run_command(&aag.js_ext, "verify", "status", &found, &err);
+    ASSERT_TRUE(found && !err && st && strstr(st, "gate=on") != NULL && strstr(st, "make test") != NULL,
+                "auto_verify /verify status reports gate=on and detected make test");
+    free(st);
+
+    char *dummy_res = pi_strdup("ok");
+    bool dummy_err = false;
+    pi_js_ext_fire_tool_result(&aag.js_ext, "write", &dummy_res, &dummy_err);
+    free(dummy_res);
+
+    nudge = NULL;
+    bool av_allow1 = pi_js_ext_fire_before_settle(&aag.js_ext, "stop", "done", &nudge);
+    ASSERT_TRUE(!av_allow1 && nudge && strstr(nudge, "BROKEN_TEST") != NULL,
+                "auto_verify blocks settle when test fails after edit");
+    free(nudge);
+
+    const char *mk_pass = "test:\n\t@echo FIXED_TEST\n";
+    ASSERT_TRUE(pi_write_file(mk, mk_pass, strlen(mk_pass)), "write passing Makefile");
+    nudge = NULL;
+    bool av_allow2 = pi_js_ext_fire_before_settle(&aag.js_ext, "stop", "fixed", &nudge);
+    ASSERT_TRUE(av_allow2 && nudge == NULL, "auto_verify allows settle when test passes");
+    free(nudge);
+    pi_agent_free(&aag);
+
+    /* 3) subagent_map.js loads cleanly, registers readonly tool & /map command, handles non-matching glob */
+    PiAgent sag;
+    pi_agent_init(&sag, dir, m1, "k", tl, false, false);
+    sag.no_extensions = true;
+    const char *sexts[1] = { sm_path };
+    pi_agent_load_js_ext(&sag, sexts, 1);
+    ASSERT_TRUE(pi_js_ext_has_tool(&sag.js_ext, "subagent_map"), "subagent_map tool registered");
+    ASSERT_TRUE(pi_js_ext_tool_is_readonly(&sag.js_ext, "subagent_map"), "subagent_map tool is readonly");
+    char *mres = pi_js_ext_run_command(&sag.js_ext, "map", "*.nonexistent inspect", &found, &err);
+    ASSERT_TRUE(found && !err && mres && strstr(mres, "no files matched") != NULL,
+                "subagent_map /map handles zero matches cleanly");
+    free(mres);
+    pi_agent_free(&sag);
+
+    free(av_path);
+    free(sm_path);
+    free(mk);
+    free(ext_ct);
+    free(sample);
+    char rmcmd[512];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+    (void)system(rmcmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -3486,6 +3631,7 @@ int main(void) {
     test_omp_extensions();
     test_parity_100();
     test_fireworks_nexus_and_audit_fixes();
+    test_js_ext_calltool_and_settle_gate();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

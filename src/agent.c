@@ -342,6 +342,22 @@ static void js_host_on_ui_change(const char *kind, const char *key, const char *
     if (ag && ag->on_ui_change) ag->on_ui_change(kind, key, payload_json, ag->ui_change_userdata);
 }
 
+static char *js_host_call_tool(const char *name, const char *args_json, bool *is_error, void *ud) {
+    PiAgent *ag = (PiAgent *)ud;
+    if (!ag || !name || !name[0]) {
+        if (is_error) *is_error = true;
+        return pi_strdup("callTool requires a tool name");
+    }
+    if (ag->call_tool_depth >= 8) {
+        if (is_error) *is_error = true;
+        return pi_strdup("pi.callTool recursion depth limit exceeded");
+    }
+    ag->call_tool_depth++;
+    char *res = pi_agent_exec_tool(ag, name, (args_json && args_json[0]) ? args_json : "{}", is_error);
+    ag->call_tool_depth--;
+    return res;
+}
+
 void pi_agent_load_js_ext(PiAgent *ag, const char *const *extra_files, size_t extra_count) {
     if (!ag) return;
     PiJsExtHost host = {
@@ -361,7 +377,8 @@ void pi_agent_load_js_ext(PiAgent *ag, const char *const *extra_files, size_t ex
         .list_tools_json = js_host_list_tools_json,
         .list_commands_json = js_host_list_commands_json,
         .get_usage = js_host_get_usage,
-        .on_ui_change = js_host_on_ui_change
+        .on_ui_change = js_host_on_ui_change,
+        .call_tool = js_host_call_tool
     };
     pi_js_ext_set_host(&ag->js_ext, &host);
     pi_js_ext_load_dirs_ex(&ag->js_ext, ag->cwd, extra_files, extra_count, ag->no_extensions);
@@ -841,6 +858,8 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     if (ag->depth == 0) {
         *agent_abort_ptr(ag) = 0;
     }
+    const PiAgentEvents *prev_events = ag->active_events;
+    ag->active_events = events;
 
     if (ag->session.persistent && !ag->session.path) {
         pi_session_create(&ag->session, ag->model->id);
@@ -860,6 +879,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     pi_js_ext_fire_input(&ag->js_ext, user_prompt, &input_transformed, &input_handled);
     if (input_handled) {
         free(input_transformed);
+        ag->active_events = prev_events;
         return true;
     }
     const char *eff_prompt = input_transformed ? input_transformed : user_prompt;
@@ -876,6 +896,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         free(sys_override);
         free(input_transformed);
         sb_free(&injected);
+        ag->active_events = prev_events;
         return false;
     }
     if (sys_override && sys_override[0]) {
@@ -918,6 +939,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             if (events && events->on_error) events->on_error(call_err.data, events->userdata);
             sb_free(&call_err);
             sb_free(&full_prompt);
+            ag->active_events = prev_events;
             return false;
         }
         (void)pi_acp_set_model(&ag->acp, ag->model->id, NULL);
@@ -959,6 +981,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             sb_free(&call_err);
             sb_free(&turn_text);
             free(stop_reason);
+            ag->active_events = prev_events;
             return false;
         }
         sb_free(&call_err);
@@ -976,12 +999,14 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         pi_ext_fire_assistant_done(&ag->ext, turn_text.data ? turn_text.data : "");
         pi_js_ext_fire_assistant_done(&ag->js_ext, turn_text.data ? turn_text.data : "");
         sb_free(&turn_text);
+        ag->active_events = prev_events;
         return true;
     }
 
     sb_free(&full_prompt);
     bool ok = true;
     int goal_nudges = 0;
+    int ext_settle_nudges = 0;
     for (int turn = 1; turn <= ag->max_turns; turn++) {
         size_t tool_count = 0;
         PiToolDef *tool_defs = pi_agent_build_tools(ag, &tool_count);
@@ -1150,7 +1175,29 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 continue;
             }
             if (final_text_out) sb_puts(final_text_out, turn_text.data ? turn_text.data : "");
-            pi_js_ext_fire_lifecycle_event(&ag->js_ext, "agent_before_settle", stop_reason ? stop_reason : "stop");
+            char *settle_nudge = NULL;
+            bool allow_settle = pi_js_ext_fire_before_settle(
+                &ag->js_ext,
+                stop_reason ? stop_reason : "stop",
+                turn_text.data ? turn_text.data : "",
+                &settle_nudge
+            );
+            if (!allow_settle && !agent_is_aborted(ag) && ag->depth == 0 &&
+                ext_settle_nudges < 3 && turn < ag->max_turns &&
+                settle_nudge && settle_nudge[0]) {
+                ext_settle_nudges++;
+                PiMessage em;
+                pi_msg_init(&em, PI_ROLE_USER);
+                pi_msg_add_text(&em, settle_nudge);
+                pi_session_append_msg(&ag->session, &em, NULL);
+                pi_msg_free(&em);
+                free(settle_nudge);
+                sb_free(&turn_text);
+                free(stop_reason);
+                pi_msg_free(&amsg);
+                continue;
+            }
+            free(settle_nudge);
             pi_ext_fire_assistant_done(&ag->ext, turn_text.data ? turn_text.data : "");
             pi_js_ext_fire_assistant_done(&ag->js_ext, turn_text.data ? turn_text.data : "");
             pi_js_ext_fire_lifecycle_event(&ag->js_ext, "agent_settled", stop_reason ? stop_reason : "stop");
@@ -1333,6 +1380,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         }
     }
 
+    ag->active_events = prev_events;
     return ok;
 }
 
