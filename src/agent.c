@@ -209,6 +209,12 @@ void pi_agent_refresh_system(PiAgent *ag) {
     copts.no_skills = ag->no_skills;
     copts.no_context_files = ag->no_context_files;
     copts.agent_mode_note = mode_prompt_note(ag->mode_name);
+    char model_buf[320];
+    model_buf[0] = '\0';
+    if (ag->model && ag->model->provider && ag->model->id) {
+        snprintf(model_buf, sizeof(model_buf), "%s/%s", ag->model->provider, ag->model->id);
+        copts.model_label = model_buf;
+    }
 
     char *base = pi_context_build_system_prompt_ex(ag->cwd, &ag->ext, &copts);
     if (ag->goal.active) {
@@ -762,6 +768,7 @@ bool pi_agent_set_model(PiAgent *ag, const char *provider_opt, const char *model
     ag->base_url = pi_get_base_url(ag->model);
     ag->ext.ctx.model = ag->model->id;
     ag->ext.ctx.provider = ag->model->provider;
+    pi_agent_refresh_system(ag);
     pi_js_ext_fire_model_select(&ag->js_ext, ag->model->provider, ag->model->id, prev_prov, prev_model);
     return true;
 }

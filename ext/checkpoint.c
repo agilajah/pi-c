@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,9 @@
 #include <unistd.h>
 
 #define CKPT_MAX 64
+#define CKPT_AUTO_TIMEOUT_MS 1500
+#define CKPT_MANUAL_TIMEOUT_MS 15000
+#define CKPT_META_TIMEOUT_MS 5000
 
 typedef struct CkptEntry {
     int id;
@@ -33,6 +37,8 @@ static int ckpt_run_git(
     const char *cwd,
     const char *git_index_file,
     char *const argv[],
+    int timeout_ms,
+    volatile sig_atomic_t *abort_flag,
     StrBuf *out,
     StrBuf *err_out
 ) {
@@ -51,8 +57,14 @@ static int ckpt_run_git(
     }
 
     if (pid == 0) {
+        (void)setpgid(0, 0);
         if (cwd && cwd[0] && chdir(cwd) != 0) _exit(126);
         if (git_index_file && git_index_file[0]) setenv("GIT_INDEX_FILE", git_index_file, 1);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            close(devnull);
+        }
         dup2(out_p[1], STDOUT_FILENO);
         dup2(err_p[1], STDERR_FILENO);
         close(out_p[0]); close(out_p[1]);
@@ -61,23 +73,35 @@ static int ckpt_run_git(
         _exit(127);
     }
 
+    (void)setpgid(pid, pid);
     close(out_p[1]);
     close(err_p[1]);
     fcntl(out_p[0], F_SETFL, O_NONBLOCK);
     fcntl(err_p[0], F_SETFL, O_NONBLOCK);
 
     bool eof_out = false, eof_err = false;
+    bool timed_out = false, aborted = false;
     char buf[4096];
     const size_t cap_max = 256 * 1024;
+    int64_t deadline = (timeout_ms > 0) ? (pi_now_ms() + timeout_ms) : 0;
 
     while (!eof_out || !eof_err) {
+        if (abort_flag && *abort_flag) {
+            aborted = true;
+            break;
+        }
+        if (deadline > 0 && pi_now_ms() >= deadline) {
+            timed_out = true;
+            break;
+        }
         struct pollfd pfds[2];
         int nf = 0;
         int oi = -1, ei = -1;
         if (!eof_out) { oi = nf; pfds[nf].fd = out_p[0]; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
         if (!eof_err) { ei = nf; pfds[nf].fd = err_p[0]; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
         if (nf == 0) break;
-        int pr = poll(pfds, (nfds_t)nf, 100);
+        int pr = poll(pfds, (nfds_t)nf, 50);
+        pi_fire_poll_tick();
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
@@ -109,6 +133,27 @@ static int ckpt_run_git(
     close(out_p[0]);
     close(err_p[0]);
     int status = 0;
+    if (timed_out || aborted) {
+        if (kill(-pid, SIGKILL) != 0 && errno == ESRCH) {
+            (void)kill(pid, SIGKILL);
+        }
+        int64_t wait_end = pi_now_ms() + 1000;
+        pid_t wr = 0;
+        while (pi_now_ms() < wait_end) {
+            wr = waitpid(pid, &status, WNOHANG);
+            if (wr != 0) break;
+            struct pollfd pf = { .fd = -1, .events = 0, .revents = 0 };
+            (void)poll(&pf, 0, 20);
+        }
+        if (wr == 0) {
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        if (err_out) {
+            sb_puts(err_out, aborted ? "git checkpoint aborted" : "git checkpoint timed out");
+        }
+        return -1;
+    }
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
@@ -119,11 +164,15 @@ static const char *effective_cwd(void) {
     return ".";
 }
 
+static volatile sig_atomic_t *ckpt_abort_flag(void) {
+    return g_ckpt_ctx ? g_ckpt_ctx->abort_flag : NULL;
+}
+
 static char *ckpt_repo_root(const char *cwd) {
     char *argv[] = { (char *)"git", (char *)"rev-parse", (char *)"--show-toplevel", NULL };
     StrBuf out;
     sb_init(&out);
-    int rc = ckpt_run_git(cwd, NULL, argv, &out, NULL);
+    int rc = ckpt_run_git(cwd, NULL, argv, CKPT_META_TIMEOUT_MS, ckpt_abort_flag(), &out, NULL);
     if (rc != 0 || out.len == 0) {
         sb_free(&out);
         return NULL;
@@ -136,7 +185,7 @@ static char *ckpt_git_dir(const char *repo_root) {
     char *argv[] = { (char *)"git", (char *)"rev-parse", (char *)"--git-dir", NULL };
     StrBuf out;
     sb_init(&out);
-    int rc = ckpt_run_git(repo_root, NULL, argv, &out, NULL);
+    int rc = ckpt_run_git(repo_root, NULL, argv, CKPT_META_TIMEOUT_MS, ckpt_abort_flag(), &out, NULL);
     if (rc != 0 || out.len == 0) {
         sb_free(&out);
         return NULL;
@@ -196,7 +245,15 @@ static bool copy_file_bytes(const char *src, const char *dst) {
     return ok;
 }
 
-static bool ckpt_capture_tree(const char *repo_root, char out_hash[48], StrBuf *err_out) {
+static bool ckpt_capture_tree(
+    const char *repo_root,
+    bool tracked_only,
+    int timeout_ms,
+    volatile sig_atomic_t *abort_flag,
+    char out_hash[48],
+    StrBuf *err_out
+) {
+    int64_t deadline = (timeout_ms > 0) ? (pi_now_ms() + timeout_ms) : 0;
     char *git_dir = ckpt_git_dir(repo_root);
     if (!git_dir) {
         if (err_out) sb_puts(err_out, "failed to locate git directory");
@@ -218,8 +275,10 @@ static bool ckpt_capture_tree(const char *repo_root, char out_hash[48], StrBuf *
     }
     free(real_idx);
 
-    char *add_argv[] = { (char *)"git", (char *)"add", (char *)"-A", NULL };
-    int rc = ckpt_run_git(repo_root, tmp_idx, add_argv, NULL, err_out);
+    char *add_argv[] = { (char *)"git", (char *)"add", (char *)(tracked_only ? "-u" : "-A"), NULL };
+    int rem = deadline > 0 ? (int)(deadline - pi_now_ms()) : timeout_ms;
+    if (deadline > 0 && rem < 100) rem = 100;
+    int rc = ckpt_run_git(repo_root, tmp_idx, add_argv, rem, abort_flag, NULL, err_out);
     if (rc != 0) {
         ckpt_cleanup_tmp_index(tmp_dir, tmp_idx);
         return false;
@@ -228,7 +287,9 @@ static bool ckpt_capture_tree(const char *repo_root, char out_hash[48], StrBuf *
     char *wt_argv[] = { (char *)"git", (char *)"write-tree", NULL };
     StrBuf hash_sb;
     sb_init(&hash_sb);
-    rc = ckpt_run_git(repo_root, tmp_idx, wt_argv, &hash_sb, err_out);
+    rem = deadline > 0 ? (int)(deadline - pi_now_ms()) : timeout_ms;
+    if (deadline > 0 && rem < 100) rem = 100;
+    rc = ckpt_run_git(repo_root, tmp_idx, wt_argv, rem, abort_flag, &hash_sb, err_out);
     ckpt_cleanup_tmp_index(tmp_dir, tmp_idx);
     if (rc != 0 || hash_sb.len < 7) {
         sb_free(&hash_sb);
@@ -301,7 +362,7 @@ static bool is_safe_rel_path(const char *rel) {
 
 static bool ckpt_restore_entry(const CkptEntry *target, bool skip_backup, StrBuf *summary_out, StrBuf *err_out) {
     char cur_hash[48] = {0};
-    if (!ckpt_capture_tree(target->repo_root, cur_hash, err_out)) return false;
+    if (!ckpt_capture_tree(target->repo_root, false, CKPT_MANUAL_TIMEOUT_MS, ckpt_abort_flag(), cur_hash, err_out)) return false;
 
     int backup_id = 0;
     if (!skip_backup && strcmp(cur_hash, target->tree_hash) != 0) {
@@ -316,7 +377,7 @@ static bool ckpt_restore_entry(const CkptEntry *target, bool skip_backup, StrBuf
     };
     StrBuf added_buf;
     sb_init(&added_buf);
-    int rc = ckpt_run_git(target->repo_root, NULL, diff_z_argv, &added_buf, err_out);
+    int rc = ckpt_run_git(target->repo_root, NULL, diff_z_argv, CKPT_MANUAL_TIMEOUT_MS, ckpt_abort_flag(), &added_buf, err_out);
     int removed_files = 0;
     if (rc == 0 && added_buf.data && added_buf.len > 0) {
         size_t pos = 0;
@@ -345,21 +406,21 @@ static bool ckpt_restore_entry(const CkptEntry *target, bool skip_backup, StrBuf
     }
 
     char *rt_argv[] = { (char *)"git", (char *)"read-tree", (char *)target->tree_hash, NULL };
-    rc = ckpt_run_git(target->repo_root, tmp_idx, rt_argv, NULL, err_out);
+    rc = ckpt_run_git(target->repo_root, tmp_idx, rt_argv, CKPT_MANUAL_TIMEOUT_MS, ckpt_abort_flag(), NULL, err_out);
     if (rc != 0) {
         ckpt_cleanup_tmp_index(tmp_dir, tmp_idx);
         return false;
     }
 
     char *co_argv[] = { (char *)"git", (char *)"checkout-index", (char *)"-a", (char *)"-f", NULL };
-    rc = ckpt_run_git(target->repo_root, tmp_idx, co_argv, NULL, err_out);
+    rc = ckpt_run_git(target->repo_root, tmp_idx, co_argv, CKPT_MANUAL_TIMEOUT_MS, ckpt_abort_flag(), NULL, err_out);
     ckpt_cleanup_tmp_index(tmp_dir, tmp_idx);
     if (rc != 0) return false;
 
     char *stat_argv[] = { (char *)"git", (char *)"diff", (char *)"--stat", cur_hash, (char *)target->tree_hash, NULL };
     StrBuf stat_sb;
     sb_init(&stat_sb);
-    (void)ckpt_run_git(target->repo_root, NULL, stat_argv, &stat_sb, NULL);
+    (void)ckpt_run_git(target->repo_root, NULL, stat_argv, CKPT_MANUAL_TIMEOUT_MS, ckpt_abort_flag(), &stat_sb, NULL);
 
     if (summary_out) {
         sb_printf(summary_out, "Restored checkpoint #%d (%s, %.10s)", target->id, target->label, target->tree_hash);
@@ -417,7 +478,7 @@ static char *ckpt_execute(const char *args_json, void *userdata, bool *is_error)
         }
         char hash[48] = {0};
         StrBuf err; sb_init(&err);
-        bool ok = ckpt_capture_tree(root, hash, &err);
+        bool ok = ckpt_capture_tree(root, false, CKPT_MANUAL_TIMEOUT_MS, ckpt_abort_flag(), hash, &err);
         if (!ok) {
             if (is_error) *is_error = true;
             StrBuf msg; sb_init(&msg);
@@ -444,7 +505,7 @@ static char *ckpt_execute(const char *args_json, void *userdata, bool *is_error)
         }
         char cur_hash[48] = {0};
         StrBuf err; sb_init(&err);
-        if (!ckpt_capture_tree(target->repo_root, cur_hash, &err)) {
+        if (!ckpt_capture_tree(target->repo_root, false, CKPT_MANUAL_TIMEOUT_MS, ckpt_abort_flag(), cur_hash, &err)) {
             if (is_error) *is_error = true;
             char *r = err.len ? sb_take(&err) : pi_strdup("failed to compute current state");
             sb_free(&err);
@@ -453,7 +514,7 @@ static char *ckpt_execute(const char *args_json, void *userdata, bool *is_error)
         sb_free(&err);
         char *diff_argv[] = { (char *)"git", (char *)"diff", (char *)"--stat", target->tree_hash, cur_hash, NULL };
         StrBuf out; sb_init(&out);
-        (void)ckpt_run_git(target->repo_root, NULL, diff_argv, &out, NULL);
+        (void)ckpt_run_git(target->repo_root, NULL, diff_argv, CKPT_MANUAL_TIMEOUT_MS, ckpt_abort_flag(), &out, NULL);
         StrBuf msg; sb_init(&msg);
         sb_printf(&msg, "Diff since checkpoint #%d (%s, %.10s):\n", target->id, target->label, target->tree_hash);
         sb_puts(&msg, out.len ? out.data : "(no changes)");
@@ -490,6 +551,32 @@ static char *ckpt_execute(const char *args_json, void *userdata, bool *is_error)
     return pi_strdup("unknown checkpoint action (expected save|list|restore|diff)");
 }
 
+static bool is_safe_ro_segment(const char *seg) {
+    while (*seg == ' ' || *seg == '\t') seg++;
+    if (!*seg) return true;
+    /* Reject destructive flags or sed in-place edits inside any segment */
+    if (strstr(seg, " -i") || strstr(seg, "--in-place") || strstr(seg, "-delete")) {
+        return false;
+    }
+    if (strncmp(seg, "sed", 3) == 0 && (seg[3] == '\0' || seg[3] == ' ' || seg[3] == '\t')) {
+        return false;
+    }
+    static const char *const kPrefixes[] = {
+        "ls", "pwd", "cat", "head", "tail", "wc", "which", "uname", "rg", "grep",
+        "cut", "sort", "uniq", "tr", "printenv", "env", "echo", "true", "command -v",
+        "git status", "git log", "git diff", "git show", "git branch",
+        "git ls-files", "git rev-parse", NULL
+    };
+    for (int i = 0; kPrefixes[i]; i++) {
+        size_t pl = strlen(kPrefixes[i]);
+        if (strncmp(seg, kPrefixes[i], pl) == 0 &&
+            (seg[pl] == '\0' || seg[pl] == ' ' || seg[pl] == '\t')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool is_obviously_readonly_bash(const char *args_json) {
     if (!args_json || !args_json[0]) return false;
     char jerr[128];
@@ -498,26 +585,51 @@ static bool is_obviously_readonly_bash(const char *args_json) {
     const char *cmd = json_get_str(v, "command", NULL);
     bool ro = false;
     if (cmd && cmd[0]) {
-        while (*cmd == ' ' || *cmd == '\t') cmd++;
-        bool meta = false;
+        /* Reject redirects, command substitution, subshells, and newlines */
+        bool unsafe = false;
         for (const char *p = cmd; *p; p++) {
-            if (*p == '>' || *p == '<' || *p == '|' || *p == ';' ||
-                *p == '&' || *p == '`' || *p == '$' || *p == '\n' || *p == '\r') {
-                meta = true;
+            if (*p == '>' || *p == '<' || *p == '`' || *p == '\n' || *p == '\r') {
+                unsafe = true;
+                break;
+            }
+            if (*p == '$' && p[1] == '(') {
+                unsafe = true;
+                break;
+            }
+            if (*p == '&' && p[1] != '&' && (p == cmd || p[-1] != '&')) {
+                unsafe = true;
                 break;
             }
         }
-        if (!meta) {
-            static const char *const kPrefixes[] = {
-                "ls", "pwd", "cat", "head", "tail", "wc", "which", "uname", "rg", "grep",
-                "git status", "git log", "git diff", "git show", "git branch", NULL
-            };
-            for (int i = 0; kPrefixes[i]; i++) {
-                size_t pl = strlen(kPrefixes[i]);
-                if (strncmp(cmd, kPrefixes[i], pl) == 0 && (cmd[pl] == '\0' || cmd[pl] == ' ' || cmd[pl] == '\t')) {
-                    ro = true;
-                    break;
+        if (!unsafe) {
+            char *copy = pi_strdup(cmd);
+            if (copy) {
+                ro = true;
+                bool saw_cmd = false;
+                char *p = copy;
+                while (*p) {
+                    char *start = p;
+                    while (*p && *p != ';' && *p != '|' &&
+                           !(*p == '&' && p[1] == '&')) {
+                        p++;
+                    }
+                    char saved = *p;
+                    bool is_and = (saved == '&');
+                    bool is_or = (saved == '|' && p[1] == '|');
+                    *p = '\0';
+                    char *trimmed = pi_trim_inplace(start);
+                    if (trimmed[0]) {
+                        saw_cmd = true;
+                        if (!is_safe_ro_segment(trimmed)) {
+                            ro = false;
+                            break;
+                        }
+                    }
+                    if (!saved) break;
+                    p += (is_and || is_or) ? 2 : 1;
                 }
+                if (!saw_cmd) ro = false;
+                free(copy);
             }
         }
     }
@@ -569,7 +681,7 @@ static void ckpt_on_tool_call(PiExtContext *ctx, const char *tool_name, const ch
         return;
     }
     char hash[48] = {0};
-    if (ckpt_capture_tree(root, hash, NULL)) {
+    if (ckpt_capture_tree(root, true, CKPT_AUTO_TIMEOUT_MS, ctx ? ctx->abort_flag : NULL, hash, NULL)) {
         char lbl[128];
         snprintf(lbl, sizeof(lbl), "auto: before %s", tool_name);
         (void)ckpt_store(root, hash, lbl);
@@ -664,7 +776,7 @@ static char *rpc_checkpoint_save(const char *params_json, void *userdata, bool *
     }
     char hash[48] = {0};
     StrBuf err; sb_init(&err);
-    if (!ckpt_capture_tree(root, hash, &err)) {
+    if (!ckpt_capture_tree(root, false, CKPT_MANUAL_TIMEOUT_MS, ckpt_abort_flag(), hash, &err)) {
         if (is_error) *is_error = true;
         StrBuf out; sb_init(&out);
         sb_puts(&out, "{\"error\":");

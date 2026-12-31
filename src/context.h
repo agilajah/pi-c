@@ -16,6 +16,7 @@ typedef struct PiContextOptions {
     bool no_skills;
     bool no_context_files;
     const char *agent_mode_note;
+    const char *model_label;
 } PiContextOptions;
 
 /* Build the full Pi system prompt including discovered AGENTS.md/CLAUDE.md,

@@ -205,6 +205,9 @@ char *pi_context_build_system_prompt_ex(const char *cwd, const PiExtRuntime *rt,
     }
 
     sb_printf(&sb, "\n\nWorking directory: %s\n", cwd ? cwd : ".");
+    if (opts && opts->model_label && opts->model_label[0]) {
+        sb_printf(&sb, "Active model: %s\n", opts->model_label);
+    }
 
     if (opts && opts->agent_mode_note && opts->agent_mode_note[0]) {
         sb_puts(&sb, "\n\n# Active Mode\n");

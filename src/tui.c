@@ -1801,7 +1801,7 @@ static void render_frame(TuiState *ts) {
     }
 
     StrBuf f2; sb_init(&f2);
-    int pad2 = cols - (int)pi_utf8_display_width(left2.data) - (int)pi_utf8_display_width(right2.data);
+    int pad2 = cols - 1 - (int)pi_utf8_display_width(left2.data) - (int)pi_utf8_display_width(right2.data);
     sb_puts(&f2, left2.data);
     for (int i = 0; i < (pad2 > 1 ? pad2 : 1); i++) sb_putc(&f2, ' ');
     sb_puts(&f2, right2.data);

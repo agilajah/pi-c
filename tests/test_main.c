@@ -4114,6 +4114,75 @@ static void test_openai_responses_routing(void) {
                 "unlisted openai gpt-6.9-test routes to PI_WIRE_OPENAI_RESPONSES");
 }
 
+static void test_checkpoint_fast_and_model_prompt(void) {
+    char tmpl[] = "/tmp/pi_ckpt_fast_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "mkdtemp for fast checkpoint test");
+    if (!dir) return;
+
+    PiExtRuntime rt;
+    pi_ext_runtime_init(&rt, dir, false);
+    pi_ext_load_all(&rt);
+
+    /* 1) System prompt includes Active model when model_label is set */
+    PiContextOptions copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.model_label = "openai/gpt-6.3-astra";
+    char *sys = pi_context_build_system_prompt_ex(dir, &rt, &copts);
+    ASSERT_TRUE(sys && strstr(sys, "Active model: openai/gpt-6.3-astra") != NULL,
+                "system prompt includes Active model label");
+    free(sys);
+
+    /* 2) Chained/piped read-only bash skips auto-checkpoint; edit saves fast tracked-only snapshot */
+    char gcmd[1024];
+    snprintf(gcmd, sizeof(gcmd),
+        "git -C '%s' init -q && git -C '%s' config user.email t@t.local && git -C '%s' config user.name t",
+        dir, dir, dir);
+    ASSERT_TRUE(system(gcmd) == 0, "git init for fast checkpoint test");
+
+    char *tracked = pi_path_join(dir, "tracked.txt");
+    char *untracked = pi_path_join(dir, "untracked.txt");
+    ASSERT_TRUE(pi_write_file(tracked, "v1\n", 3), "write tracked.txt");
+    snprintf(gcmd, sizeof(gcmd), "git -C '%s' add tracked.txt && git -C '%s' commit -q -m init", dir, dir);
+    ASSERT_TRUE(system(gcmd) == 0, "commit tracked.txt");
+    ASSERT_TRUE(pi_write_file(untracked, "ignore-in-auto\n", 15), "write untracked.txt");
+
+    pi_ext_fire_session_start(&rt);
+    char *reason = NULL;
+    StrBuf inj;
+    sb_init(&inj);
+    ASSERT_TRUE(pi_ext_fire_tool_call(&rt, "bash",
+        "{\"command\":\"pwd; ls -la; git status -sb; git ls-files | head -5\"}", &reason, &inj),
+        "chained readonly bash allowed");
+    free(reason); reason = NULL;
+    sb_reset(&inj);
+
+    volatile sig_atomic_t ab = 0;
+    bool err = false;
+    char *list1 = pi_tools_execute(dir, &rt, "checkpoint", "{\"action\":\"list\"}", &ab, &err);
+    ASSERT_TRUE(!err && list1 && strstr(list1, "auto: before bash") == NULL,
+                "chained readonly bash skips auto-checkpoint");
+    free(list1);
+
+    /* Mutate tracked file and fire edit hook -> creates auto: before edit */
+    ASSERT_TRUE(pi_ext_fire_tool_call(&rt, "edit", "{\"path\":\"tracked.txt\"}", &reason, &inj),
+                "edit hook allowed");
+    free(reason); reason = NULL;
+    sb_free(&inj);
+
+    char *list2 = pi_tools_execute(dir, &rt, "checkpoint", "{\"action\":\"list\"}", &ab, &err);
+    ASSERT_TRUE(!err && list2 && strstr(list2, "auto: before edit") != NULL,
+                "edit triggers fast auto-checkpoint");
+    free(list2);
+
+    pi_ext_runtime_free(&rt);
+    free(tracked);
+    free(untracked);
+    char rmcmd[512];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+    (void)system(rmcmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4144,6 +4213,7 @@ int main(void) {
     test_noosfera_vault();
     test_v012_swarm_and_pool();
     test_openai_responses_routing();
+    test_checkpoint_fast_and_model_prompt();
     test_retry_delay_ms();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
