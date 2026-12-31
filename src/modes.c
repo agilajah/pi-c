@@ -319,6 +319,7 @@ static void j_subagent_progress(
     const char *role,
     bool last_ok,
     int64_t elapsed_ms,
+    const PiSubagentStats *stats,
     void *ud
 ) {
     RpcState *rpc = (RpcState *)ud;
@@ -328,6 +329,12 @@ static void j_subagent_progress(
     json_write_escaped(&sb, role ? role : "worker");
     sb_printf(&sb, ",\"last_ok\":%s,\"elapsed_ms\":%lld",
         last_ok ? "true" : "false", (long long)elapsed_ms);
+    if (stats) {
+        sb_printf(&sb, ",\"ttft_ms\":%lld,\"tok_per_sec\":%.1f,\"input_tokens\":%lld,\"output_tokens\":%lld,\"cache_read_tokens\":%lld,\"cost_usd\":%.6f",
+            (long long)stats->ttft_ms, stats->tok_per_sec,
+            (long long)stats->input_tokens, (long long)stats->output_tokens,
+            (long long)stats->cache_read_tokens, stats->cost_usd);
+    }
     append_req_id(&sb, rpc);
     sb_putc(&sb, '}');
     rpc_emit_line(rpc, sb.data);

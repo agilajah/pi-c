@@ -1759,8 +1759,13 @@ static void render_frame(TuiState *ts) {
     int ctx_k = ts->ag->model ? ts->ag->model->context_window / 1000 : 128;
     double pct = (ts->ag->model && ts->ag->model->context_window > 0)
         ? 100.0 * (double)(u->input_tokens + u->output_tokens) / (double)ts->ag->model->context_window : 0.0;
-    sb_printf(&left2, "%s↑%lld ↓%lld $%.3f %.1f%%/%dk%s",
-        PI_FG_DIM, (long long)u->input_tokens, (long long)u->output_tokens, u->cost_usd, pct, ctx_k, PI_RST);
+    sb_printf(&left2, "%s↑%lld ↓%lld",
+        PI_FG_DIM, (long long)u->input_tokens, (long long)u->output_tokens);
+    if (u->cache_read_tokens > 0) sb_printf(&left2, " R%lld", (long long)u->cache_read_tokens);
+    sb_printf(&left2, " $%.3f %.1f%%/%dk", u->cost_usd, pct, ctx_k);
+    if (ts->ag->last_turn_tok_per_sec > 0.0) sb_printf(&left2, " %.0f tok/s", ts->ag->last_turn_tok_per_sec);
+    if (ts->ag->last_turn_ttft_ms > 0) sb_printf(&left2, " ttft %.2fs", (double)ts->ag->last_turn_ttft_ms / 1000.0);
+    sb_puts(&left2, PI_RST);
 
     StrBuf right2; sb_init(&right2);
     bool has_key = pi_model_has_auth(ts->ag->model, NULL);

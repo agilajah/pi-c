@@ -21,7 +21,7 @@ endif
 
 PREFIX ?= $(HOME)/.local
 
-.PHONY: all clean test bench check-clang sync-models sync-upstream parity install
+.PHONY: all clean test test-san bench check-clang sync-models sync-upstream parity install
 
 all: pi
 
@@ -58,6 +58,14 @@ check-clang: src/ext_registry.inc
 	cc -std=c11 -O2 -w -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Ivendor/quickjs -c -o /tmp/pi_qjs_check.o $(QJS_SRC)
 	cc -std=c11 -O2 -Wall -Wextra -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Iinclude -Isrc -isystem vendor/quickjs -DPI_SRC_DIR=\"$(SRC_DIR)\" -o /tmp/pi_clang_check $(CORE_SRCS) $(EXT_SRCS) /tmp/pi_qjs_check.o -lm -lpthread
 	rm -f /tmp/pi_clang_check /tmp/pi_qjs_check.o
+
+test-san: src/ext_registry.inc src/models_catalog.inc src/upstream_catalog.inc
+	cc -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -w -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Ivendor/quickjs -c -o /tmp/pi_qjs_san.o $(QJS_SRC)
+	cc -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Iinclude -Isrc -isystem vendor/quickjs -DPI_SRC_DIR=\"$(SRC_DIR)\" -o pi-san $(CORE_SRCS) $(EXT_SRCS) /tmp/pi_qjs_san.o -lm -lpthread
+	cc -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Iinclude -Isrc -isystem vendor/quickjs -DPI_SRC_DIR=\"$(SRC_DIR)\" -o tests/test_main_san $(TEST_SRCS) $(EXT_SRCS) /tmp/pi_qjs_san.o -lm -lpthread
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_main_san
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1:quarantine_size_mb=8 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 python3 tests/test_rpc_soak.py ./pi-san 300
+	rm -f /tmp/pi_qjs_san.o pi-san tests/test_main_san
 
 bench: pi
 	chmod +x bench/bench.sh

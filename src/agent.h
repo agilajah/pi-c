@@ -21,7 +21,7 @@ typedef struct PiAgentEvents {
     void (*on_tool_end)(const char *id, const char *name, const char *result, bool is_error, int64_t elapsed_ms, void *userdata);
     void (*on_turn_end)(const PiUsage *usage, const char *stop_reason, void *userdata);
     void (*on_error)(const char *message, void *userdata);
-    void (*on_subagent_progress)(size_t done, size_t total, size_t active, size_t ok_count, size_t err_count, const char *role, bool last_ok, int64_t elapsed_ms, void *userdata);
+    void (*on_subagent_progress)(size_t done, size_t total, size_t active, size_t ok_count, size_t err_count, const char *role, bool last_ok, int64_t elapsed_ms, const PiSubagentStats *stats, void *userdata);
     void *userdata;
 } PiAgentEvents;
 

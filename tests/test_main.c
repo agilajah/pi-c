@@ -3595,6 +3595,27 @@ static void test_js_ext_calltool_and_settle_gate(void) {
     free(mres);
     pi_agent_free(&sag);
 
+    /* 4) Subagent telemetry log formatting (TTFT, tok/s, cache, cost) */
+    PiSubagentLog slog;
+    pi_subagent_log_init(&slog);
+    PiSubagentStats sst = {
+        .ttft_ms = 420,
+        .tok_per_sec = 980.4,
+        .input_tokens = 1200,
+        .output_tokens = 300,
+        .cache_read_tokens = 900,
+        .cost_usd = 0.0025
+    };
+    pi_subagent_log_add_ex(&slog, "map-1", "scan src/agent.c", true, 730, &sst);
+    char *sfmt = pi_subagent_format_log(&slog);
+    ASSERT_TRUE(sfmt && strstr(sfmt, "ttft 420 ms") != NULL &&
+                strstr(sfmt, "980 tok/s") != NULL &&
+                strstr(sfmt, "R900") != NULL &&
+                strstr(sfmt, "$0.0025") != NULL,
+                "subagent log includes ttft, tok/s, cache read, and cost");
+    free(sfmt);
+    pi_subagent_log_free(&slog);
+
     free(av_path);
     free(sm_path);
     free(mk);

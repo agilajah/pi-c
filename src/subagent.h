@@ -7,11 +7,21 @@
 
 struct PiAgent;
 
+typedef struct PiSubagentStats {
+    int64_t ttft_ms;
+    double tok_per_sec;
+    int64_t input_tokens;
+    int64_t output_tokens;
+    int64_t cache_read_tokens;
+    double cost_usd;
+} PiSubagentStats;
+
 typedef struct PiSubagentRecord {
     char *role;
     char *task_preview;
     bool ok;
     int64_t elapsed_ms;
+    PiSubagentStats stats;
 } PiSubagentRecord;
 
 typedef struct PiSubagentLog {
@@ -22,6 +32,7 @@ typedef struct PiSubagentLog {
 void pi_subagent_log_init(PiSubagentLog *log);
 void pi_subagent_log_free(PiSubagentLog *log);
 void pi_subagent_log_add(PiSubagentLog *log, const char *role, const char *task, bool ok, int64_t elapsed_ms);
+void pi_subagent_log_add_ex(PiSubagentLog *log, const char *role, const char *task, bool ok, int64_t elapsed_ms, const PiSubagentStats *stats);
 char *pi_subagent_format_log(const PiSubagentLog *log);
 
 char *pi_subagent_exec(struct PiAgent *parent, const char *args_json, bool *is_error);

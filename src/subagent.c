@@ -65,17 +65,24 @@ static void emit_subagent_progress(
     size_t err_count,
     const char *role,
     bool last_ok,
-    int64_t elapsed_ms
+    int64_t elapsed_ms,
+    const PiSubagentStats *stats
 ) {
     if (!parent) return;
     const char *rname = (role && role[0]) ? role : "worker";
     if (parent->verbose) {
-        fprintf(stderr, "[subagent %zu/%zu ok=%zu err=%zu active=%zu] %s %s (%lldms)\n",
-            done, total, ok_count, err_count, active, rname, last_ok ? "ok" : "err", (long long)elapsed_ms);
+        if (stats && (stats->ttft_ms > 0 || stats->tok_per_sec > 0.0)) {
+            fprintf(stderr, "[subagent %zu/%zu ok=%zu err=%zu active=%zu] %s %s (%lldms ttft=%lldms %.0f tok/s)\n",
+                done, total, ok_count, err_count, active, rname, last_ok ? "ok" : "err",
+                (long long)elapsed_ms, (long long)stats->ttft_ms, stats->tok_per_sec);
+        } else {
+            fprintf(stderr, "[subagent %zu/%zu ok=%zu err=%zu active=%zu] %s %s (%lldms)\n",
+                done, total, ok_count, err_count, active, rname, last_ok ? "ok" : "err", (long long)elapsed_ms);
+        }
     }
     if (parent->active_events && parent->active_events->on_subagent_progress) {
         parent->active_events->on_subagent_progress(
-            done, total, active, ok_count, err_count, rname, last_ok, elapsed_ms,
+            done, total, active, ok_count, err_count, rname, last_ok, elapsed_ms, stats,
             parent->active_events->userdata
         );
     }
@@ -100,7 +107,7 @@ void pi_subagent_log_free(PiSubagentLog *log) {
     memset(log, 0, sizeof(*log));
 }
 
-void pi_subagent_log_add(PiSubagentLog *log, const char *role, const char *task, bool ok, int64_t elapsed_ms) {
+void pi_subagent_log_add_ex(PiSubagentLog *log, const char *role, const char *task, bool ok, int64_t elapsed_ms, const PiSubagentStats *stats) {
     if (!log) return;
     if (log->count >= 128) {
         free(log->items[0].role);
@@ -109,12 +116,18 @@ void pi_subagent_log_add(PiSubagentLog *log, const char *role, const char *task,
         log->count = 127;
     }
     PiSubagentRecord *r = &log->items[log->count++];
+    memset(r, 0, sizeof(*r));
     r->role = pi_strdup(role && role[0] ? role : "worker");
     size_t tl = task ? strlen(task) : 0;
     if (tl > 64) tl = 64;
     r->task_preview = task ? pi_strndup(task, tl) : pi_strdup("");
     r->ok = ok;
     r->elapsed_ms = elapsed_ms;
+    if (stats) r->stats = *stats;
+}
+
+void pi_subagent_log_add(PiSubagentLog *log, const char *role, const char *task, bool ok, int64_t elapsed_ms) {
+    pi_subagent_log_add_ex(log, role, task, ok, elapsed_ms, NULL);
 }
 
 char *pi_subagent_format_log(const PiSubagentLog *log) {
@@ -127,8 +140,20 @@ char *pi_subagent_format_log(const PiSubagentLog *log) {
     sb_printf(&sb, "Subagent runs (%zu):\n", log->count);
     for (size_t i = 0; i < log->count; i++) {
         const PiSubagentRecord *r = &log->items[i];
-        sb_printf(&sb, "  - [%s] %s (%lld ms): %s\n",
-            r->ok ? "ok" : "err", r->role, (long long)r->elapsed_ms, r->task_preview);
+        sb_printf(&sb, "  - [%s] %s (%lld ms",
+            r->ok ? "ok" : "err", r->role, (long long)r->elapsed_ms);
+        if (r->stats.ttft_ms > 0) sb_printf(&sb, " · ttft %lld ms", (long long)r->stats.ttft_ms);
+        if (r->stats.tok_per_sec > 0.0) sb_printf(&sb, " · %.0f tok/s", r->stats.tok_per_sec);
+        if (r->stats.input_tokens > 0 || r->stats.output_tokens > 0) {
+            sb_printf(&sb, " · ↑%lld ↓%lld", (long long)r->stats.input_tokens, (long long)r->stats.output_tokens);
+        }
+        if (r->stats.cache_read_tokens > 0) {
+            sb_printf(&sb, " · R%lld", (long long)r->stats.cache_read_tokens);
+        }
+        if (r->stats.cost_usd > 0.0) {
+            sb_printf(&sb, " · $%.4f", r->stats.cost_usd);
+        }
+        sb_printf(&sb, "): %s\n", r->task_preview);
     }
     return sb_take(&sb);
 }
@@ -150,9 +175,11 @@ static char *run_single_subagent(
     const char *thinking_opt,
     const char *tools_opt,
     int max_turns,
+    PiSubagentStats *stats_out,
     bool *is_error
 ) {
     if (is_error) *is_error = false;
+    if (stats_out) memset(stats_out, 0, sizeof(*stats_out));
     if (max_turns < 1) max_turns = 15;
     if (max_turns > 30) max_turns = 30;
 
@@ -258,9 +285,18 @@ static char *run_single_subagent(
     }
 
     int64_t elapsed = pi_now_ms() - t0;
+    PiSubagentStats st;
+    memset(&st, 0, sizeof(st));
+    st.ttft_ms = child.last_turn_ttft_ms;
+    st.tok_per_sec = child.last_turn_tok_per_sec;
+    st.input_tokens = child.session.total_usage.input_tokens;
+    st.output_tokens = child.session.total_usage.output_tokens;
+    st.cache_read_tokens = child.session.total_usage.cache_read_tokens;
+    st.cost_usd = child.session.total_usage.cost_usd;
+    if (stats_out) *stats_out = st;
     pi_agent_free(&child);
 
-    pi_subagent_log_add(&parent->subagent_log, role, task, ok, elapsed);
+    pi_subagent_log_add_ex(&parent->subagent_log, role, task, ok, elapsed, &st);
 
     StrBuf res;
     sb_init(&res);
@@ -369,6 +405,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         char **results = (char **)calloc(n, sizeof(char *));
         bool *oks = (bool *)calloc(n, sizeof(bool));
         int64_t *elapsed_arr = (int64_t *)calloc(n, sizeof(int64_t));
+        PiSubagentStats *stats_arr = (PiSubagentStats *)calloc(n, sizeof(PiSubagentStats));
 
         for (size_t i = 0; i < n; i++) {
             JsonVal *it = json_arr_get(tasks, i);
@@ -400,17 +437,17 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     oks[i] = false;
                     results[i] = pi_strdup("[aborted]");
                     done_count++; err_count++;
-                    emit_subagent_progress(parent, done_count, n, 0, ok_count, err_count, roles[i], false, 0);
+                    emit_subagent_progress(parent, done_count, n, 0, ok_count, err_count, roles[i], false, 0, NULL);
                     continue;
                 }
                 int64_t t0 = pi_now_ms();
                 bool serr = false;
-                results[i] = run_single_subagent(parent, task_strs[i], roles[i], providers[i], models[i], thinkings[i], tools_arr[i], turns[i], &serr);
+                results[i] = run_single_subagent(parent, task_strs[i], roles[i], providers[i], models[i], thinkings[i], tools_arr[i], turns[i], &stats_arr[i], &serr);
                 elapsed_arr[i] = pi_now_ms() - t0;
                 oks[i] = !serr;
                 done_count++;
                 if (oks[i]) ok_count++; else err_count++;
-                emit_subagent_progress(parent, done_count, n, 0, ok_count, err_count, roles[i], oks[i], elapsed_arr[i]);
+                emit_subagent_progress(parent, done_count, n, 0, ok_count, err_count, roles[i], oks[i], elapsed_arr[i], &stats_arr[i]);
             }
         } else {
             SubProc procs[PI_MAX_CONCURRENT_SUBAGENTS];
@@ -428,7 +465,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         oks[i] = false;
                         results[i] = pi_strdup("[aborted]");
                         done_count++; err_count++;
-                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0);
+                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0, NULL);
                         continue;
                     }
                     if (pi_now_ms() < cooldown_until_ms) {
@@ -441,7 +478,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     if (pipe(fds) != 0) {
                         results[i] = pi_strdup("pipe() failed");
                         done_count++; err_count++;
-                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0);
+                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0, NULL);
                         continue;
                     }
                     fcntl(fds[0], F_SETFD, FD_CLOEXEC);
@@ -451,7 +488,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         close(fds[0]); close(fds[1]);
                         results[i] = pi_strdup("fork() failed");
                         done_count++; err_count++;
-                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0);
+                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[i], false, 0, NULL);
                         continue;
                     }
                     if (pid == 0) {
@@ -469,10 +506,14 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         close_inherited_parent_fds(parent);
 
                         bool serr = false;
-                        char *sr = run_single_subagent(parent, task_strs[i], roles[i], providers[i], models[i], thinkings[i], tools_arr[i], turns[i], &serr);
+                        PiSubagentStats cst;
+                        memset(&cst, 0, sizeof(cst));
+                        char *sr = run_single_subagent(parent, task_strs[i], roles[i], providers[i], models[i], thinkings[i], tools_arr[i], turns[i], &cst, &serr);
                         unsigned char status_byte = serr ? 1 : 0;
                         ssize_t w0 = write(fds[1], &status_byte, 1);
                         (void)w0;
+                        ssize_t w1 = write(fds[1], &cst, sizeof(cst));
+                        (void)w1;
                         size_t slen = sr ? strlen(sr) : 0;
                         if (slen > per_cap) slen = per_cap;
                         size_t off = 0;
@@ -522,9 +563,10 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         done = true;
                     } else if (pr > 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
                         ssize_t r;
+                        size_t hdr_sz = 1 + sizeof(PiSubagentStats);
                         while ((r = read(procs[i].fd, buf, sizeof(buf))) > 0) {
-                            if (procs[i].cap.len < per_cap + 1) {
-                                size_t room = (per_cap + 1) - procs[i].cap.len;
+                            if (procs[i].cap.len < per_cap + hdr_sz) {
+                                size_t room = (per_cap + hdr_sz) - procs[i].cap.len;
                                 size_t take = (size_t)r < room ? (size_t)r : room;
                                 sb_putn(&procs[i].cap, buf, take);
                                 if ((size_t)r > take) procs[i].truncated = true;
@@ -550,11 +592,13 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         } else if (procs[i].timed_out) {
                             oks[idx] = false;
                             results[idx] = pi_strdup("[timed out]");
-                        } else if (procs[i].cap.len > 0) {
+                        } else if (procs[i].cap.len >= 1 + sizeof(PiSubagentStats)) {
+                            size_t hdr_sz = 1 + sizeof(PiSubagentStats);
                             oks[idx] = (procs[i].cap.data[0] == 0);
+                            memcpy(&stats_arr[idx], procs[i].cap.data + 1, sizeof(PiSubagentStats));
                             StrBuf out;
                             sb_init(&out);
-                            sb_putn(&out, procs[i].cap.data + 1, procs[i].cap.len - 1);
+                            sb_putn(&out, procs[i].cap.data + hdr_sz, procs[i].cap.len - hdr_sz);
                             if (procs[i].truncated) sb_puts(&out, "\n[output truncated]");
                             results[idx] = sb_take(&out);
                         } else {
@@ -580,7 +624,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         if (i < active) procs[i] = procs[active];
                         done_count++;
                         if (oks[idx]) ok_count++; else err_count++;
-                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[idx], oks[idx], elapsed_arr[idx]);
+                        emit_subagent_progress(parent, done_count, n, active, ok_count, err_count, roles[idx], oks[idx], elapsed_arr[idx], &stats_arr[idx]);
                     } else {
                         i++;
                     }
@@ -592,7 +636,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         sb_init(&merged);
         bool any_err = false;
         for (size_t i = 0; i < n; i++) {
-            pi_subagent_log_add(&parent->subagent_log, roles[i], task_strs[i], oks[i], elapsed_arr[i]);
+            pi_subagent_log_add_ex(&parent->subagent_log, roles[i], task_strs[i], oks[i], elapsed_arr[i], &stats_arr[i]);
             if (!oks[i]) any_err = true;
             if (i > 0) sb_puts(&merged, "\n\n");
             sb_printf(&merged, "--- subagent #%zu (%s) ---\n%s", i + 1, roles[i], results[i] ? results[i] : "");
@@ -605,7 +649,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             free(results[i]);
         }
         free(task_strs); free(roles); free(providers); free(models); free(thinkings); free(tools_arr); free(turns); free(timeouts);
-        free(results); free(oks); free(elapsed_arr);
+        free(results); free(oks); free(elapsed_arr); free(stats_arr);
         if (any_err && is_error) *is_error = true;
         return sb_take(&merged);
     }
@@ -630,7 +674,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
     char *tools_copy = tools_opt ? pi_strdup(tools_opt) : NULL;
     json_free(args);
 
-    char *res = run_single_subagent(parent, task_copy, role_copy, provider_copy, model_copy, thinking_copy, tools_copy, max_turns, is_error);
+    char *res = run_single_subagent(parent, task_copy, role_copy, provider_copy, model_copy, thinking_copy, tools_copy, max_turns, NULL, is_error);
     free(task_copy);
     free(role_copy);
     free(provider_copy);

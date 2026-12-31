@@ -33,34 +33,36 @@ pi-c
 
 ![pi-c Benchmarks](assets/bench-card.png)
 
-Measured on a quiet dedicated Linux x86_64 VM (AMD EPYC, 4 vCPU, 8 GB RAM, `load 0.8`, `n=7` rounds) with [`arhen/pi-blood`'s `bench/compare.py`](https://github.com/arhen/pi-blood/blob/main/bench/compare.py) against a local HTTP mock server. Peak RAM uses macOS Activity Monitor footprint (`proc_pid_rusage`) from Apple Silicon M1 Pro because Linux `wait4().ru_maxrss` inherits the parent Python process footprint (`~32.3 MB`). Run locally with `make bench`.
+Measured on a quiet dedicated Linux x86_64 VM (AMD EPYC, 4 vCPU, 8 GB RAM, `n=7` rounds) with [`arhen/pi-blood`'s `bench/compare.py`](https://github.com/arhen/pi-blood/blob/main/bench/compare.py) against a local HTTP mock server. `pi-blood 0.1.13` vs `pi-c 0.1.0` ran head-to-head at `load 0.1-0.2`; other ports are from the earlier `n=7` Linux baseline (`load 0.8-0.9`). Peak RAM uses macOS Activity Monitor footprint (`proc_pid_rusage`) from Apple Silicon M1 Pro because Linux `wait4().ru_maxrss` inherits the parent Python process footprint (`~32.3 MB`). Run locally with `make bench`.
 
-| Benchmark | pi 1.12.0 | pi-blood 0.1.12 | pi-c 0.1.0 |
+| Benchmark | pi 1.12.0 | pi-blood 0.1.13 | pi-c 0.1.0 |
 |---|---:|---:|---:|
-| Binary size (Linux x64) | 118 MB | 16.5 MB | 🏆 **2.4 MB** |
-| Print a reply | 774 ms | 27.8 ms | 🏆 **9.49 ms** |
-| Resume 2,000 messages | 718 ms | 78.5 ms | 🏆 **19.1 ms** |
-| 20 bash calls (1 call/turn) | 844 ms | 122 ms | 🏆 **61.5 ms** |
-| 10 reads & 10 edits | 839 ms | 91.0 ms | 🏆 **20.7 ms** |
-| Command printing 6.9 MB | 1,183 ms | 189 ms | 🏆 **39.7 ms** |
+| Binary size (Linux x64) | 118 MB | 17.3 MB | 🏆 **2.9 MB** |
+| Print a reply | 774 ms | 24.4 ms | 🏆 **11.4 ms** |
+| Resume 2,000 messages | 718 ms | 81.5 ms | 🏆 **23.9 ms** |
+| 20 bash calls (1 call/turn) | 844 ms | 129 ms | 🏆 **75.6 ms** |
+| 20 bash calls w/ listening ext | - | 284 ms | 🏆 **85.0 ms** |
+| 10 reads & 10 edits | 839 ms | 83.5 ms | 🏆 **29.6 ms** |
+| Command printing 6.9 MB | 1,183 ms | 508 ms | 🏆 **43.5 ms** |
 | Peak RAM (print reply, macOS) | 62.5 MB | 7.89 MB | 🏆 **1.41 MB** |
 
 <details>
 <summary>Full 6-port comparison & caveats</summary>
 
-Speed on Linux x86_64 (AMD EPYC, 4 vCPU, `load 0.8–0.9`, `n=7` rounds, lower is better):
+Speed on Linux x86_64 (AMD EPYC, 4 vCPU, `n=7` rounds, lower is better):
 
-| Benchmark | [pi 1.12.0](https://github.com/earendil-works/pi) | [pi-rust](https://github.com/yannelli/pi-rust) (1.4.7) | [rpi](https://github.com/bigfish1913/pi-rust) (1.5.0) | [pi_agent_rust](https://github.com/Dicklesworthstone/pi_agent_rust) (0.9.0) | [pi-blood](https://github.com/arhen/pi-blood) (0.1.12) | pi-c (0.1.0 / FTLC) |
+| Benchmark | [pi 1.12.0](https://github.com/earendil-works/pi) | [pi-rust](https://github.com/yannelli/pi-rust) (1.4.7) | [rpi](https://github.com/bigfish1913/pi-rust) (1.5.0) | [pi_agent_rust](https://github.com/Dicklesworthstone/pi_agent_rust) (0.9.0) | [pi-blood](https://github.com/arhen/pi-blood) (0.1.13) | pi-c (0.1.0 / FTLC) |
 |---|---:|---:|---:|---:|---:|---:|
-| Binary size | 118 MB | 76.6 MB | 61.3 MB | 87.8 MB | 16.5 MB | 🏆 **2.4 MB** |
-| Print a reply | 774 | 46.9 | 24.4 | 81.2 | 27.8 | 🏆 **9.49** |
-| Print a reply (git + rules + 50 skills) | 761 | 51.9 | 61.7 | 88.3 | 52.4 | 🏆 **10.7** |
-| Resume 2,000 messages | 718 | 98.0 | 139 | 936 | 78.5 | 🏆 **19.1** |
-| 20 bash calls (1 call/turn) | 844 | 115 | 126 | 1,091 | 122 (21 conn) | 🏆 **61.5** (1 conn) |
-| 10 reads & 10 edits | 839 | 88.5 | 102 | 226 | 91.0 | 🏆 **20.7** |
-| Command printing 6.9 MB | 1,183 | 79.4 | 395 | 1,999 | 189 | 🏆 **39.7** |
-| Codemode: JS CPU loop (20M) | 2,804 | 🏆 **844** | - | - | 970 | 1,105 |
-| One HTTPS request (`example.com`) | 781 | 88.8 | 🏆 **51.7** | 123 | 62.9 | 70.7 |
+| Binary size | 118 MB | 76.6 MB | 61.3 MB | 87.8 MB | 17.3 MB | 🏆 **2.9 MB** |
+| Print a reply | 774 | 46.9 | 24.4 | 81.2 | 24.4 | 🏆 **11.4** |
+| Print a reply (git + rules + 50 skills) | 761 | 51.9 | 61.7 | 88.3 | 52.9 | 🏆 **15.7** |
+| Resume 2,000 messages | 718 | 98.0 | 139 | 936 | 81.5 | 🏆 **23.9** |
+| 20 bash calls (1 call/turn) | 844 | 115 | 126 | 1,091 | 129 (21 conn) | 🏆 **75.6** (1 conn) |
+| 20 bash calls w/ listening ext | - | - | - | - | 284 | 🏆 **85.0** |
+| 10 reads & 10 edits | 839 | 88.5 | 102 | 226 | 83.5 | 🏆 **29.6** |
+| Command printing 6.9 MB | 1,183 | 79.4 | 395 | 1,999 | 508 | 🏆 **43.5** |
+| Codemode: JS CPU loop (20M) | 2,804 | 🏆 **844** | - | - | 879 | 1,153 |
+| One HTTPS request (`example.com`) | 781 | 88.8 | 🏆 **51.7** | 123 | 51.9 | 65.6 |
 
 Peak memory on macOS M1 Pro (`proc_pid_rusage` Activity Monitor footprint, lower is better):
 
@@ -73,11 +75,11 @@ Peak memory on macOS M1 Pro (`proc_pid_rusage` Activity Monitor footprint, lower
 | Codemode: JS CPU loop | 106 MB | 22.4 MB | - | - | 9.03 MB | 🏆 **1.66 MB** |
 
 Caveats:
-- Speed rows ran in an isolated Firecracker KVM Linux x86_64 VM (`load 0.8–0.9`, `n=7` rounds, 0 loud runs) with tight `[min-max]` medians (e.g., `pi-c` reply `8.97–12.3 ms`, resume `17.9–20.1 ms`, 20 bash calls `60.0–66.8 ms`). Against real cloud models, inference latency dominates wall time.
-- `pi-c` uses native POSIX sockets with keep-alive for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library). On the HTTPS row, `PI_OFFLINE` was unset for all ports so `pi-c` hit `https://example.com` directly (`70.7 ms`, `68.1–73.9 ms`).
-- `pi-rust` (`844 ms`) and `pi-blood` (`970 ms`) beat `pi-c` (`1,105 ms`) on the 20M QuickJS CPU loop because FTLC compiles QuickJS with lighter codegen than LLVM/clang `-O2`. `rpi` (`51.7 ms`) and `pi-blood` (`62.9 ms`) edge out `pi-c` (`70.7 ms`) on the single HTTPS request.
+- Speed rows ran in an isolated Firecracker KVM Linux x86_64 VM (`n=7` rounds, 0 loud runs). In the fresh `pi-blood 0.1.13` vs `pi-c 0.1.0` run (`load 0.1-0.2`), `pi-c` ranges were tight: reply `11.3-12.7 ms`, resume `21.2-26.7 ms`, 20 bash calls `64.2-78.7 ms`, 6.9 MB bash `42.6-48.2 ms`. Against real cloud models, inference latency dominates wall time.
+- `pi-c` uses native POSIX sockets with keep-alive for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library). On the HTTPS row, `PI_OFFLINE` was unset so `pi-c` hit `https://example.com` directly (`65.6 ms`, `61.3-78.4 ms`).
+- `pi-rust` (`844 ms`) and `pi-blood 0.1.13` (`879 ms`) beat `pi-c` (`1,153 ms`) on the 20M QuickJS CPU loop because FTLC compiles QuickJS with lighter codegen than LLVM/clang `-O2`. `rpi` (`51.7 ms`) and `pi-blood 0.1.13` (`51.9 ms`) edge out `pi-c` (`65.6 ms`) on the single HTTPS request.
 - Streaming bash capture uses a bounded head/tail ring buffer, keeping peak RAM on the 6.9 MB bash output test at `2.05 MB` (down from `8.86 MB`).
-- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 595 unit tests and 17 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent`, Swarm mode, `ask`, `web_fetch`/`web_search`, `checkpoint`/`/undo`, lazy `lsp`, `pi config`, project-trusted `thinkingBudgets`, 41/41 ExtensionAPI events, `ctx.ui` status/widgets/overlays, starter JS extensions, and bidirectional RPC). See [`parity/matrix.tsv`](parity/matrix.tsv) or run `make parity` (49/49 done, 100.0%).
+- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 622 unit tests, 18 E2E/PTY/stress/conformance suites, and a `make test-san` CI job (ASan + LSan + UBSan + 300-turn warm RPC daemon soak test: `3.51 MB` to `3.56 MB`, `+52 KB` RSS, 0 leaks). See [`parity/matrix.tsv`](parity/matrix.tsv) or run `make parity` (49/49 done, 100.0%).
 
 </details>
 
@@ -136,7 +138,7 @@ Bundled C extensions (`ext/*.c`, zero runtime overhead):
 - `lsp` (`/lsp`): lazy JSON-RPC client for `clangd`, `rust-analyzer`, `typescript-language-server`, `gopls`, `pyright`/`pylsp`, or `PI_LSP_CMD`.
 - `swarm` (`/swarm`), `ask`, `todo` (`/todo`), `git_status` (`/git`), and `safety_guard` (`/guard`).
 
-Starter JS extensions (`examples/extensions/*.js`, loaded with `-e` or copied into `.pi/extensions/`): `cost_guard.js`, `git_review.js`, and `auto_verify.js`.
+Starter JS extensions (`examples/extensions/*.js`, loaded with `-e` or copied into `.pi/extensions/`): `cost_guard.js`, `git_review.js`, `auto_verify.js` (with settle gate), and `subagent_map.js` (glob fan-out over parallel subagents).
 
 ## Modes & Shortcuts
 

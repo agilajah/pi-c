@@ -194,9 +194,9 @@ char *pi_goal_exec_tool(PiGoalState *g, const char *tool_name, const char *args_
         g->items[g->item_count].done = false;
         g->item_count++;
         pi_goal_save(g);
-        json_free(args);
         StrBuf sb; sb_init(&sb);
         sb_printf(&sb, "Added goal criterion #%d: %s", id, text);
+        json_free(args);
         return sb_take(&sb);
     } else if (strcmp(action, "done") == 0 || strcmp(action, "undone") == 0) {
         int id = (int)json_get_num(args, "id", 0);
