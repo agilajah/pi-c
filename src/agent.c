@@ -919,14 +919,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         pi_session_create(&ag->session, ag->model->id);
     }
 
-    /* Auto-compact when history exceeds 85% of the model context window. */
-    if (ag->depth == 0 && ag->model->context_window > 0 && ag->session.msg_count > 6) {
-        size_t est = pi_agent_estimate_tokens(ag);
-        size_t limit = (size_t)((int64_t)ag->model->context_window * 85 / 100);
-        if (est > limit) {
-            (void)pi_agent_compact(ag, NULL);
-        }
-    }
+    /* Auto-compact & tool pruning now run at the top of every turn in the main loop. */
 
     char *input_transformed = NULL;
     bool input_handled = false;
@@ -1063,8 +1056,40 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     int ext_settle_nudges = 0;
     bool settled = false;
     bool budget_warned = false;
+    int auto_compacts = 0;
+    int overflow_retries = 0;
     ag->hit_max_turns = false;
     for (int turn = 1; turn <= ag->max_turns; turn++) {
+        /* Per-turn context pre-flight: prune old tool outputs at 70%, compact at 85%. */
+        if (ag->depth == 0 && ag->model->context_window > 0 && ag->session.msg_count > 6) {
+            size_t est = pi_agent_estimate_tokens(ag);
+            size_t ctx_toks = (ag->last_turn_ctx_tokens > 0 && (size_t)ag->last_turn_ctx_tokens > est)
+                ? (size_t)ag->last_turn_ctx_tokens
+                : est;
+            size_t prune_lim = (size_t)((int64_t)ag->model->context_window * 70 / 100);
+            size_t compact_lim = (size_t)((int64_t)ag->model->context_window * 85 / 100);
+            if (ctx_toks > prune_lim) {
+                if (pi_agent_prune_tool_outputs(ag, 6, 1500) > 0) {
+                    ag->last_turn_ctx_tokens = (int64_t)pi_agent_estimate_tokens(ag);
+                    ctx_toks = (size_t)ag->last_turn_ctx_tokens;
+                }
+            }
+            if (ctx_toks > compact_lim && auto_compacts < 3) {
+                auto_compacts++;
+                size_t before_cnt = ag->session.msg_count;
+                StrBuf csum;
+                sb_init(&csum);
+                if (pi_agent_compact_ex(ag, NULL, &csum)) {
+                    size_t kept_approx = ag->session.msg_count > 1 ? ag->session.msg_count - 1 : 0;
+                    size_t dropped_approx = before_cnt > kept_approx ? before_cnt - kept_approx : before_cnt;
+                    if (events && events->on_compact) {
+                        events->on_compact(csum.data ? csum.data : "", dropped_approx, kept_approx, true, events->userdata);
+                    }
+                }
+                sb_free(&csum);
+            }
+        }
+
         size_t tool_count = 0;
         PiToolDef *tool_defs = pi_agent_build_tools(ag, &tool_count);
         if (agent_is_aborted(ag)) {
@@ -1180,6 +1205,35 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         pi_tools_free_defs(tool_defs);
 
         if (!ok) {
+            if (!agent_is_aborted(ag) && ag->depth == 0 && overflow_retries < 2 &&
+                ag->session.msg_count > 3 && pi_agent_is_context_overflow_error(call_err.data)) {
+                overflow_retries++;
+                sb_free(&call_err);
+                sb_free(&turn_text);
+                free(stop_reason);
+                pi_msg_free(&amsg);
+                size_t before_cnt = ag->session.msg_count;
+                (void)pi_agent_prune_tool_outputs(ag, 2, 800);
+                StrBuf csum;
+                sb_init(&csum);
+                bool cok = pi_agent_compact_ex(
+                    ag,
+                    "Context window limit exceeded; keep active task, edited files, and immediate next step.",
+                    &csum
+                );
+                if (cok) {
+                    size_t kept_approx = ag->session.msg_count > 1 ? ag->session.msg_count - 1 : 0;
+                    size_t dropped_approx = before_cnt > kept_approx ? before_cnt - kept_approx : before_cnt;
+                    if (events && events->on_compact) {
+                        events->on_compact(csum.data ? csum.data : "", dropped_approx, kept_approx, true, events->userdata);
+                    }
+                    sb_free(&csum);
+                    ok = true;
+                    continue;
+                }
+                sb_free(&csum);
+                break;
+            }
             if (turn == 1 && ag->session.msg_count > msg_count_before) {
                 pi_session_rewind(&ag->session, msg_count_before);
             }
@@ -1596,17 +1650,123 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     return ok;
 }
 
-bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
+static size_t estimate_msg_tokens(const PiMessage *m) {
+    if (!m) return 0;
+    size_t chars = 0, imgs = 0;
+    for (size_t j = 0; j < m->block_count; j++) {
+        const PiContentBlock *b = &m->blocks[j];
+        if (b->type == PI_BLOCK_IMAGE) imgs++;
+        else {
+            if (b->text) chars += strlen(b->text);
+            if (b->args_json) chars += strlen(b->args_json);
+        }
+    }
+    return (chars / 4) + (imgs * 1000);
+}
+
+static size_t agent_current_ctx_tokens(const PiAgent *ag) {
+    size_t est = pi_agent_estimate_tokens(ag);
+    if (ag && ag->last_turn_ctx_tokens > 0 && (size_t)ag->last_turn_ctx_tokens > est) {
+        return (size_t)ag->last_turn_ctx_tokens;
+    }
+    return est;
+}
+
+bool pi_agent_is_context_overflow_error(const char *err_msg) {
+    if (!err_msg || !err_msg[0]) return false;
+    static const char *const kPatterns[] = {
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "maximum context length",
+        "prompt is too long",
+        "too many tokens",
+        "context window",
+        "exceeds the model",
+        "token limit",
+        "request too large",
+        "input is too long",
+        NULL
+    };
+    for (int i = 0; kPatterns[i]; i++) {
+        if (pi_icontains(err_msg, kPatterns[i])) return true;
+    }
+    return false;
+}
+
+size_t pi_agent_prune_tool_outputs(PiAgent *ag, size_t keep_recent_msgs, size_t max_chars) {
+    if (!ag || ag->session.msg_count <= keep_recent_msgs || max_chars < 256) return 0;
+    size_t limit = ag->session.msg_count - keep_recent_msgs;
+    size_t head = (max_chars * 6) / 10;
+    size_t tail = (max_chars * 3) / 10;
+    size_t saved = 0;
+
+    for (size_t i = 0; i < limit; i++) {
+        PiMessage *m = &ag->session.messages[i];
+        for (size_t j = 0; j < m->block_count; j++) {
+            PiContentBlock *b = &m->blocks[j];
+            if (b->type != PI_BLOCK_TOOL_RESULT || !b->text) continue;
+            size_t len = strlen(b->text);
+            if (len <= max_chars || len <= head + tail + 64) continue;
+            size_t h = head;
+            while (h > 0 && ((unsigned char)b->text[h] & 0xC0) == 0x80) h--;
+            size_t tstart = len - tail;
+            while (tstart < len && ((unsigned char)b->text[tstart] & 0xC0) == 0x80) tstart++;
+            size_t dropped_ch = (tstart > h) ? (tstart - h) : 0;
+            StrBuf nb;
+            sb_init(&nb);
+            sb_putn(&nb, b->text, h);
+            sb_printf(&nb, "\n...[pruned %zu chars of older tool output]...\n", dropped_ch);
+            sb_putn(&nb, b->text + tstart, len - tstart);
+            if (nb.len < len) {
+                saved += (len - nb.len);
+                free(b->text);
+                b->text = sb_take(&nb);
+            } else {
+                sb_free(&nb);
+            }
+        }
+    }
+    return saved;
+}
+
+bool pi_agent_compact_ex(PiAgent *ag, const char *focus, StrBuf *summary_out) {
     if (!ag || ag->session.msg_count <= 2) {
         if (summary_out) sb_puts(summary_out, "Nothing to compact (conversation is short).");
         return true;
     }
-    if (!pi_js_ext_fire_session_before(&ag->js_ext, "session_before_compact", "compact")) {
+    const char *before_detail = (focus && focus[0]) ? focus : "compact";
+    if (!pi_js_ext_fire_session_before(&ag->js_ext, "session_before_compact", before_detail)) {
         pi_js_ext_fire_session_event(&ag->js_ext, "session_compact_failed", "cancelled by extension");
         if (summary_out) sb_puts(summary_out, "Compaction cancelled by extension.");
         return false;
     }
-    size_t dropped = ag->session.msg_count;
+
+    size_t n = ag->session.msg_count;
+    size_t tokens_before = agent_current_ctx_tokens(ag);
+
+    /* Keep a safe recent tail without orphaning PI_ROLE_TOOL messages. */
+    size_t keep_from = (n > 6) ? (n - 4) : ((n > 4) ? (n - 2) : n);
+    while (keep_from < n && ag->session.messages[keep_from].role == PI_ROLE_TOOL) {
+        keep_from++;
+    }
+    if (ag->model && ag->model->context_window > 0 && keep_from < n) {
+        size_t tail_cap = (size_t)(ag->model->context_window / 4);
+        while (keep_from < n) {
+            size_t tail_toks = 0;
+            for (size_t i = keep_from; i < n; i++) {
+                tail_toks += estimate_msg_tokens(&ag->session.messages[i]);
+            }
+            if (tail_toks <= tail_cap) break;
+            keep_from++;
+            while (keep_from < n && ag->session.messages[keep_from].role == PI_ROLE_TOOL) {
+                keep_from++;
+            }
+        }
+    }
+    if (keep_from == 0) keep_from = n;
+    size_t dropped = keep_from;
+    size_t kept_count = n - keep_from;
+
     StrBuf sum;
     sb_init(&sum);
 
@@ -1614,31 +1774,54 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
     bool used_ai = false;
     if (ag->model && ag->model->wire != PI_WIRE_ACP &&
         ((ag->api_key && ag->api_key[0]) || ag->model->wire == PI_WIRE_OPENAI)) {
-        StrBuf transcript;
-        sb_init(&transcript);
-        for (size_t i = 0; i < ag->session.msg_count && transcript.len < 24576; i++) {
+        StrBuf full_tr;
+        sb_init(&full_tr);
+        for (size_t i = 0; i < keep_from; i++) {
             const PiMessage *m = &ag->session.messages[i];
-            sb_printf(&transcript, "\n[%s]\n", pi_role_name(m->role));
-            for (size_t j = 0; j < m->block_count && transcript.len < 24576; j++) {
+            sb_printf(&full_tr, "\n[%s]\n", pi_role_name(m->role));
+            for (size_t j = 0; j < m->block_count; j++) {
                 const PiContentBlock *b = &m->blocks[j];
                 if (b->type == PI_BLOCK_TEXT && b->text) {
                     size_t l = strlen(b->text);
-                    if (l > 1200) l = 1200;
-                    sb_putn(&transcript, b->text, l);
-                    sb_putc(&transcript, '\n');
+                    if (l > 1600) l = 1600;
+                    sb_putn(&full_tr, b->text, l);
+                    sb_putc(&full_tr, '\n');
                 } else if (b->type == PI_BLOCK_TOOL_CALL) {
-                    sb_printf(&transcript, "[tool_call %s] %s\n", b->name ? b->name : "", b->args_json ? b->args_json : "{}");
+                    const char *aj = b->args_json ? b->args_json : "{}";
+                    size_t l = strlen(aj);
+                    if (l > 400) l = 400;
+                    sb_printf(&full_tr, "[tool_call %s] ", b->name ? b->name : "");
+                    sb_putn(&full_tr, aj, l);
+                    sb_putc(&full_tr, '\n');
                 } else if (b->type == PI_BLOCK_TOOL_RESULT && b->text) {
                     size_t l = strlen(b->text);
-                    if (l > 400) l = 400;
-                    sb_printf(&transcript, "[tool_result %s%s] ", b->name ? b->name : "", b->is_error ? " ERR" : "");
-                    sb_putn(&transcript, b->text, l);
-                    sb_putc(&transcript, '\n');
+                    if (l > 500) l = 500;
+                    sb_printf(&full_tr, "[tool_result %s%s] ", b->name ? b->name : "", b->is_error ? " ERR" : "");
+                    sb_putn(&full_tr, b->text, l);
+                    sb_putc(&full_tr, '\n');
                 } else if (b->type == PI_BLOCK_IMAGE) {
-                    sb_printf(&transcript, "[image %s]\n", b->name ? b->name : "");
+                    sb_printf(&full_tr, "[image %s]\n", b->name ? b->name : "");
                 }
             }
         }
+
+        const size_t kMaxTr = 65536;
+        const size_t kHeadTr = 16384;
+        const size_t kTailTr = 49152;
+        StrBuf transcript;
+        sb_init(&transcript);
+        if (full_tr.len <= kMaxTr) {
+            sb_putn(&transcript, full_tr.data ? full_tr.data : "", full_tr.len);
+        } else {
+            size_t h = kHeadTr;
+            while (h > 0 && ((unsigned char)full_tr.data[h] & 0xC0) == 0x80) h--;
+            size_t ts = full_tr.len - kTailTr;
+            while (ts < full_tr.len && ((unsigned char)full_tr.data[ts] & 0xC0) == 0x80) ts++;
+            sb_putn(&transcript, full_tr.data, h);
+            sb_puts(&transcript, "\n\n...[middle history omitted for brevity]...\n\n");
+            sb_putn(&transcript, full_tr.data + ts, full_tr.len - ts);
+        }
+        sb_free(&full_tr);
 
         PiMessage req_msg;
         pi_msg_init(&req_msg, PI_ROLE_USER);
@@ -1651,15 +1834,22 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
         char *stop_reason = NULL;
         StrBuf cerr;
         sb_init(&cerr);
-        const char *sys_prompt =
+        StrBuf sys_sb;
+        sb_init(&sys_sb);
+        sb_puts(&sys_sb,
             "Summarize this coding session so work can continue seamlessly. Include: "
-            "1) Goal, 2) Files modified & key decisions, 3) Errors resolved, 4) Next steps. "
-            "Use concise markdown bullets under 300 words.";
+            "1) Goal, 2) Files modified & key decisions, 3) Errors resolved & current status, 4) Exact next steps. "
+            "Use concise markdown bullets under 350 words.");
+        if (focus && focus[0]) {
+            sb_printf(&sys_sb,
+                "\nUser focus instruction: %s\nPrioritize preserving details related to this focus.",
+                focus);
+        }
         bool ok = pi_provider_stream(
             ag->model,
             ag->api_key_override,
             ag->base_url,
-            sys_prompt,
+            sys_sb.data,
             &req_msg,
             1,
             NULL,
@@ -1672,6 +1862,7 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
             agent_abort_ptr(ag),
             &cerr
         );
+        sb_free(&sys_sb);
         pi_msg_free(&req_msg);
         free(stop_reason);
         sb_free(&cerr);
@@ -1685,7 +1876,11 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
                 }
             }
             if (ai_text.len > 0) {
-                sb_printf(&sum, "Compacted %zu messages (AI summary):\n\n%s", dropped, ai_text.data);
+                if (kept_count > 0) {
+                    sb_printf(&sum, "Compacted %zu messages, kept %zu recent (AI summary):\n\n%s", dropped, kept_count, ai_text.data);
+                } else {
+                    sb_printf(&sum, "Compacted %zu messages (AI summary):\n\n%s", dropped, ai_text.data);
+                }
                 used_ai = true;
             }
             sb_free(&ai_text);
@@ -1694,8 +1889,15 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
     }
 
     if (!used_ai) {
-        sb_printf(&sum, "Compacted %zu messages:\n", dropped);
-        for (size_t i = 0; i < ag->session.msg_count; i++) {
+        if (kept_count > 0) {
+            sb_printf(&sum, "Compacted %zu messages, kept %zu recent:\n", dropped, kept_count);
+        } else {
+            sb_printf(&sum, "Compacted %zu messages:\n", dropped);
+        }
+        if (focus && focus[0]) {
+            sb_printf(&sum, "Focus: %s\n", focus);
+        }
+        for (size_t i = 0; i < keep_from; i++) {
             const PiMessage *m = &ag->session.messages[i];
             sb_printf(&sum, "- %s: ", pi_role_name(m->role));
             for (size_t j = 0; j < m->block_count; j++) {
@@ -1716,17 +1918,57 @@ bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
         }
     }
 
-    pi_session_append_compaction(&ag->session, sum.data, dropped);
+    /* Move kept tail out before clearing the session array. */
+    PiMessage *kept = NULL;
+    if (kept_count > 0) {
+        kept = (PiMessage *)calloc(kept_count, sizeof(PiMessage));
+        if (kept) {
+            for (size_t k = 0; k < kept_count; k++) {
+                kept[k] = ag->session.messages[keep_from + k];
+                memset(&ag->session.messages[keep_from + k], 0, sizeof(PiMessage));
+            }
+        } else {
+            kept_count = 0;
+        }
+    }
+
+    pi_session_append_compaction_ex(&ag->session, sum.data, dropped, tokens_before);
     pi_session_clear_messages(&ag->session);
 
+    /* Push summary in memory only so JSONL reload matches without duplicating summary. */
     PiMessage cm;
     pi_msg_init(&cm, PI_ROLE_USER);
-    pi_msg_add_text(&cm, sum.data);
-    pi_session_append_msg(&ag->session, &cm, NULL);
+    StrBuf cm_text;
+    sb_init(&cm_text);
+    sb_printf(&cm_text, "[Previous conversation summary]\n%s", sum.data ? sum.data : "");
+    pi_msg_add_text(&cm, cm_text.data);
+    sb_free(&cm_text);
+    pi_session_push_mem_msg(&ag->session, &cm);
     pi_msg_free(&cm);
+
+    if (kept && kept_count > 0) {
+        if (kept[0].role == PI_ROLE_USER) {
+            PiMessage ack;
+            pi_msg_init(&ack, PI_ROLE_ASSISTANT);
+            pi_msg_add_text(&ack, "Understood. Continuing from the compacted conversation summary.");
+            pi_session_append_msg(&ag->session, &ack, NULL);
+            pi_msg_free(&ack);
+        }
+        for (size_t k = 0; k < kept_count; k++) {
+            pi_session_append_msg(&ag->session, &kept[k], NULL);
+            pi_msg_free(&kept[k]);
+        }
+    }
+    free(kept);
+
+    ag->last_turn_ctx_tokens = (int64_t)pi_agent_estimate_tokens(ag);
 
     if (summary_out) sb_puts(summary_out, sum.data);
     pi_js_ext_fire_session_event(&ag->js_ext, "session_compact", sum.data);
     sb_free(&sum);
     return true;
+}
+
+bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out) {
+    return pi_agent_compact_ex(ag, NULL, summary_out);
 }

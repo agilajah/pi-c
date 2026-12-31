@@ -341,6 +341,18 @@ static void j_subagent_progress(
     sb_free(&sb);
 }
 
+static void j_compact(const char *summary, size_t dropped, size_t kept, bool is_auto, void *ud) {
+    RpcState *rpc = (RpcState *)ud;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"type\":\"compaction\",\"auto\":%s,\"dropped\":%zu,\"kept\":%zu,\"summary\":",
+        is_auto ? "true" : "false", dropped, kept);
+    json_write_escaped(&sb, summary ? summary : "");
+    append_req_id(&sb, rpc);
+    sb_putc(&sb, '}');
+    rpc_emit_line(rpc, sb.data);
+    sb_free(&sb);
+}
+
 static void emit_session_event(RpcState *rpc, const PiAgent *ag) {
     StrBuf hdr; sb_init(&hdr);
     sb_puts(&hdr, "{\"type\":\"session\",\"id\":");
@@ -369,6 +381,7 @@ int pi_run_json(PiAgent *ag, const char *prompt) {
         .on_turn_end = j_turn_end,
         .on_error = j_error,
         .on_subagent_progress = j_subagent_progress,
+        .on_compact = j_compact,
         .userdata = NULL
     };
     StrBuf err; sb_init(&err);
@@ -976,6 +989,7 @@ static void rpc_exec_single_prompt(RpcState *rpc, const char *req_id, const char
         .on_turn_end = j_turn_end,
         .on_error = j_error,
         .on_subagent_progress = j_subagent_progress,
+        .on_compact = j_compact,
         .userdata = rpc
     };
     StrBuf err; sb_init(&err);
@@ -1242,12 +1256,15 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
     } else if (strcmp(type, "compact") == 0) {
+        const char *focus = json_get_str(cmd, "instructions", NULL);
+        if (!focus || !focus[0]) focus = json_get_str(cmd, "focus", NULL);
         StrBuf sum; sb_init(&sum);
-        bool ok = pi_agent_compact(ag, &sum);
+        bool ok = pi_agent_compact_ex(ag, (focus && focus[0]) ? focus : NULL, &sum);
         StrBuf sb; sb_init(&sb);
         sb_puts(&sb, "{\"type\":\"response\",\"command\":\"compact\",\"id\":");
         json_write_escaped(&sb, id);
-        sb_printf(&sb, ",\"success\":%s,\"summary\":", ok ? "true" : "false");
+        sb_printf(&sb, ",\"success\":%s,\"ctx_tokens\":%lld,\"summary\":",
+            ok ? "true" : "false", (long long)ag->last_turn_ctx_tokens);
         json_write_escaped(&sb, sum.data ? sum.data : "");
         sb_putc(&sb, '}');
         rpc_emit_line(rpc, sb.data);
@@ -1573,9 +1590,10 @@ int pi_run_regular_repl(PiAgent *ag, const char *initial_prompt) {
             }
             continue;
         }
-        if (strcmp(t, "/compact") == 0) {
+        if (strcmp(t, "/compact") == 0 || strncmp(t, "/compact ", 9) == 0) {
+            const char *focus = (t[8] == ' ') ? pi_trim_inplace(t + 9) : NULL;
             StrBuf sum; sb_init(&sum);
-            pi_agent_compact(ag, &sum);
+            pi_agent_compact_ex(ag, (focus && focus[0]) ? focus : NULL, &sum);
             puts(sum.data ? sum.data : "Compacted.");
             sb_free(&sum);
             continue;

@@ -9,6 +9,7 @@ typedef enum PiKeyKind {
     PI_KEY_NONE = 0,
     PI_KEY_CHAR,
     PI_KEY_ENTER,
+    PI_KEY_ALT_ENTER,
     PI_KEY_NEWLINE,
     PI_KEY_BACKSPACE,
     PI_KEY_DELETE,

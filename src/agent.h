@@ -22,6 +22,7 @@ typedef struct PiAgentEvents {
     void (*on_turn_end)(const PiUsage *usage, const char *stop_reason, void *userdata);
     void (*on_error)(const char *message, void *userdata);
     void (*on_subagent_progress)(size_t done, size_t total, size_t active, size_t ok_count, size_t err_count, const char *role, bool last_ok, int64_t elapsed_ms, const PiSubagentStats *stats, void *userdata);
+    void (*on_compact)(const char *summary, size_t dropped, size_t kept, bool is_auto, void *userdata);
     void *userdata;
 } PiAgentEvents;
 
@@ -122,6 +123,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
 
 /* Compact older session messages into a summary. */
 bool pi_agent_compact(PiAgent *ag, StrBuf *summary_out);
+bool pi_agent_compact_ex(PiAgent *ag, const char *focus, StrBuf *summary_out);
+size_t pi_agent_prune_tool_outputs(PiAgent *ag, size_t keep_recent_msgs, size_t max_chars);
+bool pi_agent_is_context_overflow_error(const char *err_msg);
 
 /* Estimate total tokens currently in ag->session.messages. */
 size_t pi_agent_estimate_tokens(const PiAgent *ag);

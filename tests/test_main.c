@@ -4250,6 +4250,176 @@ static void test_usage_cost_calculation(void) {
     pi_stream_acc_free(&acc);
 }
 
+static void test_compaction_prune_and_sliding_tail(void) {
+    char tmpl[] = "/tmp/pi_compact_test_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "compact test temp dir created");
+    if (!dir) return;
+
+    PiThinkingLevel tl = PI_THINK_OFF;
+    PiModelInfo custom = {0};
+    char merr[128] = {0};
+    const PiModelInfo *m = pi_resolve_model("anthropic", "claude-sonnet-4-5", NULL, &tl, &custom, merr, sizeof(merr));
+    ASSERT_TRUE(m != NULL, "compact test model resolves");
+    if (!m) return;
+
+    PiAgent ag;
+    pi_agent_init(&ag, dir, m, NULL, PI_THINK_OFF, true, false);
+    /* Force offline deterministic summary by clearing any ambient API key */
+    free(ag.api_key);
+    ag.api_key = NULL;
+    free(ag.api_key_override);
+    ag.api_key_override = NULL;
+    pi_session_create(&ag.session, m->id);
+    char *spath = pi_strdup(ag.session.path);
+
+    /* Build a 10-message session with a huge old tool result and a tool pair in the tail */
+    StrBuf big;
+    sb_init(&big);
+    for (int i = 0; i < 400; i++) sb_puts(&big, "0123456789"); /* 4000 chars */
+
+    PiMessage u1; pi_msg_init(&u1, PI_ROLE_USER); pi_msg_add_text(&u1, "Fix auth login bug");
+    pi_session_append_msg(&ag.session, &u1, NULL); pi_msg_free(&u1);
+
+    PiMessage a1; pi_msg_init(&a1, PI_ROLE_ASSISTANT);
+    pi_msg_add_tool_call(&a1, "tc_old", "read", "{\"path\":\"auth.c\"}");
+    pi_session_append_msg(&ag.session, &a1, NULL); pi_msg_free(&a1);
+
+    PiMessage t1; pi_msg_init(&t1, PI_ROLE_TOOL);
+    pi_msg_add_tool_result(&t1, "tc_old", "read", big.data, false);
+    pi_session_append_msg(&ag.session, &t1, NULL); pi_msg_free(&t1);
+
+    PiMessage a2; pi_msg_init(&a2, PI_ROLE_ASSISTANT); pi_msg_add_text(&a2, "Read auth.c");
+    pi_session_append_msg(&ag.session, &a2, NULL); pi_msg_free(&a2);
+
+    PiMessage u2; pi_msg_init(&u2, PI_ROLE_USER); pi_msg_add_text(&u2, "Now check token refresh");
+    pi_session_append_msg(&ag.session, &u2, NULL); pi_msg_free(&u2);
+
+    PiMessage a3; pi_msg_init(&a3, PI_ROLE_ASSISTANT); pi_msg_add_text(&a3, "Checking token refresh");
+    pi_session_append_msg(&ag.session, &a3, NULL); pi_msg_free(&a3);
+
+    /* Tail (last 4 messages): user -> assistant(tool_call) -> tool(tool_result) -> assistant */
+    PiMessage u3; pi_msg_init(&u3, PI_ROLE_USER); pi_msg_add_text(&u3, "Keep this recent tail");
+    pi_session_append_msg(&ag.session, &u3, NULL); pi_msg_free(&u3);
+
+    PiMessage a4; pi_msg_init(&a4, PI_ROLE_ASSISTANT);
+    pi_msg_add_tool_call(&a4, "tc_tail", "read", "{\"path\":\"tail.c\"}");
+    pi_session_append_msg(&ag.session, &a4, NULL); pi_msg_free(&a4);
+
+    PiMessage t2; pi_msg_init(&t2, PI_ROLE_TOOL);
+    pi_msg_add_tool_result(&t2, "tc_tail", "read", big.data, false);
+    pi_session_append_msg(&ag.session, &t2, NULL); pi_msg_free(&t2);
+
+    PiMessage a5; pi_msg_init(&a5, PI_ROLE_ASSISTANT); pi_msg_add_text(&a5, "Tail is complete");
+    pi_session_append_msg(&ag.session, &a5, NULL); pi_msg_free(&a5);
+    sb_free(&big);
+
+    /* Verify tool pruning trims old tool result while leaving recent 4 intact */
+    size_t saved = pi_agent_prune_tool_outputs(&ag, 4, 500);
+    ASSERT_TRUE(saved > 2000, "prune trims oversized old tool result");
+    ASSERT_TRUE(ag.session.messages[2].blocks[0].text &&
+                strstr(ag.session.messages[2].blocks[0].text, "pruned") != NULL,
+                "pruned old tool result includes marker");
+    ASSERT_TRUE(ag.session.messages[8].blocks[0].text &&
+                strlen(ag.session.messages[8].blocks[0].text) == 4000,
+                "recent tail tool result is left untouched by prune");
+
+    ag.last_turn_ctx_tokens = 99999;
+    StrBuf sum; sb_init(&sum);
+    bool cok = pi_agent_compact_ex(&ag, "focus auth", &sum);
+    ASSERT_TRUE(cok, "pi_agent_compact_ex succeeds");
+    ASSERT_TRUE(sum.data && strstr(sum.data, "focus auth") != NULL, "fallback summary records focus");
+    ASSERT_TRUE(ag.last_turn_ctx_tokens > 0 && ag.last_turn_ctx_tokens < 99999,
+                "compact resets last_turn_ctx_tokens to compacted estimate");
+
+    /* Sliding tail must preserve the recent messages and never start on PI_ROLE_TOOL */
+    ASSERT_TRUE(ag.session.msg_count >= 5, "compact preserves sliding tail");
+    ASSERT_TRUE(ag.session.messages[0].role == PI_ROLE_USER &&
+                strstr(ag.session.messages[0].blocks[0].text, "[Previous conversation summary]") != NULL,
+                "compacted session starts with summary message");
+    for (size_t i = 0; i < ag.session.msg_count; i++) {
+        if (i == 0) continue;
+        if (ag.session.messages[i].role == PI_ROLE_TOOL) {
+            ASSERT_TRUE(ag.session.messages[i - 1].role == PI_ROLE_ASSISTANT,
+                        "no orphaned tool message after compact");
+        }
+    }
+
+    /* Check JSONL tokensBefore > 0 and lossless reload without duplicate summary */
+    FILE *fp = fopen(spath, "r");
+    ASSERT_TRUE(fp != NULL, "session JSONL exists");
+    bool found_tokens_before = false;
+    if (fp) {
+        char line[8192];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strstr(line, "\"type\":\"compaction\"") && !strstr(line, "\"tokensBefore\":0")) {
+                found_tokens_before = true;
+            }
+        }
+        fclose(fp);
+    }
+    ASSERT_TRUE(found_tokens_before, "compaction entry records tokensBefore > 0");
+
+    PiSession reloaded;
+    pi_session_init(&reloaded, dir, true);
+    bool lok = pi_session_load(&reloaded, spath);
+    ASSERT_TRUE(lok, "reloading compacted session succeeds");
+    ASSERT_TRUE(reloaded.msg_count == ag.session.msg_count,
+                "reloaded msg_count matches in-memory msg_count with no duplicate summary");
+    if (reloaded.msg_count >= 1) {
+        ASSERT_TRUE(strstr(reloaded.messages[0].blocks[0].text, "[Previous conversation summary]") != NULL,
+                    "reloaded summary starts at index 0");
+    }
+    pi_session_free(&reloaded);
+
+    /* Ensure compact never starts tail on PI_ROLE_TOOL when naive split lands on tool msg */
+    pi_session_clear_messages(&ag.session);
+    PiMessage mu; pi_msg_init(&mu, PI_ROLE_USER); pi_msg_add_text(&mu, "u0");
+    PiMessage ma; pi_msg_init(&ma, PI_ROLE_ASSISTANT); pi_msg_add_tool_call(&ma, "t1", "read", "{}");
+    PiMessage mt; pi_msg_init(&mt, PI_ROLE_TOOL); pi_msg_add_tool_result(&mt, "t1", "read", "ok", false);
+    PiMessage ma2; pi_msg_init(&ma2, PI_ROLE_ASSISTANT); pi_msg_add_text(&ma2, "done");
+    for (int r = 0; r < 2; r++) {
+        pi_session_append_msg(&ag.session, &mu, NULL);
+        pi_session_append_msg(&ag.session, &ma, NULL);
+        pi_session_append_msg(&ag.session, &mt, NULL);
+        pi_session_append_msg(&ag.session, &ma2, NULL);
+    }
+    /* n=8 -> naive keep_from=4 -> index 4 is PI_ROLE_USER; test n=7 by popping last -> wait add 2 more so index n-4 is TOOL */
+    pi_session_append_msg(&ag.session, &mu, NULL);
+    pi_session_append_msg(&ag.session, &ma, NULL);
+    /* n=10 -> keep_from=6 -> messages[6] is PI_ROLE_TOOL! */
+    ASSERT_TRUE(ag.session.messages[6].role == PI_ROLE_TOOL, "setup lands keep_from on PI_ROLE_TOOL");
+    sb_reset(&sum);
+    ASSERT_TRUE(pi_agent_compact_ex(&ag, NULL, &sum), "compact handles tool-boundary split");
+    ASSERT_TRUE(ag.session.msg_count >= 2 && ag.session.messages[1].role != PI_ROLE_TOOL,
+                "kept tail skips orphaned PI_ROLE_TOOL");
+    pi_msg_free(&mu); pi_msg_free(&ma); pi_msg_free(&mt); pi_msg_free(&ma2);
+
+    sb_free(&sum);
+    pi_agent_free(&ag);
+    if (spath) { unlink(spath); free(spath); }
+    char rm_cmd[256];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\"", dir);
+    (void)system(rm_cmd);
+}
+
+static void test_context_overflow_detection(void) {
+    ASSERT_TRUE(pi_agent_is_context_overflow_error("HTTP 400: {\"error\":{\"code\":\"context_length_exceeded\"}}"),
+                "detects OpenAI context_length_exceeded");
+    ASSERT_TRUE(pi_agent_is_context_overflow_error("prompt is too long: 205000 tokens > 200000 maximum"),
+                "detects Anthropic prompt is too long");
+    ASSERT_TRUE(pi_agent_is_context_overflow_error("The input token count exceeds the model's maximum context length"),
+                "detects Gemini/generic maximum context length");
+    ASSERT_TRUE(pi_agent_is_context_overflow_error("context_window_exceeded"),
+                "detects context_window_exceeded");
+    ASSERT_TRUE(!pi_agent_is_context_overflow_error("HTTP 429: rate limit exceeded"),
+                "rejects rate limit error");
+    ASSERT_TRUE(!pi_agent_is_context_overflow_error("HTTP 401: invalid api key"),
+                "rejects auth error");
+    ASSERT_TRUE(!pi_agent_is_context_overflow_error(NULL),
+                "handles NULL safely");
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4284,6 +4454,8 @@ int main(void) {
     test_tui_sticky_scroll();
     test_usage_cost_calculation();
     test_retry_delay_ms();
+    test_compaction_prune_and_sliding_tail();
+    test_context_overflow_detection();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -195,7 +195,12 @@ bool pi_session_append_msg(PiSession *s, const PiMessage *msg, const PiUsage *us
     return write_msg_jsonl_line(s, msg, usage);
 }
 
-bool pi_session_append_compaction(PiSession *s, const char *summary, size_t dropped_count) {
+bool pi_session_push_mem_msg(PiSession *s, const PiMessage *msg) {
+    if (!s || !msg) return false;
+    return clone_msg_into_session(s, msg);
+}
+
+bool pi_session_append_compaction_ex(PiSession *s, const char *summary, size_t dropped_count, size_t tokens_before) {
     s->compactions++;
     if (!s->persistent || !s->path) return true;
     char *eid = pi_rand_id();
@@ -213,13 +218,17 @@ bool pi_session_append_compaction(PiSession *s, const char *summary, size_t drop
     json_write_escaped(&line, summary ? summary : "");
     sb_puts(&line, ",\"firstKeptEntryId\":");
     json_write_escaped(&line, s->last_entry_id ? s->last_entry_id : eid);
-    sb_printf(&line, ",\"tokensBefore\":0,\"dropped\":%zu}", dropped_count);
+    sb_printf(&line, ",\"tokensBefore\":%zu,\"dropped\":%zu}", tokens_before, dropped_count);
     bool ok = append_jsonl_line(s->path, line.data);
     sb_free(&line);
     free(iso_utc);
     free(s->last_entry_id);
     s->last_entry_id = eid;
     return ok;
+}
+
+bool pi_session_append_compaction(PiSession *s, const char *summary, size_t dropped_count) {
+    return pi_session_append_compaction_ex(s, summary, dropped_count, 0);
 }
 
 bool pi_session_append_custom(PiSession *s, const char *custom_type, const char *data_json) {
