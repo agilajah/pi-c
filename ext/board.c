@@ -159,7 +159,11 @@ static const char *board_relay_url(void) {
 static const char *board_relay_token(void) {
     const char *t = board_env("PI_BOARD_RELAY_TOKEN");
     if (t) return t;
-    return board_env("E2B_API_KEY");
+    t = board_env("NOOSFERA_BOARD_TOKEN");
+    if (t) return t;
+    t = board_env("E2B_API_KEY");
+    if (t) return t;
+    return board_env("NOOSFERA_VAULT_TOKEN");
 }
 
 /* Strip trailing slashes from the relay base URL. */
@@ -658,6 +662,14 @@ static char *board_relay_request(
 
     free(auth_hdr);
     sb_free(&url);
+
+    /* A 409 with a JSON body is a structured conflict (e.g. task already claimed),
+     * not a transport failure: hand it to the caller to parse. */
+    if (status == 409 && resp.len > 0 && resp.data && resp.data[0] == '{') {
+        sb_free(&err);
+        if (is_error) *is_error = false;
+        return sb_take(&resp);
+    }
 
     if (!ok || status < 200 || status >= 300) {
         StrBuf msg;

@@ -6,8 +6,11 @@
 #include "settings.h"
 #include "sigv4.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
+#include <strings.h>
 #include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -2341,6 +2344,55 @@ static void sse_bridge(const char *event, const char *data, void *userdata) {
     pi_stream_acc_feed_sse(acc, event, data);
 }
 
+/* Retry delay for transient failures. `attempt` is 0-based. If `retry_after_hdr`
+ * holds a positive integer (seconds) it is honored verbatim, clamped to 1..30s.
+ * Otherwise: exponential 500/1500/3500ms (capped) plus up to 50% jitter derived
+ * from `jitter_seed`, so many parallel workers never retry in lockstep. Pure. */
+int pi_compute_retry_delay_ms(int attempt, const char *retry_after_hdr, uint32_t jitter_seed);
+int pi_compute_retry_delay_ms(int attempt, const char *retry_after_hdr, uint32_t jitter_seed) {
+    if (retry_after_hdr) {
+        const char *p = retry_after_hdr;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p >= '0' && *p <= '9') {
+            long secs = 0;
+            while (*p >= '0' && *p <= '9') {
+                secs = secs * 10 + (*p - '0');
+                if (secs > 100000) secs = 100000;
+                p++;
+            }
+            if (secs < 1) secs = 1;
+            if (secs > 30) secs = 30;
+            return (int)(secs * 1000);
+        }
+    }
+    static const int base_ms[3] = { 500, 1500, 3500 };
+    int idx = attempt < 0 ? 0 : (attempt > 2 ? 2 : attempt);
+    int base = base_ms[idx];
+    uint32_t h = jitter_seed ^ (0x9E3779B9u * (uint32_t)(attempt + 1));
+    h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
+    return base + (int)(h % (uint32_t)(base / 2 + 1));
+}
+
+/* Best-effort scan of an error body/header dump for a Retry-After value
+ * ("Retry-After: 5", "retry_after": 5, "retry after 5"). Copies the digits
+ * into out (NUL-terminated); returns false when nothing usable is found. */
+static bool pi_find_retry_after(const char *text, char *out, size_t out_sz) {
+    if (!text || !out || out_sz < 2) return false;
+    for (const char *p = text; *p; p++) {
+        if (tolower((unsigned char)*p) != 'r' || strncasecmp(p, "retry", 5) != 0) continue;
+        const char *q = p + 5;
+        if (*q != '-' && *q != '_' && *q != ' ') continue;
+        q++;
+        if (strncasecmp(q, "after", 5) != 0) continue;
+        q += 5;
+        while (*q == ' ' || *q == ':' || *q == '=' || *q == '"' || *q == '\t') q++;
+        size_t n = 0;
+        while (q[n] >= '0' && q[n] <= '9' && n + 1 < out_sz) { out[n] = q[n]; n++; }
+        if (n > 0) { out[n] = '\0'; return true; }
+    }
+    return false;
+}
+
 bool pi_provider_stream(
     const PiModelInfo *model,
     const char *api_key,
@@ -2645,7 +2697,6 @@ bool pi_provider_stream(
 
     /* Auto-retry transient failures (429/5xx/529/network) before any tokens stream. */
     const int max_retries = 3;
-    const int backoff_ms[3] = { 500, 1500, 3500 };
 
     PiStreamAccumulator acc;
     memset(&acc, 0, sizeof(acc));
@@ -2702,8 +2753,15 @@ bool pi_provider_stream(
         if ((retryable || fw_model_required_retry) &&
             attempt < (fw_model_required_retry ? 2 : max_retries)) {
             pi_stream_acc_free(&acc);
+            struct timespec jts;
+            clock_gettime(CLOCK_MONOTONIC, &jts);
+            uint32_t jseed = (uint32_t)getpid() ^ (uint32_t)jts.tv_nsec ^ (uint32_t)jts.tv_sec;
+            char ra_buf[16];
+            bool have_ra = (status == 429 || status == 503) &&
+                           pi_find_retry_after(attempt_err.data, ra_buf, sizeof(ra_buf));
             sb_free(&attempt_err);
-            int wait_ms = backoff_ms[attempt];
+            int wait_ms = pi_compute_retry_delay_ms(attempt, have_ra ? ra_buf : NULL, jseed);
+            if (have_ra) wait_ms += (int)((jseed >> 7) % 1000u); /* de-sync identical Retry-After values */
             int waited = 0;
             while (waited < wait_ms) {
                 if (abort_flag && *abort_flag) {

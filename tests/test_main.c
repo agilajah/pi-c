@@ -16,6 +16,7 @@
 #include "theme.h"
 #include "tools.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4043,6 +4044,30 @@ static void test_v012_swarm_and_pool(void) {
     }
 }
 
+/* Defined in src/provider.c (not exported via provider.h). */
+int pi_compute_retry_delay_ms(int attempt, const char *retry_after_hdr, uint32_t jitter_seed);
+
+static void test_retry_delay_ms(void) {
+    ASSERT_TRUE(pi_compute_retry_delay_ms(0, "5", 1) == 5000, "retry-after 5 -> 5000ms");
+    ASSERT_TRUE(pi_compute_retry_delay_ms(2, " 7 ", 99) == 7000, "retry-after tolerates whitespace");
+    ASSERT_TRUE(pi_compute_retry_delay_ms(0, "120", 1) == 30000, "retry-after 120 clamps to 30000ms");
+    ASSERT_TRUE(pi_compute_retry_delay_ms(0, "0", 1) == 1000, "retry-after 0 clamps to 1000ms");
+    static const int base[3] = { 500, 1500, 3500 };
+    bool bounded = true, varies = false;
+    for (int a = 0; a < 3; a++) {
+        int first = pi_compute_retry_delay_ms(a, NULL, 1);
+        for (uint32_t seed = 1; seed < 200; seed++) {
+            int d = pi_compute_retry_delay_ms(a, NULL, seed);
+            if (d < base[a] || d > base[a] + base[a] / 2) bounded = false;
+            if (d != first) varies = true;
+        }
+    }
+    ASSERT_TRUE(bounded, "backoff stays within [base, 1.5*base]");
+    ASSERT_TRUE(varies, "backoff jitter varies with seed");
+    ASSERT_TRUE(pi_compute_retry_delay_ms(1, "soon", 3) >= 1500, "invalid retry-after falls back to exponential");
+    ASSERT_TRUE(pi_compute_retry_delay_ms(9, NULL, 3) <= 5250, "attempt beyond table is capped");
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4072,6 +4097,7 @@ int main(void) {
     test_js_ext_calltool_and_settle_gate();
     test_noosfera_vault();
     test_v012_swarm_and_pool();
+    test_retry_delay_ms();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
