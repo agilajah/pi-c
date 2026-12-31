@@ -830,4 +830,114 @@ else:
 srv.shutdown()
 PY
 
+echo "13) E2E Swarm Mode (isolated git worktrees, model mixing, shared board, cleanup)..."
+python3 - "$PI" "$TMP" <<'PY'
+import http.server, json, os, subprocess, sys, threading, time
+
+pi_bin, tmp_dir = sys.argv[1], sys.argv[2]
+repo = os.path.join(tmp_dir, "swarm_repo")
+os.makedirs(repo, exist_ok=True)
+def git(*args):
+    subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True)
+git("init")
+git("config", "user.name", "Test")
+git("config", "user.email", "test@example.com")
+with open(os.path.join(repo, "README.md"), "w") as f:
+    f.write("init\n")
+git("add", "README.md")
+git("commit", "-m", "initial")
+
+seen_models = []
+seen_lock = threading.Lock()
+
+class SwarmMock(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(n).decode("utf-8"))
+        model = req.get("model", "")
+        msgs = req.get("messages", [])
+        has_tool = any(m.get("role") == "tool" for m in msgs)
+        with seen_lock:
+            seen_models.append(model)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        def send(obj):
+            self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+            self.wfile.flush()
+        if not has_tool:
+            fname = "a.txt" if "fast-worker" in model else "b.txt"
+            args_str = json.dumps({"path": fname, "content": f"from {model}\n"})
+            send({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"c_{fname}", "function": {"name": "write", "arguments": args_str}}]}, "finish_reason": "tool_calls"}]})
+        else:
+            send({"choices": [{"delta": {"content": f"WORKER_DONE:{model}"}, "finish_reason": "stop"}]})
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SwarmMock)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+env = dict(os.environ, PI_BASE_URL=f"http://127.0.0.1:{port}/v1")
+p = subprocess.Popen(
+    [pi_bin, "--no-session", "--provider", "openai-compat", "--model", "coord-model", "--api-key", "k", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=repo, env=env, text=True
+)
+_ = p.stdout.readline()  # session event
+
+def rpc(req):
+    p.stdin.write(json.dumps(req) + "\n")
+    p.stdin.flush()
+    while True:
+        line = p.stdout.readline()
+        assert line, "RPC stdout closed unexpectedly"
+        ev = json.loads(line)
+        if ev.get("id") == req["id"]:
+            return ev
+
+r_a = rpc({"id": "sa", "type": "swarm_spawn", "name": "coder-a", "brief": "write a.txt", "model": "openai-compat/fast-worker:off", "workspace": "worktree"})
+r_b = rpc({"id": "sb", "type": "swarm_spawn", "name": "coder-b", "brief": "write b.txt", "model": "openai-compat/smart-worker:low", "workspace": "worktree"})
+assert r_a["success"] and r_b["success"], f"spawn failed: {r_a} {r_b}"
+wa = r_a["data"]["spawned"][0]
+wb = r_b["data"]["spawned"][0]
+assert wa["worktree_path"] != wb["worktree_path"]
+assert wa["branch"] != wb["branch"]
+
+deadline = time.time() + 15.0
+st = None
+while time.time() < deadline:
+    ev = rpc({"id": f"st_{int(time.time()*1000)}", "type": "swarm_status"})
+    assert ev["success"], f"swarm_status failed: {ev}"
+    st = ev["data"]
+    if st["done"] + st["error"] + st["stopped"] == 2:
+        break
+    time.sleep(0.1)
+
+assert st and st["done"] == 2, f"swarm workers did not finish cleanly: {st}"
+assert os.path.exists(os.path.join(wa["worktree_path"], "a.txt"))
+assert os.path.exists(os.path.join(wb["worktree_path"], "b.txt"))
+assert not os.path.exists(os.path.join(repo, "a.txt"))
+assert not os.path.exists(os.path.join(repo, "b.txt"))
+
+with seen_lock:
+    assert "fast-worker" in seen_models and "smart-worker" in seen_models, f"missing mixed models: {seen_models}"
+
+brd = rpc({"id": "brd", "type": "swarm_board", "limit": 50})
+assert brd["success"], f"swarm_board failed: {brd}"
+entries = brd["data"]["entries"]
+assert any(e["kind"] == "spawn" and e["to"] == "coder-a" for e in entries)
+assert any(e["kind"] == "done" and e["from"] == "coder-a" for e in entries)
+assert any(e["kind"] == "done" and e["from"] == "coder-b" for e in entries)
+
+stp = rpc({"id": "stp", "type": "swarm_stop", "all": True, "cleanup_worktrees": True})
+assert stp["success"] and stp["data"]["cleaned_worktrees"] == 2, f"cleanup failed: {stp}"
+assert not os.path.exists(wa["worktree_path"]) and not os.path.exists(wb["worktree_path"])
+
+rpc({"id": "sh", "type": "shutdown"})
+p.wait(timeout=5)
+srv.shutdown()
+print("   Swarm worktrees, model mixing, board, and cleanup E2E verified!")
+PY
+
 echo "ALL E2E TESTS PASSED!"

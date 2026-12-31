@@ -265,6 +265,9 @@ bool pi_rebuild_self(const PiRebuildOptions *opts, StrBuf *log_out) {
     if (!is_ftlc) {
         argv[argc++] = (char *)"-std=c11";
         argv[argc++] = (char *)"-O2";
+        argv[argc++] = (char *)"-D_POSIX_C_SOURCE=200809L";
+        argv[argc++] = (char *)"-D_DEFAULT_SOURCE";
+        argv[argc++] = (char *)"-D_DARWIN_C_SOURCE";
     }
     argv[argc++] = inc_flag.data;
     argv[argc++] = src_flag.data;

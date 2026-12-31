@@ -1,6 +1,7 @@
 #ifndef PI_EXT_H
 #define PI_EXT_H
 
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -27,6 +28,9 @@ typedef struct PiExtContext {
     void (*append_system_note)(const char *note, void *host_ctx);
 
     void *host_ctx;
+
+    /* Optional pointer to the owning agent's abort flag (non-zero when aborted). */
+    volatile sig_atomic_t *abort_flag;
 } PiExtContext;
 
 typedef struct PiExtHookResult {

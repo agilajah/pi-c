@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -2340,6 +2341,79 @@ static void test_v3_sessions_and_ext_parity(void) {
     char rmcmd[512]; snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir); (void)system(rmcmd);
 }
 
+static void test_swarm_extension(void) {
+    char tmpl[] = "/tmp/pi_c_swarm_test_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "mkdtemp for swarm test");
+
+    PiExtRuntime rt;
+    pi_ext_runtime_init(&rt, dir, false);
+    pi_ext_load_all(&rt);
+    pi_ext_fire_session_start(&rt);
+
+    ASSERT_TRUE(pi_ext_find_command(&rt, "swarm") != NULL, "/swarm command registered");
+
+    const char *tools_rw[3] = { "swarm_spawn", "swarm_post", "swarm_stop" };
+    const char *tools_ro[2] = { "swarm_read", "swarm_wait" };
+    for (int i = 0; i < 3; i++) {
+        bool found = false;
+        for (size_t j = 0; j < rt.tool_count; j++) {
+            if (rt.tools[j].name && strcmp(rt.tools[j].name, tools_rw[i]) == 0) found = true;
+        }
+        ASSERT_TRUE(found, "swarm rw tool registered");
+        ASSERT_TRUE(!pi_ext_tool_is_readonly(&rt, tools_rw[i]), "swarm rw tool is_readonly=false");
+    }
+    for (int i = 0; i < 2; i++) {
+        bool found = false;
+        for (size_t j = 0; j < rt.tool_count; j++) {
+            if (rt.tools[j].name && strcmp(rt.tools[j].name, tools_ro[i]) == 0) found = true;
+        }
+        ASSERT_TRUE(found, "swarm ro tool registered");
+        ASSERT_TRUE(pi_ext_tool_is_readonly(&rt, tools_ro[i]), "swarm ro tool is_readonly=true");
+    }
+
+    const char *rpcs[5] = { "swarm_status", "swarm_board", "swarm_spawn", "swarm_post", "swarm_stop" };
+    for (int i = 0; i < 5; i++) {
+        ASSERT_TRUE(pi_ext_find_rpc_command(&rt, rpcs[i]) != NULL, "swarm RPC command registered");
+    }
+
+    volatile sig_atomic_t ab = 0;
+    bool err = false;
+
+    /* Name validation rejects traversal and reserved names */
+    const char *bad_names[3] = { "../evil", "all", "coordinator" };
+    for (int i = 0; i < 3; i++) {
+        char args[256];
+        snprintf(args, sizeof(args), "{\"name\":\"%s\",\"brief\":\"nope\"}", bad_names[i]);
+        char *r = pi_tools_execute(dir, &rt, "swarm_spawn", args, &ab, &err);
+        ASSERT_TRUE(err && r && strstr(r, "invalid worker name") != NULL, "swarm rejects bad worker name");
+        free(r);
+    }
+
+    /* Board persistence & since_seq filtering */
+    char *p1 = pi_tools_execute(dir, &rt, "swarm_post", "{\"text\":\"hello one\",\"to\":\"coder-a\"}", &ab, &err);
+    ASSERT_TRUE(!err && p1 && strstr(p1, "\"seq\":1") != NULL, "swarm_post first entry seq=1");
+    free(p1);
+    char *p2 = pi_tools_execute(dir, &rt, "swarm_post", "{\"text\":\"hello two\",\"to\":\"coder-b\"}", &ab, &err);
+    ASSERT_TRUE(!err && p2 && strstr(p2, "\"seq\":2") != NULL, "swarm_post second entry seq=2");
+    free(p2);
+
+    char *rd1 = pi_tools_execute(dir, &rt, "swarm_read", "{}", &ab, &err);
+    ASSERT_TRUE(!err && rd1 && strstr(rd1, "hello one") != NULL && strstr(rd1, "hello two") != NULL, "swarm_read returns all");
+    free(rd1);
+
+    char *rd2 = pi_tools_execute(dir, &rt, "swarm_read", "{\"since_seq\":1}", &ab, &err);
+    ASSERT_TRUE(!err && rd2 && strstr(rd2, "hello one") == NULL && strstr(rd2, "hello two") != NULL, "swarm_read filters since_seq");
+    free(rd2);
+
+    pi_ext_fire_session_shutdown(&rt);
+    pi_ext_runtime_free(&rt);
+
+    char rmcmd[512];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", dir);
+    (void)system(rmcmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -2360,6 +2434,7 @@ int main(void) {
     test_dogfood_bugfixes_and_rpc();
     test_audit_hardening();
     test_v3_sessions_and_ext_parity();
+    test_swarm_extension();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -76,7 +76,7 @@ Caveats:
 - `pi-c` uses native POSIX sockets with keep-alive for `http://` and delegates `https://` to system `curl --http2` (no bundled TLS library).
 - `pi-blood` beats `pi-c` on 20 sequential 1-per-turn bash calls (`139 ms` vs `193 ms`) and on the 20M QuickJS CPU loop (`845 ms` vs `1,774 ms`, because FTLC compiles QuickJS with lighter codegen than clang `-O2`).
 - Binary grew from `1.9 MB` at benchmark time to `2.3 MB` after syncing 900 upstream models and hardening the warm RPC daemon.
-- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 414 unit tests and 12 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent`).
+- `pi-blood` has ported 6,529 upstream Pi unit tests; `pi-c` currently has 438 unit tests and 13 E2E/PTY/stress/conformance suites (including round-trip session parsing by upstream `@earendil-works/pi-coding-agent` and Swarm mode).
 
 </details>
 
@@ -137,6 +137,7 @@ PI_EXTENSION(hello) {
 | `Shift+Tab` / `/thinking` | Cycle reasoning level (`off` to `xhigh`) |
 | `/login` / `/logout` | Account OAuth, ACP CLI login, or API keys |
 | `/mode` | Switch mode (`default`, `plan`, `review`, `fast`) |
+| `/swarm` | Parallel workers in git worktrees with model mixing and shared board |
 | `/compact` / `/resume` / `/fork` | Manage v3 JSONL sessions |
 | `/rebuild` | Recompile `pi-c` with C extensions and restart in place |
 

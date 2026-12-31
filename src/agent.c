@@ -555,6 +555,7 @@ void pi_agent_init(
     pi_subagent_log_init(&ag->subagent_log);
     pi_acp_init(&ag->acp);
     pi_ext_runtime_init(&ag->ext, ag->cwd, interactive);
+    ag->ext.ctx.abort_flag = agent_abort_ptr(ag);
     if (model) {
         ag->ext.ctx.model = model->id;
         ag->ext.ctx.provider = model->provider;

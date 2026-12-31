@@ -109,6 +109,7 @@ static char *run_single_subagent(
     child.drain_steer = parent->drain_steer;
     child.steer_userdata = parent->steer_userdata;
     child.abort_ptr = parent->abort_ptr ? parent->abort_ptr : &parent->abort_flag;
+    child.ext.ctx.abort_flag = child.abort_ptr;
     child.root_ag = parent->root_ag ? parent->root_ag : parent;
 
     StrBuf out, err;

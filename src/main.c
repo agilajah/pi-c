@@ -272,9 +272,51 @@ static int run_auth_cmd(int argc, char **argv) {
     return 1;
 }
 
+static void init_self_bin_env(const char *argv0) {
+    if (!argv0 || !argv0[0]) return;
+    char resolved[4096];
+    if (strchr(argv0, '/')) {
+        if (realpath(argv0, resolved)) {
+            setenv("PI_SELF_BIN", resolved, 0);
+        } else {
+            setenv("PI_SELF_BIN", argv0, 0);
+        }
+        return;
+    }
+    const char *path_env = getenv("PATH");
+    if (!path_env || !path_env[0]) {
+        setenv("PI_SELF_BIN", argv0, 0);
+        return;
+    }
+    char *copy = pi_strdup(path_env);
+    char *p = copy;
+    while (*p) {
+        char *colon = strchr(p, ':');
+        if (colon) *colon = '\0';
+        const char *dir = p[0] ? p : ".";
+        char *cand = pi_path_join(dir, argv0);
+        if (cand && access(cand, X_OK) == 0) {
+            if (realpath(cand, resolved)) {
+                setenv("PI_SELF_BIN", resolved, 0);
+            } else {
+                setenv("PI_SELF_BIN", cand, 0);
+            }
+            free(cand);
+            free(copy);
+            return;
+        }
+        free(cand);
+        if (!colon) break;
+        p = colon + 1;
+    }
+    free(copy);
+    setenv("PI_SELF_BIN", argv0, 0);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     const char *argv0 = argv[0];
+    init_self_bin_env(argv0);
     char *cwd = pi_get_cwd();
 
     if (argc >= 2 && strcmp(argv[1], "auth") == 0) {
