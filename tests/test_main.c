@@ -4183,6 +4183,36 @@ static void test_checkpoint_fast_and_model_prompt(void) {
     (void)system(rmcmd);
 }
 
+static void test_tui_sticky_scroll(void) {
+    PiScrollState st;
+    memset(&st, 0, sizeof(st));
+
+    /* Starts unpinned at bottom */
+    ASSERT_TRUE(pi_scroll_resolve(&st, 100, 30) == 70, "sticky scroll starts at bottom");
+    ASSERT_TRUE(!st.pinned && st.from_bottom == 0, "sticky scroll unpinned initially");
+
+    /* Scroll up pins top_line */
+    pi_scroll_up(&st, 20);
+    ASSERT_TRUE(st.pinned && st.top_line == 50 && st.from_bottom == 20, "scroll up pins viewport");
+
+    /* New tokens growing transcript keep top_line pinned */
+    ASSERT_TRUE(pi_scroll_resolve(&st, 150, 30) == 50, "growing transcript stays pinned (150 lines)");
+    ASSERT_TRUE(st.pinned && st.from_bottom == 70, "from_bottom tracks new lines (70)");
+    ASSERT_TRUE(pi_scroll_resolve(&st, 300, 30) == 50, "growing transcript stays pinned (300 lines)");
+    ASSERT_TRUE(st.pinned && st.from_bottom == 220, "from_bottom tracks new lines (220)");
+
+    /* Scrolling back to bottom unpins and re-enables auto-follow */
+    pi_scroll_down(&st, 220);
+    ASSERT_TRUE(!st.pinned && st.from_bottom == 0, "scrolling to bottom unpins");
+    ASSERT_TRUE(pi_scroll_resolve(&st, 350, 30) == 320, "auto-follow resumes after unpin");
+
+    /* Transcript shrink clamps safely without underflow/overflow */
+    pi_scroll_up(&st, 270);
+    ASSERT_TRUE(st.pinned && st.top_line == 50, "re-pin at line 50");
+    ASSERT_TRUE(pi_scroll_resolve(&st, 40, 30) == 10, "shrink clamps to new max_scroll");
+    ASSERT_TRUE(!st.pinned && st.from_bottom == 0, "shrink below pinned line unpins cleanly");
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4214,6 +4244,7 @@ int main(void) {
     test_v012_swarm_and_pool();
     test_openai_responses_routing();
     test_checkpoint_fast_and_model_prompt();
+    test_tui_sticky_scroll();
     test_retry_delay_ms();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);

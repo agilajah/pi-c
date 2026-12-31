@@ -251,3 +251,59 @@ void pi_free_wrapped(char **lines, size_t count) {
     for (size_t i = 0; i < count; i++) free(lines[i]);
     free(lines);
 }
+
+void pi_scroll_reset(PiScrollState *st) {
+    if (!st) return;
+    st->pinned = false;
+    st->top_line = 0;
+    st->from_bottom = 0;
+}
+
+void pi_scroll_up(PiScrollState *st, int lines) {
+    if (!st || lines <= 0) return;
+    if (st->last_max_scroll <= 0) return;
+    if (!st->pinned) {
+        st->pinned = true;
+        st->top_line = st->last_max_scroll;
+    }
+    st->top_line -= lines;
+    if (st->top_line < 0) st->top_line = 0;
+    st->from_bottom = st->last_max_scroll - st->top_line;
+    if (st->from_bottom < 0) st->from_bottom = 0;
+}
+
+void pi_scroll_down(PiScrollState *st, int lines) {
+    if (!st || lines <= 0 || !st->pinned) return;
+    st->top_line += lines;
+    if (st->top_line >= st->last_max_scroll) {
+        st->pinned = false;
+        st->top_line = st->last_max_scroll;
+        st->from_bottom = 0;
+    } else {
+        st->from_bottom = st->last_max_scroll - st->top_line;
+    }
+}
+
+int pi_scroll_resolve(PiScrollState *st, int total_lines, int view_h) {
+    int max_scroll = total_lines > view_h ? total_lines - view_h : 0;
+    if (!st) return max_scroll;
+    st->last_max_scroll = max_scroll;
+    if (max_scroll <= 0) {
+        st->pinned = false;
+        st->top_line = 0;
+        st->from_bottom = 0;
+        return 0;
+    }
+    if (!st->pinned) {
+        st->top_line = max_scroll;
+        st->from_bottom = 0;
+        return max_scroll;
+    }
+    if (st->top_line < 0) st->top_line = 0;
+    if (st->top_line > max_scroll) {
+        st->top_line = max_scroll;
+        st->pinned = false;
+    }
+    st->from_bottom = max_scroll - st->top_line;
+    return st->top_line;
+}

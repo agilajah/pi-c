@@ -51,4 +51,19 @@ void pi_append_repeat(StrBuf *dst, const char *utf8_ch, int count);
 char **pi_wrap_text(const char *text, int max_width, size_t *out_count);
 void pi_free_wrapped(char **lines, size_t count);
 
+/* Sticky scroll state: pins viewport from the top when scrolled up so streaming
+ * tokens never yank the user back to the bottom, and re-engages live auto-follow
+ * once the user scrolls back down to the bottom. */
+typedef struct PiScrollState {
+    bool pinned;
+    int top_line;
+    int last_max_scroll;
+    int from_bottom;
+} PiScrollState;
+
+void pi_scroll_reset(PiScrollState *st);
+void pi_scroll_up(PiScrollState *st, int lines);
+void pi_scroll_down(PiScrollState *st, int lines);
+int pi_scroll_resolve(PiScrollState *st, int total_lines, int view_h);
+
 #endif /* PI_SCREEN_H */

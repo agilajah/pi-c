@@ -319,7 +319,7 @@ typedef struct TuiState {
     size_t ac_match_count;
 
     /* Scroll state */
-    int scroll_from_bottom;
+    PiScrollState scroll;
 
     /* Streaming state */
     bool busy;
@@ -424,7 +424,7 @@ static void clear_items(TuiState *ts) {
     ts->item_cap = 0;
     ts->active_think_idx = -1;
     ts->active_asst_idx = -1;
-    ts->scroll_from_bottom = 0;
+    pi_scroll_reset(&ts->scroll);
 }
 
 static void summarize_tool_args(const char *name, const char *args_json, char *out, size_t cap) {
@@ -1607,11 +1607,7 @@ static void render_frame(TuiState *ts) {
     size_t tr_n = 0;
     char **tr_lines = build_transcript_lines(ts, cols, &tr_n);
 
-    int max_scroll = (int)tr_n > view_h ? (int)tr_n - view_h : 0;
-    if (ts->scroll_from_bottom > max_scroll) ts->scroll_from_bottom = max_scroll;
-    if (ts->scroll_from_bottom < 0) ts->scroll_from_bottom = 0;
-
-    int start_idx = max_scroll - ts->scroll_from_bottom;
+    int start_idx = pi_scroll_resolve(&ts->scroll, (int)tr_n, view_h);
     pi_screen_begin(&ts->sc);
 
     /* 1. Transcript viewport */
@@ -1674,14 +1670,25 @@ static void render_frame(TuiState *ts) {
         if (elapsed < 0) elapsed = 0;
         const char *phase = ts->ag->js_ext.ui_working_msg[0] ? ts->ag->js_ext.ui_working_msg
                           : (ts->busy_phase ? ts->busy_phase : "Working");
-        char label[144];
-        if (ts->queued_count > 0) {
-            snprintf(label, sizeof(label), "── %s %s %.1fs [queued: %zu] (esc stop) ",
-                kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0, ts->queued_count);
-        } else {
-            snprintf(label, sizeof(label), "── %s %s %.1fs (esc to interrupt) ",
-                kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0);
+        char label[192];
+        char below_buf[48];
+        below_buf[0] = '\0';
+        if (ts->scroll.from_bottom > 0) {
+            snprintf(below_buf, sizeof(below_buf), " · ↓ %d below", ts->scroll.from_bottom);
         }
+        if (ts->queued_count > 0) {
+            snprintf(label, sizeof(label), "── %s %s %.1fs [queued: %zu]%s (esc stop) ",
+                kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0, ts->queued_count, below_buf);
+        } else {
+            snprintf(label, sizeof(label), "── %s %s %.1fs%s (esc to interrupt) ",
+                kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0, below_buf);
+        }
+        sb_puts(&top, label);
+        int rem = cols - (int)pi_utf8_display_width(label);
+        pi_append_repeat(&top, "─", rem > 0 ? rem : 0);
+    } else if (ts->scroll.from_bottom > 0) {
+        char label[128];
+        snprintf(label, sizeof(label), "── ↓ %d lines below (scroll down / End) ", ts->scroll.from_bottom);
         sb_puts(&top, label);
         int rem = cols - (int)pi_utf8_display_width(label);
         pi_append_repeat(&top, "─", rem > 0 ? rem : 0);
@@ -1826,72 +1833,76 @@ static void tui_poll_tick(void *ud) {
         need_redraw = true;
     }
 
-    /* Non-blocking keypress check while waiting on network or tool */
-    KeyEvent ev = poll_key(0);
-    if (ev.kind == KEY_ESC || ev.kind == KEY_CTRL_C) {
-        ts->ag->abort_flag = 1;
-        set_toast(ts, "Interrupting...");
-        need_redraw = true;
-    } else if (ev.kind == KEY_CTRL_O) {
-        ts->settings.expand_tools = !ts->settings.expand_tools;
-        need_redraw = true;
-    } else if (ev.kind == KEY_CTRL_T) {
-        ts->settings.show_thinking = !ts->settings.show_thinking;
-        need_redraw = true;
-    } else if (ev.kind == KEY_PGUP) {
-        ts->scroll_from_bottom += 8;
-        need_redraw = true;
-    } else if (ev.kind == KEY_PGDN) {
-        ts->scroll_from_bottom -= 8;
-        if (ts->scroll_from_bottom < 0) ts->scroll_from_bottom = 0;
-        need_redraw = true;
-    } else if (ev.kind == KEY_MOUSE_UP) {
-        ts->scroll_from_bottom += 3;
-        need_redraw = true;
-    } else if (ev.kind == KEY_MOUSE_DOWN) {
-        ts->scroll_from_bottom -= 3;
-        if (ts->scroll_from_bottom < 0) ts->scroll_from_bottom = 0;
-        need_redraw = true;
-    } else if (ev.kind == KEY_CHAR) {
-        sb_reserve(&ts->editor, 1);
-        if (ts->editor.data && ts->cursor < ts->editor.len) {
-            memmove(ts->editor.data + ts->cursor + 1, ts->editor.data + ts->cursor, ts->editor.len - ts->cursor + 1);
-            ts->editor.data[ts->cursor] = (char)ev.ch;
-            ts->editor.len++;
+    /* Drain up to 16 queued keypress/wheel events so scrolling stays smooth during fast streaming */
+    for (int n_ev = 0; n_ev < 16; n_ev++) {
+        KeyEvent ev = poll_key(0);
+        if (ev.kind == KEY_NONE) break;
+        if (ev.kind == KEY_ESC || ev.kind == KEY_CTRL_C) {
+            ts->ag->abort_flag = 1;
+            set_toast(ts, "Interrupting...");
+            need_redraw = true;
+        } else if (ev.kind == KEY_CTRL_O) {
+            ts->settings.expand_tools = !ts->settings.expand_tools;
+            need_redraw = true;
+        } else if (ev.kind == KEY_CTRL_T) {
+            ts->settings.show_thinking = !ts->settings.show_thinking;
+            need_redraw = true;
+        } else if (ev.kind == KEY_PGUP) {
+            pi_scroll_up(&ts->scroll, 8);
+            need_redraw = true;
+        } else if (ev.kind == KEY_PGDN) {
+            pi_scroll_down(&ts->scroll, 8);
+            need_redraw = true;
+        } else if (ev.kind == KEY_MOUSE_UP) {
+            pi_scroll_up(&ts->scroll, 3);
+            need_redraw = true;
+        } else if (ev.kind == KEY_MOUSE_DOWN) {
+            pi_scroll_down(&ts->scroll, 3);
+            need_redraw = true;
+        } else if (ev.kind == KEY_END && ts->editor.len == 0 && ts->scroll.pinned) {
+            pi_scroll_reset(&ts->scroll);
+            need_redraw = true;
+        } else if (ev.kind == KEY_CHAR) {
+            sb_reserve(&ts->editor, 1);
+            if (ts->editor.data && ts->cursor < ts->editor.len) {
+                memmove(ts->editor.data + ts->cursor + 1, ts->editor.data + ts->cursor, ts->editor.len - ts->cursor + 1);
+                ts->editor.data[ts->cursor] = (char)ev.ch;
+                ts->editor.len++;
+                ts->cursor++;
+            } else {
+                sb_putc(&ts->editor, (char)ev.ch);
+                ts->cursor = ts->editor.len;
+            }
+            need_redraw = true;
+        } else if (ev.kind == KEY_BACKSPACE && ts->cursor > 0) {
+            memmove(ts->editor.data + ts->cursor - 1, ts->editor.data + ts->cursor, ts->editor.len - ts->cursor + 1);
+            ts->editor.len--;
+            ts->cursor--;
+            need_redraw = true;
+        } else if (ev.kind == KEY_LEFT && ts->cursor > 0) {
+            ts->cursor--;
+            need_redraw = true;
+        } else if (ev.kind == KEY_RIGHT && ts->cursor < ts->editor.len) {
             ts->cursor++;
-        } else {
-            sb_putc(&ts->editor, (char)ev.ch);
-            ts->cursor = ts->editor.len;
+            need_redraw = true;
+        } else if (ev.kind == KEY_CTRL_U && ts->cursor > 0) {
+            memmove(ts->editor.data, ts->editor.data + ts->cursor, ts->editor.len - ts->cursor + 1);
+            ts->editor.len -= ts->cursor;
+            ts->cursor = 0;
+            need_redraw = true;
+        } else if (ev.kind == KEY_ENTER && ts->editor.len > 0) {
+            char *line = sb_take(&ts->editor);
+            ts->cursor = 0;
+            char *tr = pi_trim_inplace(line);
+            if (tr[0] && ts->queued_count < 16) {
+                ts->queued_prompts[ts->queued_count++] = pi_strdup(tr);
+                char qmsg[64];
+                snprintf(qmsg, sizeof(qmsg), "Queued follow-up (%zu)", ts->queued_count);
+                set_toast(ts, qmsg);
+            }
+            free(line);
+            need_redraw = true;
         }
-        need_redraw = true;
-    } else if (ev.kind == KEY_BACKSPACE && ts->cursor > 0) {
-        memmove(ts->editor.data + ts->cursor - 1, ts->editor.data + ts->cursor, ts->editor.len - ts->cursor + 1);
-        ts->editor.len--;
-        ts->cursor--;
-        need_redraw = true;
-    } else if (ev.kind == KEY_LEFT && ts->cursor > 0) {
-        ts->cursor--;
-        need_redraw = true;
-    } else if (ev.kind == KEY_RIGHT && ts->cursor < ts->editor.len) {
-        ts->cursor++;
-        need_redraw = true;
-    } else if (ev.kind == KEY_CTRL_U && ts->cursor > 0) {
-        memmove(ts->editor.data, ts->editor.data + ts->cursor, ts->editor.len - ts->cursor + 1);
-        ts->editor.len -= ts->cursor;
-        ts->cursor = 0;
-        need_redraw = true;
-    } else if (ev.kind == KEY_ENTER && ts->editor.len > 0) {
-        char *line = sb_take(&ts->editor);
-        ts->cursor = 0;
-        char *tr = pi_trim_inplace(line);
-        if (tr[0] && ts->queued_count < 16) {
-            ts->queued_prompts[ts->queued_count++] = pi_strdup(tr);
-            char qmsg[64];
-            snprintf(qmsg, sizeof(qmsg), "Queued follow-up (%zu)", ts->queued_count);
-            set_toast(ts, qmsg);
-        }
-        free(line);
-        need_redraw = true;
     }
 
     if (need_redraw || g_resized) render_frame(ts);
@@ -2436,12 +2447,16 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
 /* ---------- Execute Slash Command ---------- */
 static void run_prompt_turn(TuiState *ts, const char *prompt) {
     char *next_prompt = pi_strdup(prompt ? prompt : "");
+    bool is_first_prompt = true;
     while (next_prompt && next_prompt[0]) {
         char *expanded = pi_context_expand_at_files(ts->ag->cwd, next_prompt, NULL, 0);
         add_item(ts, ITEM_USER, next_prompt);
         free(next_prompt);
         next_prompt = NULL;
-        ts->scroll_from_bottom = 0;
+        if (is_first_prompt || !ts->scroll.pinned) {
+            pi_scroll_reset(&ts->scroll);
+        }
+        is_first_prompt = false;
         ts->busy = true;
         ts->busy_start_ms = pi_now_ms();
         ts->turn_start_ms = ts->busy_start_ms;
@@ -3026,10 +3041,9 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
             set_toast(&ts, ts.settings.show_thinking ? "Showing thinking blocks" : "Hidden thinking blocks");
             continue;
         }
-        if (gact == PI_ACT_SCROLL_UP) { ts.scroll_from_bottom += 8; continue; }
+        if (gact == PI_ACT_SCROLL_UP) { pi_scroll_up(&ts.scroll, 8); continue; }
         if (gact == PI_ACT_SCROLL_DOWN) {
-            ts.scroll_from_bottom -= 8;
-            if (ts.scroll_from_bottom < 0) ts.scroll_from_bottom = 0;
+            pi_scroll_down(&ts.scroll, 8);
             continue;
         }
         if (gact == PI_ACT_OPEN_TREE) {
@@ -3049,10 +3063,13 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
             }
             continue;
         }
-        if (ev.kind == KEY_MOUSE_UP) { ts.scroll_from_bottom += 3; continue; }
+        if (ev.kind == KEY_MOUSE_UP) { pi_scroll_up(&ts.scroll, 3); continue; }
         if (ev.kind == KEY_MOUSE_DOWN) {
-            ts.scroll_from_bottom -= 3;
-            if (ts.scroll_from_bottom < 0) ts.scroll_from_bottom = 0;
+            pi_scroll_down(&ts.scroll, 3);
+            continue;
+        }
+        if (ev.kind == KEY_END && ts.editor.len == 0 && ts.scroll.pinned) {
+            pi_scroll_reset(&ts.scroll);
             continue;
         }
 
