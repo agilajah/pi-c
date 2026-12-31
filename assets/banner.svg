@@ -40,27 +40,27 @@
     <line x1="0" y1="332" x2="520" y2="332" stroke="#0B1426" stroke-opacity="0.14" stroke-width="1"/>
 
     <text x="0" y="384" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="25" font-weight="400">Native C23 coding agent with QuickJS, MCP,</text>
-    <text x="0" y="418" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="25" font-weight="400">goals &amp; subagents in one 1.9 MB binary.</text>
+    <text x="0" y="418" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="25" font-weight="400">swarm &amp; plugins in one 2.4 MB binary.</text>
 
     <g transform="translate(0 494)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
       <g>
         <text x="0" y="0" fill="#475569" font-size="11.5" letter-spacing="2">REPLY</text>
-        <text x="0" y="30" fill="#0B1426" font-size="24" font-weight="600">8.2 ms</text>
+        <text x="0" y="30" fill="#0B1426" font-size="24" font-weight="600">12.4 ms</text>
       </g>
       <line x1="128" y1="-16" x2="128" y2="34" stroke="#0B1426" stroke-opacity="0.12" stroke-width="1"/>
       <g transform="translate(156 0)">
         <text x="0" y="0" fill="#475569" font-size="11.5" letter-spacing="2">BINARY</text>
-        <text x="0" y="30" fill="#0B1426" font-size="24" font-weight="600">1.9 MB</text>
+        <text x="0" y="30" fill="#0B1426" font-size="24" font-weight="600">2.4 MB</text>
       </g>
       <line x1="294" y1="-16" x2="294" y2="34" stroke="#0B1426" stroke-opacity="0.12" stroke-width="1"/>
       <g transform="translate(322 0)">
         <text x="0" y="0" fill="#475569" font-size="11.5" letter-spacing="2">PEAK RAM</text>
-        <text x="0" y="30" fill="#8A520C" font-size="24" font-weight="600">1.23 MB</text>
+        <text x="0" y="30" fill="#8A520C" font-size="24" font-weight="600">1.41 MB</text>
       </g>
       <line x1="472" y1="-16" x2="472" y2="34" stroke="#0B1426" stroke-opacity="0.12" stroke-width="1"/>
       <g transform="translate(500 0)">
         <text x="0" y="0" fill="#475569" font-size="11.5" letter-spacing="2">MODELS</text>
-        <text x="0" y="30" fill="#0B1426" font-size="24" font-weight="600">696</text>
+        <text x="0" y="30" fill="#0B1426" font-size="24" font-weight="600">1,606</text>
       </g>
     </g>
   </g>

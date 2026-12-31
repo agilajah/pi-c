@@ -40,7 +40,7 @@ Extra features, workflows, and personal opinions live in plugins rather than blo
 
 ### Tier B — Compile-in C Extensions (FTLC, Zero Overhead)
 - Defined in `include/pi_ext.h` (API v2) using `PI_EXTENSION(slug)`.
-- Compiled straight into one ~2.3 MB native binary in < 1 second via `pi rebuild`.
+- Compiled straight into one ~2.4 MB native binary in < 1 second via `pi rebuild`.
 - Supports tools (with opt-in `is_readonly`), slash commands, custom RPC commands (`register_rpc_command`), and lifecycle hooks (`on_session_start`, `on_session_shutdown`, `on_agent_start`, `on_before_turn`, `on_turn_start`, `on_turn_end`, `on_tool_call`, `on_tool_result`, `on_assistant_done`).
 - Bundled examples: `ext/safety_guard.c`, `ext/todo_tool.c`, `ext/git_status.c`, `ext/swarm.c` (coordinator + parallel workers in isolated git worktrees, per-worker model/thinking mixing, shared `board.jsonl`, `/swarm`, and 5 RPC controls).
 

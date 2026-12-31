@@ -27,21 +27,21 @@
   <!-- Row 1: Print a reply -->
   <g transform="translate(88 186)">
     <text x="0" y="0" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2.2" font-weight="600">PRINT A REPLY  (LOWER IS BETTER)</text>
-    <text x="1104" y="46" text-anchor="end" fill="#8A520C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="56" font-weight="700">52×</text>
-    <text x="1104" y="68" text-anchor="end" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">vs pi 1.12 · 2.4× vs pi-blood</text>
+    <text x="1104" y="46" text-anchor="end" fill="#8A520C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="56" font-weight="700">39×</text>
+    <text x="1104" y="68" text-anchor="end" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">vs pi 1.12 · 1.5× vs pi-blood</text>
 
     <text x="0" y="34" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="17" font-weight="700">pi-c (FTLC)</text>
     <rect x="164" y="24" width="16" height="8" rx="2" fill="#0B1426"/>
-    <text x="192" y="34" fill="#0B1426" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5" font-weight="700">8.2 ms  (1.23 MB)</text>
+    <text x="192" y="34" fill="#0B1426" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5" font-weight="700">12.4 ms  (1.41 MB)</text>
 
-    <text x="0" y="62" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="15.5">pi-blood 0.1.5</text>
-    <rect x="164" y="53" width="38" height="5" rx="2" fill="#94A3B8"/>
-    <text x="214" y="62" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">19.5 ms  (7.92 MB)</text>
+    <text x="0" y="62" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="15.5">pi-blood 0.1.12</text>
+    <rect x="164" y="53" width="24" height="5" rx="2" fill="#94A3B8"/>
+    <text x="200" y="62" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">18.4 ms  (7.89 MB)</text>
 
     <text x="0" y="88" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="15">pi-rust / pi 1.12</text>
-    <rect x="164" y="79" width="76" height="4" rx="2" fill="#CBD5E1"/>
-    <rect x="248" y="79" width="532" height="4" rx="2" fill="#E2E8F0"/>
-    <text x="794" y="88" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5">40.6 ms / 428 ms</text>
+    <rect x="164" y="79" width="56" height="4" rx="2" fill="#CBD5E1"/>
+    <rect x="228" y="79" width="552" height="4" rx="2" fill="#E2E8F0"/>
+    <text x="794" y="88" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5">43.9 ms / 486 ms</text>
   </g>
 
   <line x1="88" y1="296" x2="1192" y2="296" stroke="#0B1426" stroke-opacity="0.10" stroke-width="1"/>
@@ -49,21 +49,21 @@
   <!-- Row 2: Resume 2,000 messages -->
   <g transform="translate(88 326)">
     <text x="0" y="0" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2.2" font-weight="600">RESUME 2,000 MESSAGES</text>
-    <text x="1104" y="46" text-anchor="end" fill="#8A520C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="56" font-weight="700">3.7×</text>
-    <text x="1104" y="68" text-anchor="end" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">vs pi-blood · 31× vs pi 1.12</text>
+    <text x="1104" y="46" text-anchor="end" fill="#8A520C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="56" font-weight="700">2.7×</text>
+    <text x="1104" y="68" text-anchor="end" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">vs pi-blood · 22× vs pi 1.12</text>
 
     <text x="0" y="34" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="17" font-weight="700">pi-c (FTLC)</text>
-    <rect x="164" y="24" width="22" height="8" rx="2" fill="#0B1426"/>
-    <text x="198" y="34" fill="#0B1426" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5" font-weight="700">15.2 ms  (4.73 MB)</text>
+    <rect x="164" y="24" width="28" height="8" rx="2" fill="#0B1426"/>
+    <text x="204" y="34" fill="#0B1426" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5" font-weight="700">20.9 ms  (5.05 MB)</text>
 
-    <text x="0" y="62" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="15.5">pi-blood 0.1.5</text>
-    <rect x="164" y="53" width="80" height="5" rx="2" fill="#94A3B8"/>
-    <text x="256" y="62" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">55.5 ms  (29.2 MB)</text>
+    <text x="0" y="62" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="15.5">pi-blood 0.1.12</text>
+    <rect x="164" y="53" width="76" height="5" rx="2" fill="#94A3B8"/>
+    <text x="252" y="62" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">56.0 ms  (29.8 MB)</text>
 
     <text x="0" y="88" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="15">pi-rust / pi 1.12</text>
-    <rect x="164" y="79" width="114" height="4" rx="2" fill="#CBD5E1"/>
-    <rect x="286" y="79" width="494" height="4" rx="2" fill="#E2E8F0"/>
-    <text x="794" y="88" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5">79.6 ms / 478 ms</text>
+    <rect x="164" y="79" width="108" height="4" rx="2" fill="#CBD5E1"/>
+    <rect x="280" y="79" width="500" height="4" rx="2" fill="#E2E8F0"/>
+    <text x="794" y="88" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5">80.0 ms / 452 ms</text>
   </g>
 
   <line x1="88" y1="436" x2="1192" y2="436" stroke="#0B1426" stroke-opacity="0.10" stroke-width="1"/>
@@ -71,21 +71,21 @@
   <!-- Row 3: 10 reads & 10 edits -->
   <g transform="translate(88 466)">
     <text x="0" y="0" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2.2" font-weight="600">10 READS &amp; 10 EDITS  (20 TURNS, MULTI-EDIT)</text>
-    <text x="1104" y="46" text-anchor="end" fill="#8A520C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="56" font-weight="700">3.6×</text>
-    <text x="1104" y="68" text-anchor="end" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">vs pi-blood · 35× vs pi 1.12</text>
+    <text x="1104" y="46" text-anchor="end" fill="#8A520C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="56" font-weight="700">2.5×</text>
+    <text x="1104" y="68" text-anchor="end" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">vs pi-blood · 21× vs pi 1.12</text>
 
     <text x="0" y="34" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="17" font-weight="700">pi-c (FTLC)</text>
-    <rect x="164" y="24" width="22" height="8" rx="2" fill="#0B1426"/>
-    <text x="198" y="34" fill="#0B1426" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5" font-weight="700">18.2 ms  (1.58 MB)</text>
+    <rect x="164" y="24" width="30" height="8" rx="2" fill="#0B1426"/>
+    <text x="206" y="34" fill="#0B1426" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5" font-weight="700">25.0 ms  (1.72 MB)</text>
 
-    <text x="0" y="62" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="15.5">pi-blood 0.1.5</text>
-    <rect x="164" y="53" width="82" height="5" rx="2" fill="#94A3B8"/>
-    <text x="258" y="62" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">66.4 ms  (9.86 MB)</text>
+    <text x="0" y="62" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="15.5">pi-blood 0.1.12</text>
+    <rect x="164" y="53" width="75" height="5" rx="2" fill="#94A3B8"/>
+    <text x="251" y="62" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">62.8 ms  (9.77 MB)</text>
 
     <text x="0" y="88" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="15">pi-rust / pi 1.12</text>
-    <rect x="164" y="79" width="96" height="4" rx="2" fill="#CBD5E1"/>
-    <rect x="268" y="79" width="512" height="4" rx="2" fill="#E2E8F0"/>
-    <text x="794" y="88" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5">77.5 ms / 634 ms</text>
+    <rect x="164" y="79" width="108" height="4" rx="2" fill="#CBD5E1"/>
+    <rect x="280" y="79" width="500" height="4" rx="2" fill="#E2E8F0"/>
+    <text x="794" y="88" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5">91.3 ms / 518 ms</text>
   </g>
 
   <line x1="88" y1="576" x2="1192" y2="576" stroke="#0B1426" stroke-opacity="0.12" stroke-width="1"/>
@@ -94,22 +94,22 @@
   <g transform="translate(88 602)">
     <g>
       <text x="0" y="0" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="1.8">SINGLE BINARY (+QUICKJS)</text>
-      <text x="0" y="36" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="32" font-weight="700">1.9 MB</text>
-      <text x="122" y="34" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">vs 14–99 MB</text>
+      <text x="0" y="36" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="32" font-weight="700">2.4 MB</text>
+      <text x="122" y="34" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">vs 15–99 MB</text>
     </g>
     <g transform="translate(290 0)">
       <text x="0" y="0" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="1.8">50 SKILLS + GIT</text>
-      <text x="0" y="36" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="32" font-weight="700">8.9 ms</text>
-      <text x="116" y="34" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">vs 32.9 ms</text>
+      <text x="0" y="36" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="32" font-weight="700">14.2 ms</text>
+      <text x="130" y="34" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">vs 33.2 ms</text>
     </g>
     <g transform="translate(566 0)">
       <text x="0" y="0" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="1.8">HTTPS REQUEST</text>
-      <text x="0" y="36" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="32" font-weight="700">117 ms</text>
-      <text x="124" y="34" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">vs 140–579 ms</text>
+      <text x="0" y="36" fill="#0B1426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="32" font-weight="700">108 ms</text>
+      <text x="124" y="34" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">vs 90–1,314 ms</text>
     </g>
     <g transform="translate(866 0)">
       <text x="0" y="0" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="1.8">PEAK RAM (REPLY)</text>
-      <text x="0" y="36" fill="#8A520C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="32" font-weight="700">1.23 MB</text>
+      <text x="0" y="36" fill="#8A520C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="32" font-weight="700">1.41 MB</text>
     </g>
   </g>
 
