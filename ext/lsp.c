@@ -562,6 +562,7 @@ static LspServer *lsp_ensure_server(const char *ext, const char *root, char *err
     }
 
     if (pid == 0) {
+        if (setsid() < 0) (void)setpgid(0, 0);
         if (root && root[0] && chdir(root) != 0) _exit(126);
         dup2(in_p[0], STDIN_FILENO);
         dup2(out_p[1], STDOUT_FILENO);

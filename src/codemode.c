@@ -1467,7 +1467,7 @@ static JSValue js_ext_exec(JSContext *ctx, JSValueConst this_val, int argc, JSVa
         return JS_ThrowInternalError(ctx, "fork failed");
     }
     if (pid == 0) {
-        (void)setpgid(0, 0);
+        if (setsid() < 0) (void)setpgid(0, 0);
         if (run_cwd && run_cwd[0]) { if (chdir(run_cwd) != 0) _exit(127); }
         int dn = open("/dev/null", O_RDONLY);
         if (dn >= 0) { (void)dup2(dn, STDIN_FILENO); close(dn); }
@@ -1478,7 +1478,6 @@ static JSValue js_ext_exec(JSContext *ctx, JSValueConst this_val, int argc, JSVa
         fprintf(stderr, "execvp(%s) failed: %s\n", exec_argv[0], strerror(errno));
         _exit(127);
     }
-    (void)setpgid(pid, pid);
     close(out_p[1]); close(err_p[1]);
     (void)fcntl(out_p[0], F_SETFL, fcntl(out_p[0], F_GETFL, 0) | O_NONBLOCK);
     (void)fcntl(err_p[0], F_SETFL, fcntl(err_p[0], F_GETFL, 0) | O_NONBLOCK);

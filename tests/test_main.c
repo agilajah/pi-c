@@ -4420,6 +4420,19 @@ static void test_context_overflow_detection(void) {
                 "handles NULL safely");
 }
 
+static void test_bash_child_detached_session(void) {
+    bool is_err = false;
+    char *out = pi_tool_bash(".", "{\"command\":\"if [ -r /proc/self/stat ]; then awk '{print $6}' /proc/self/stat; else ps -o sid= -p $$; fi\"}", NULL, &is_err);
+    ASSERT_TRUE(!is_err && out != NULL, "detached session probe succeeds");
+    if (out) {
+        long child_sid = strtol(out, NULL, 10);
+        long parent_sid = (long)getsid(0);
+        ASSERT_TRUE(child_sid > 0 && child_sid != parent_sid,
+                    "bash tool child runs in detached session (setsid)");
+        free(out);
+    }
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4456,6 +4469,7 @@ int main(void) {
     test_retry_delay_ms();
     test_compaction_prune_and_sliding_tail();
     test_context_overflow_detection();
+    test_bash_child_detached_session();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

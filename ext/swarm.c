@@ -307,7 +307,7 @@ static int run_git_argv(const char *cwd, char *const argv[], StrBuf *out, int ti
         return -1;
     }
     if (pid == 0) {
-        (void)setpgid(0, 0);
+        if (setsid() < 0) (void)setpgid(0, 0);
         if (cwd && cwd[0]) {
             if (chdir(cwd) != 0) _exit(127);
         }
@@ -324,7 +324,6 @@ static int run_git_argv(const char *cwd, char *const argv[], StrBuf *out, int ti
         _exit(127);
     }
 
-    (void)setpgid(pid, pid);
     close(pfd[1]);
     int fl = fcntl(pfd[0], F_GETFL, 0);
     if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
@@ -401,7 +400,7 @@ static int run_shell_in_dir(const char *cwd, const char *cmd, StrBuf *out, int t
         return -1;
     }
     if (pid == 0) {
-        (void)setpgid(0, 0);
+        if (setsid() < 0) (void)setpgid(0, 0);
         if (cwd && cwd[0]) {
             if (chdir(cwd) != 0) _exit(127);
         }
@@ -419,7 +418,6 @@ static int run_shell_in_dir(const char *cwd, const char *cmd, StrBuf *out, int t
         _exit(127);
     }
 
-    (void)setpgid(pid, pid);
     close(pfd[1]);
     int fl = fcntl(pfd[0], F_GETFL, 0);
     if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
@@ -883,7 +881,7 @@ static bool launch_worker_process(SwarmWorker *w, const char *prompt_text, char 
     }
 
     if (pid == 0) {
-        (void)setpgid(0, 0);
+        if (setsid() < 0) (void)setpgid(0, 0);
         if (chdir(run_cwd) != 0) {
             fprintf(stderr, "swarm worker chdir failed: %s\n", run_cwd);
             _exit(127);
@@ -909,7 +907,6 @@ static bool launch_worker_process(SwarmWorker *w, const char *prompt_text, char 
         _exit(127);
     }
 
-    (void)setpgid(pid, pid);
     close(pfd[1]);
     int fl = fcntl(pfd[0], F_GETFL, 0);
     if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);

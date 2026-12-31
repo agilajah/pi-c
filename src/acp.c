@@ -703,6 +703,7 @@ bool pi_acp_connect(
     }
 
     if (pid == 0) {
+        if (setsid() < 0) (void)setpgid(0, 0);
         dup2(in_pipe[0], STDIN_FILENO);
         dup2(out_pipe[1], STDOUT_FILENO);
         dup2(err_pipe[1], STDERR_FILENO);

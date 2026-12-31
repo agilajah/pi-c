@@ -549,7 +549,7 @@ static bool spawn_bash_proc(const char *cwd, size_t job_idx, char *cmd, int time
         return false;
     }
     if (pid == 0) {
-        setpgid(0, 0);
+        if (setsid() < 0) (void)setpgid(0, 0);
         if (cwd && cwd[0]) { int cr = chdir(cwd); (void)cr; }
         dup2(fds[1], STDOUT_FILENO);
         dup2(fds[1], STDERR_FILENO);
@@ -564,7 +564,6 @@ static bool spawn_bash_proc(const char *cwd, size_t job_idx, char *cmd, int time
         _exit(127);
     }
 
-    (void)setpgid(pid, pid);
     close(fds[1]);
     fcntl(fds[0], F_SETFL, O_NONBLOCK);
     memset(p, 0, sizeof(*p));

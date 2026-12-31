@@ -268,6 +268,7 @@ static bool stdio_spawn(PiMcpServer *s) {
         return false;
     }
     if (pid == 0) {
+        if (setsid() < 0) (void)setpgid(0, 0);
         dup2(in_p[0], STDIN_FILENO);
         dup2(out_p[1], STDOUT_FILENO);
         close(in_p[0]); close(in_p[1]);

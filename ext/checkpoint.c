@@ -57,7 +57,7 @@ static int ckpt_run_git(
     }
 
     if (pid == 0) {
-        (void)setpgid(0, 0);
+        if (setsid() < 0) (void)setpgid(0, 0);
         if (cwd && cwd[0] && chdir(cwd) != 0) _exit(126);
         if (git_index_file && git_index_file[0]) setenv("GIT_INDEX_FILE", git_index_file, 1);
         int devnull = open("/dev/null", O_RDONLY);
@@ -73,7 +73,6 @@ static int ckpt_run_git(
         _exit(127);
     }
 
-    (void)setpgid(pid, pid);
     close(out_p[1]);
     close(err_p[1]);
     fcntl(out_p[0], F_SETFL, O_NONBLOCK);

@@ -609,7 +609,7 @@ static size_t run_squad_leads(
                 continue;
             }
             if (pid == 0) {
-                setpgid(0, 0);
+                if (setsid() < 0) (void)setpgid(0, 0);
                 close(fds[0]);
                 int devnull = open("/dev/null", O_RDWR);
                 if (devnull >= 0) {
@@ -644,7 +644,6 @@ static size_t run_squad_leads(
                 close(fds[1]);
                 _exit(0);
             }
-            (void)setpgid(pid, pid);
             close(fds[1]);
             fcntl(fds[0], F_SETFL, O_NONBLOCK);
             memset(&procs[active], 0, sizeof(procs[active]));
@@ -1007,7 +1006,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                             continue;
                         }
                         if (pid == 0) {
-                            setpgid(0, 0);
+                            if (setsid() < 0) (void)setpgid(0, 0);
                             close(fds[0]);
                             /* Detach stdio & parent daemon handles so child cannot corrupt RPC stdout or hold pipes open. */
                             int devnull = open("/dev/null", O_RDWR);
@@ -1065,7 +1064,6 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                             close(fds[1]);
                             _exit(0);
                         }
-                        (void)setpgid(pid, pid);
                         close(fds[1]);
                         fcntl(fds[0], F_SETFL, O_NONBLOCK);
                         memset(&procs[active], 0, sizeof(procs[active]));

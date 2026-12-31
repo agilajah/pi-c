@@ -103,7 +103,16 @@ typedef struct KeyEvent {
 static bool tui_is_foreground_tty(void) {
     pid_t fg = tcgetpgrp(STDIN_FILENO);
     if (fg < 0) return true; /* non-job-control PTY (e.g. test harnesses) */
-    return fg == getpgrp();
+    pid_t me = getpgrp();
+    if (fg == me) return true;
+    /* Reclaim controlling TTY if foreground PGID died (e.g. orphaned subprocess). */
+    if (fg > 0 && kill(-fg, 0) != 0 && errno == ESRCH) {
+        void (*old_ttou)(int) = signal(SIGTTOU, SIG_IGN);
+        int rc = tcsetpgrp(STDIN_FILENO, me);
+        signal(SIGTTOU, old_ttou);
+        if (rc == 0) return true;
+    }
+    return false;
 }
 
 static bool read_byte_timeout(unsigned char *out, int timeout_ms) {
@@ -1609,7 +1618,6 @@ static int modal_height(const TuiState *ts) {
 
 /* ---------- Full Frame Render ---------- */
 static void render_frame(TuiState *ts) {
-    (void)pi_theme_check_reload();
     if (g_resized) {
         g_resized = 0;
         pi_screen_refresh_size(&ts->sc);
@@ -1775,7 +1783,7 @@ static void render_frame(TuiState *ts) {
         if (elapsed < 0) elapsed = 0;
         const char *phase = ts->ag->js_ext.ui_working_msg[0] ? ts->ag->js_ext.ui_working_msg
                           : (ts->busy_phase ? ts->busy_phase : "Working");
-        char label[224];
+        char label[320];
         char below_buf[48];
         below_buf[0] = '\0';
         if (ts->scroll.from_bottom > 0) {
@@ -2269,6 +2277,7 @@ static void tui_poll_tick(void *ud) {
         }
     }
 
+    if (pi_theme_check_reload()) need_redraw = true;
     if (need_redraw || g_resized) render_frame(ts);
 }
 
@@ -3458,18 +3467,44 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
         dispatch_and_drain(&ts, initial_prompt);
     }
 
+    bool dirty = true;
+    bool was_fg = true;
+    bool toast_was_active = false;
     while (!ts.quit) {
         if (g_suspend_req || g_resumed) {
             tui_handle_suspend_resume(&ts);
+            dirty = true;
         }
-        update_autocomplete(&ts);
-        render_frame(&ts);
-        KeyEvent ev = poll_key(100);
-        if (ev.kind == KEY_NONE) {
-            if (g_suspend_req || g_resumed) tui_handle_suspend_resume(&ts);
-            if (g_resized) render_frame(&ts);
+        bool is_fg = tui_is_foreground_tty();
+        if (!is_fg) {
+            struct pollfd pf = { .fd = -1, .events = 0, .revents = 0 };
+            (void)poll(&pf, 0, 100);
+            was_fg = false;
             continue;
         }
+        if (!was_fg) {
+            was_fg = true;
+            dirty = true;
+        }
+        bool toast_now = (pi_now_ms() < ts.toast_until_ms && ts.toast[0]);
+        if (toast_was_active && !toast_now) dirty = true;
+        if (g_resized || pi_theme_check_reload()) dirty = true;
+        if (dirty) {
+            update_autocomplete(&ts);
+            render_frame(&ts);
+            dirty = false;
+            toast_was_active = (pi_now_ms() < ts.toast_until_ms && ts.toast[0]);
+        }
+        KeyEvent ev = poll_key(100);
+        if (ev.kind == KEY_NONE) {
+            if (g_suspend_req || g_resumed) {
+                tui_handle_suspend_resume(&ts);
+                dirty = true;
+            }
+            if (g_resized) dirty = true;
+            continue;
+        }
+        dirty = true;
         if (ev.kind == KEY_CTRL_CHAR && ev.ch == 'z') {
             g_suspend_req = 1;
             tui_handle_suspend_resume(&ts);

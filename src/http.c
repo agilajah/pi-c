@@ -1143,7 +1143,7 @@ static const char *ensure_http_pool_sock(void) {
     pid_t pid = fork();
     if (pid < 0) return NULL;
     if (pid == 0) {
-        (void)setpgid(0, 0);
+        if (setsid() < 0) (void)setpgid(0, 0);
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
@@ -1164,7 +1164,6 @@ static const char *ensure_http_pool_sock(void) {
         execv(bin, argv);
         _exit(127);
     }
-    (void)setpgid(pid, pid);
 
     bool ready = false;
     for (int i = 0; i < 50; i++) {
@@ -1874,6 +1873,7 @@ static bool run_curl_request(
     }
 
     if (pid == 0) {
+        if (setsid() < 0) (void)setpgid(0, 0);
         dup2(in_pipe[0], STDIN_FILENO);
         dup2(out_pipe[1], STDOUT_FILENO);
         dup2(err_pipe[1], STDERR_FILENO);
