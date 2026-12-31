@@ -99,10 +99,24 @@ typedef struct KeyEvent {
     unsigned char ch;
 } KeyEvent;
 
+static bool tui_is_foreground_tty(void) {
+    pid_t fg = tcgetpgrp(STDIN_FILENO);
+    if (fg < 0) return true; /* non-job-control PTY (e.g. test harnesses) */
+    return fg == getpgrp();
+}
+
 static bool read_byte_timeout(unsigned char *out, int timeout_ms) {
+    if (!tui_is_foreground_tty()) {
+        if (timeout_ms > 0) {
+            struct pollfd pf = { .fd = -1, .events = 0, .revents = 0 };
+            (void)poll(&pf, 0, timeout_ms > 50 ? 50 : timeout_ms);
+        }
+        return false;
+    }
     struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
     int pr = poll(&pfd, 1, timeout_ms);
     if (pr <= 0) return false;
+    if (!tui_is_foreground_tty()) return false;
     return read(STDIN_FILENO, out, 1) == 1;
 }
 
@@ -370,7 +384,44 @@ typedef struct TuiState {
 } TuiState;
 
 static volatile sig_atomic_t g_resized = 0;
+static volatile sig_atomic_t g_suspend_req = 0;
+static volatile sig_atomic_t g_resumed = 0;
 static void on_winch(int s) { (void)s; g_resized = 1; }
+static void on_tstp(int s) { (void)s; g_suspend_req = 1; }
+static void on_cont(int s) { (void)s; g_resumed = 1; }
+
+static void render_frame(TuiState *ts);
+
+static void tui_handle_suspend_resume(TuiState *ts) {
+    if (!ts) return;
+    if (g_suspend_req) {
+        g_suspend_req = 0;
+        pi_screen_suspend(&ts->sc);
+        struct sigaction sa_dfl;
+        memset(&sa_dfl, 0, sizeof(sa_dfl));
+        sa_dfl.sa_handler = SIG_DFL;
+        sigaction(SIGTSTP, &sa_dfl, NULL);
+        raise(SIGTSTP);
+        /* Execution resumes here after SIGCONT (e.g. `fg`). */
+        struct sigaction sa_tstp;
+        memset(&sa_tstp, 0, sizeof(sa_tstp));
+        sa_tstp.sa_handler = on_tstp;
+        sigaction(SIGTSTP, &sa_tstp, NULL);
+        g_resumed = 0;
+        g_resized = 1;
+        (void)pi_screen_resume(&ts->sc);
+        render_frame(ts);
+        return;
+    }
+    if (g_resumed) {
+        g_resumed = 0;
+        g_resized = 1;
+        if (!ts->sc.raw_active || !ts->sc.alt_active) {
+            (void)pi_screen_resume(&ts->sc);
+        }
+        render_frame(ts);
+    }
+}
 
 static TuiState *g_tui = NULL;
 
@@ -1779,8 +1830,11 @@ static void render_frame(TuiState *ts) {
     StrBuf left2; sb_init(&left2);
     const PiUsage *u = &ts->ag->session.total_usage;
     int ctx_k = ts->ag->model ? ts->ag->model->context_window / 1000 : 128;
+    int64_t ctx_used = ts->ag->last_turn_ctx_tokens > 0
+        ? ts->ag->last_turn_ctx_tokens
+        : (u->input_tokens + u->output_tokens);
     double pct = (ts->ag->model && ts->ag->model->context_window > 0)
-        ? 100.0 * (double)(u->input_tokens + u->output_tokens) / (double)ts->ag->model->context_window : 0.0;
+        ? 100.0 * (double)ctx_used / (double)ts->ag->model->context_window : 0.0;
     sb_printf(&left2, "%s↑%lld ↓%lld",
         PI_FG_DIM, (long long)u->input_tokens, (long long)u->output_tokens);
     if (u->cache_read_tokens > 0) sb_printf(&left2, " R%lld", (long long)u->cache_read_tokens);
@@ -1824,6 +1878,9 @@ static void render_frame(TuiState *ts) {
 static void tui_poll_tick(void *ud) {
     TuiState *ts = (TuiState *)ud;
     if (!ts) return;
+    if (g_suspend_req || g_resumed) {
+        tui_handle_suspend_resume(ts);
+    }
     int64_t now = pi_now_ms();
     bool need_redraw = false;
 
@@ -1840,6 +1897,10 @@ static void tui_poll_tick(void *ud) {
         if (ev.kind == KEY_ESC || ev.kind == KEY_CTRL_C) {
             ts->ag->abort_flag = 1;
             set_toast(ts, "Interrupting...");
+            need_redraw = true;
+        } else if (ev.kind == KEY_CTRL_CHAR && ev.ch == 'z') {
+            g_suspend_req = 1;
+            tui_handle_suspend_resume(ts);
             need_redraw = true;
         } else if (ev.kind == KEY_CTRL_O) {
             ts->settings.expand_tools = !ts->settings.expand_tools;
@@ -2977,6 +3038,14 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_winch;
     sigaction(SIGWINCH, &sa, NULL);
+    struct sigaction sa_tstp;
+    memset(&sa_tstp, 0, sizeof(sa_tstp));
+    sa_tstp.sa_handler = on_tstp;
+    sigaction(SIGTSTP, &sa_tstp, NULL);
+    struct sigaction sa_cont;
+    memset(&sa_cont, 0, sizeof(sa_cont));
+    sa_cont.sa_handler = on_cont;
+    sigaction(SIGCONT, &sa_cont, NULL);
 
     g_tui = &ts;
     void (*old_notify)(const char *, const char *, void *) = ag->ext.ctx.notify;
@@ -2996,11 +3065,20 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
     }
 
     while (!ts.quit) {
+        if (g_suspend_req || g_resumed) {
+            tui_handle_suspend_resume(&ts);
+        }
         update_autocomplete(&ts);
         render_frame(&ts);
         KeyEvent ev = poll_key(100);
         if (ev.kind == KEY_NONE) {
+            if (g_suspend_req || g_resumed) tui_handle_suspend_resume(&ts);
             if (g_resized) render_frame(&ts);
+            continue;
+        }
+        if (ev.kind == KEY_CTRL_CHAR && ev.ch == 'z') {
+            g_suspend_req = 1;
+            tui_handle_suspend_resume(&ts);
             continue;
         }
 
@@ -3223,6 +3301,8 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
     }
 
     pi_set_poll_tick(NULL, NULL);
+    signal(SIGTSTP, SIG_DFL);
+    signal(SIGCONT, SIG_DFL);
     ag->ext.ctx.notify = old_notify;
     ag->ext.ctx.confirm = old_confirm;
     g_tui = NULL;

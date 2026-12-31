@@ -128,6 +128,7 @@ const PiModelInfo *pi_resolve_model(
 char *pi_get_api_key(const char *provider, const char *override_key);
 char *pi_get_base_url(const PiModelInfo *model);
 void pi_provider_build_endpoint(const PiModelInfo *model, const char *base_url, StrBuf *url_out);
+double pi_calculate_usage_cost(const PiModelInfo *model, const PiUsage *u);
 bool pi_bedrock_parse_response(const char *json_str, const PiModelInfo *model, PiMessage *assistant_out, PiUsage *usage_out, char **stop_reason_out, StrBuf *err_buf);
 
 /* Pure request builders & SSE stream decoders (exposed for unit tests) */

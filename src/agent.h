@@ -69,6 +69,7 @@ typedef struct PiAgent {
     bool no_mcp;
     int64_t last_turn_ttft_ms;
     int64_t last_turn_elapsed_ms;
+    int64_t last_turn_ctx_tokens;
     size_t last_turn_think_chars;
     double last_turn_tok_per_sec;
     bool hit_max_turns;

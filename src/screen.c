@@ -1,6 +1,7 @@
 #include "screen.h"
 #include "settings.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,11 @@
 
 static struct termios g_saved_tio;
 static bool g_have_saved_tio = false;
+static pid_t g_screen_owner_pid = -1;
+static bool g_screen_alt_active = false;
+static bool g_screen_raw_active = false;
+static bool g_screen_atexit_registered = false;
+static size_t g_prev_flush_lines = 0;
 
 static void write_all(const char *s, size_t len) {
     size_t off = 0;
@@ -17,6 +23,26 @@ static void write_all(const char *s, size_t len) {
         ssize_t n = write(STDOUT_FILENO, s + off, len - off);
         if (n <= 0) break;
         off += (size_t)n;
+    }
+}
+
+static void screen_restore_tty(void) {
+    if (g_screen_alt_active) {
+        const char *seq = "\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l";
+        write_all(seq, strlen(seq));
+        g_screen_alt_active = false;
+    }
+    if (g_screen_raw_active && g_have_saved_tio) {
+        void (*old_ttou)(int) = signal(SIGTTOU, SIG_IGN);
+        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_saved_tio);
+        signal(SIGTTOU, old_ttou);
+        g_screen_raw_active = false;
+    }
+}
+
+static void screen_atexit_restore(void) {
+    if (g_screen_owner_pid == getpid()) {
+        screen_restore_tty();
     }
 }
 
@@ -38,6 +64,11 @@ bool pi_screen_enter(PiScreen *sc) {
 
     if (tcgetattr(STDIN_FILENO, &g_saved_tio) != 0) return false;
     g_have_saved_tio = true;
+    g_screen_owner_pid = getpid();
+    if (!g_screen_atexit_registered) {
+        g_screen_atexit_registered = true;
+        atexit(screen_atexit_restore);
+    }
 
     struct termios raw = g_saved_tio;
     raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
@@ -47,11 +78,57 @@ bool pi_screen_enter(PiScreen *sc) {
     raw.c_cc[VTIME] = 0;
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return false;
     sc->raw_active = true;
+    g_screen_raw_active = true;
 
     /* Alternate screen + bracketed paste + SGR mouse wheel + hide cursor during draw */
     const char *seq = "\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?25l\x1b[2J\x1b[H";
     write_all(seq, strlen(seq));
     sc->alt_active = true;
+    g_screen_alt_active = true;
+    g_prev_flush_lines = 0;
+    return true;
+}
+
+void pi_screen_suspend(PiScreen *sc) {
+    if (!sc) return;
+    if (sc->alt_active || g_screen_alt_active) {
+        const char *seq = "\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l";
+        write_all(seq, strlen(seq));
+        sc->alt_active = false;
+        g_screen_alt_active = false;
+    }
+    if ((sc->raw_active || g_screen_raw_active) && g_have_saved_tio) {
+        void (*old_ttou)(int) = signal(SIGTTOU, SIG_IGN);
+        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_saved_tio);
+        signal(SIGTTOU, old_ttou);
+        sc->raw_active = false;
+        g_screen_raw_active = false;
+    }
+}
+
+bool pi_screen_resume(PiScreen *sc) {
+    if (!sc || !g_have_saved_tio) return false;
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return false;
+
+    struct termios raw = g_saved_tio;
+    raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_iflag &= (tcflag_t)~(IXON | ICRNL | BRKINT | INPCK | ISTRIP);
+    raw.c_oflag &= (tcflag_t)~(OPOST);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    void (*old_ttou)(int) = signal(SIGTTOU, SIG_IGN);
+    int tr = tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    signal(SIGTTOU, old_ttou);
+    if (tr != 0) return false;
+    sc->raw_active = true;
+    g_screen_raw_active = true;
+
+    const char *seq = "\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?25l\x1b[2J\x1b[H";
+    write_all(seq, strlen(seq));
+    sc->alt_active = true;
+    g_screen_alt_active = true;
+    pi_screen_refresh_size(sc);
+    g_prev_flush_lines = 0;
     return true;
 }
 
@@ -63,14 +140,18 @@ void pi_screen_leave(PiScreen *sc) {
     sc->line_count = 0;
     sc->line_cap = 0;
 
-    if (sc->alt_active) {
+    if (sc->alt_active || g_screen_alt_active) {
         const char *seq = "\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l";
         write_all(seq, strlen(seq));
         sc->alt_active = false;
+        g_screen_alt_active = false;
     }
-    if (sc->raw_active && g_have_saved_tio) {
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_saved_tio);
+    if ((sc->raw_active || g_screen_raw_active) && g_have_saved_tio) {
+        void (*old_ttou)(int) = signal(SIGTTOU, SIG_IGN);
+        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_saved_tio);
+        signal(SIGTTOU, old_ttou);
         sc->raw_active = false;
+        g_screen_raw_active = false;
     }
 }
 
@@ -89,8 +170,6 @@ void pi_screen_push_line(PiScreen *sc, const char *line) {
     }
     sc->lines[sc->line_count++] = pi_strdup(line ? line : "");
 }
-
-static size_t g_prev_flush_lines = 0;
 
 void pi_screen_flush(const PiScreen *sc, int cursor_row, int cursor_col, bool show_cursor) {
     StrBuf frame;

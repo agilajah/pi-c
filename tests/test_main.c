@@ -4211,6 +4211,43 @@ static void test_tui_sticky_scroll(void) {
     ASSERT_TRUE(st.pinned && st.top_line == 50, "re-pin at line 50");
     ASSERT_TRUE(pi_scroll_resolve(&st, 40, 30) == 10, "shrink clamps to new max_scroll");
     ASSERT_TRUE(!st.pinned && st.from_bottom == 0, "shrink below pinned line unpins cleanly");
+
+    /* Non-tty pi_screen_suspend / pi_screen_resume are safe no-ops */
+    PiScreen sc;
+    memset(&sc, 0, sizeof(sc));
+    pi_screen_suspend(&sc);
+    ASSERT_TRUE(!pi_screen_resume(&sc), "pi_screen_resume without saved termios returns false safely");
+    pi_screen_leave(&sc);
+}
+
+static void test_usage_cost_calculation(void) {
+    /* 1) OpenAI Responses gpt-6.3-astra: 90% discount on cached input tokens */
+    PiModelInfo oa = { "openai", "gpt-6.3-astra", NULL, PI_WIRE_OPENAI_RESPONSES, 1050000, 128000, true, 8.0, 40.0, "https://api.openai.com/v1" };
+    PiUsage u_oa = { 14989, 220, 8427, 0, 0.0 };
+    double c_oa = pi_calculate_usage_cost(&oa, &u_oa);
+    /* (14989-8427)*8 + 8427*0.8 + 220*40 = 52496 + 6741.6 + 8800 = 68037.6 / 1e6 = 0.0680376 */
+    ASSERT_TRUE(c_oa > 0.0679 && c_oa < 0.0682, "openai responses cost applies 90% cache-read discount (~$0.068, not $0.129)");
+
+    /* 2) Anthropic claude-sonnet-5-6: input excludes cache; read=0.1x, write=1.25x */
+    PiModelInfo an = { "anthropic", "claude-sonnet-5-6", NULL, PI_WIRE_ANTHROPIC, 1000000, 128000, true, 2.0, 10.0, "https://api.anthropic.com" };
+    PiUsage u_an = { 1000, 500, 100000, 10000, 0.0 };
+    double c_an = pi_calculate_usage_cost(&an, &u_an);
+    /* 1000*2 + 100000*0.2 + 10000*2.5 + 500*10 = 2000 + 20000 + 25000 + 5000 = 52000 / 1e6 = 0.052 */
+    ASSERT_TRUE(c_an > 0.0519 && c_an < 0.0521, "anthropic cost bills cache_read (0.1x) and cache_write (1.25x)");
+
+    /* 3) Google Gemini usageMetadata: cachedContentTokenCount + thoughtsTokenCount */
+    PiModelInfo gm = { "google", "gemini-2.5-flash", NULL, PI_WIRE_GOOGLE, 1048576, 65536, true, 1.0, 5.0, "https://generativelanguage.googleapis.com" };
+    PiStreamAccumulator acc;
+    pi_stream_acc_init(&acc, PI_WIRE_GOOGLE, NULL);
+    pi_stream_acc_feed_sse(&acc, NULL,
+        "{\"usageMetadata\":{\"promptTokenCount\":10000,\"cachedContentTokenCount\":8000,\"candidatesTokenCount\":100,\"thoughtsTokenCount\":400}}");
+    pi_stream_acc_finalize(&acc, &gm);
+    ASSERT_TRUE(acc.usage.cache_read_tokens == 8000, "google usage parses cachedContentTokenCount");
+    ASSERT_TRUE(acc.usage.output_tokens == 500, "google usage adds thoughtsTokenCount to output_tokens");
+    /* (10000-8000)*1 + 8000*0.1 + 500*5 = 2000 + 800 + 2500 = 5300 / 1e6 = 0.0053 */
+    ASSERT_TRUE(acc.usage.cost_usd > 0.00529 && acc.usage.cost_usd < 0.00531,
+                "google cost applies 90% cache discount and bills thought tokens");
+    pi_stream_acc_free(&acc);
 }
 
 int main(void) {
@@ -4245,6 +4282,7 @@ int main(void) {
     test_openai_responses_routing();
     test_checkpoint_fast_and_model_prompt();
     test_tui_sticky_scroll();
+    test_usage_cost_calculation();
     test_retry_delay_ms();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);

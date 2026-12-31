@@ -1727,6 +1727,39 @@ static void build_bedrock_request(
     sb_putc(out, '}');
 }
 
+double pi_calculate_usage_cost(const PiModelInfo *model, const PiUsage *u) {
+    if (!model || !u) return 0.0;
+    double in_rate = model->input_cost_per_m;
+    double out_rate = model->output_cost_per_m;
+    if (model->wire == PI_WIRE_ANTHROPIC) {
+        /* Anthropic input_tokens excludes cached tokens; read = 0.1x, write = 1.25x. */
+        double cache_read_rate = in_rate * 0.10;
+        double cache_write_rate = in_rate * 1.25;
+        return ((double)u->input_tokens * in_rate +
+                (double)u->cache_read_tokens * cache_read_rate +
+                (double)u->cache_write_tokens * cache_write_rate +
+                (double)u->output_tokens * out_rate) / 1000000.0;
+    }
+    /* OpenAI / Responses / Google / Bedrock: input_tokens includes cache_read_tokens. */
+    int64_t cached = u->cache_read_tokens;
+    if (cached < 0) cached = 0;
+    if (cached > u->input_tokens) cached = u->input_tokens;
+    int64_t uncached_in = u->input_tokens - cached;
+    double cache_mult = 0.50;
+    if (model->wire == PI_WIRE_OPENAI_RESPONSES ||
+        model->wire == PI_WIRE_GOOGLE ||
+        (model->provider && strcmp(model->provider, "deepseek") == 0) ||
+        (model->provider && strcmp(model->provider, "openai") == 0 && is_openai_responses_model(model->id))) {
+        cache_mult = 0.10;
+    } else if (model->provider && strcmp(model->provider, "openai") == 0 &&
+               model->id && starts_with_ci_local(model->id, "gpt-4.1")) {
+        cache_mult = 0.25;
+    }
+    return ((double)uncached_in * in_rate +
+            (double)cached * (in_rate * cache_mult) +
+            (double)u->output_tokens * out_rate) / 1000000.0;
+}
+
 bool pi_bedrock_parse_response(
     const char *json_str,
     const PiModelInfo *model,
@@ -1769,9 +1802,7 @@ bool pi_bedrock_parse_response(
         usage_out->input_tokens = (int64_t)json_get_num(usage, "inputTokens", 0);
         usage_out->output_tokens = (int64_t)json_get_num(usage, "outputTokens", 0);
         if (model) {
-            usage_out->cost_usd =
-                ((double)usage_out->input_tokens * model->input_cost_per_m +
-                 (double)usage_out->output_tokens * model->output_cost_per_m) / 1000000.0;
+            usage_out->cost_usd = pi_calculate_usage_cost(model, usage_out);
         }
     }
     if (stop_reason_out) {
@@ -2176,7 +2207,15 @@ static void feed_google_sse(PiStreamAccumulator *acc, const char *data) {
     JsonVal *um = json_obj_get(root, "usageMetadata");
     if (um) {
         acc->usage.input_tokens = (int64_t)json_get_num(um, "promptTokenCount", (double)acc->usage.input_tokens);
-        acc->usage.output_tokens = (int64_t)json_get_num(um, "candidatesTokenCount", (double)acc->usage.output_tokens);
+        int64_t cands_tok = (int64_t)json_get_num(um, "candidatesTokenCount", 0);
+        int64_t thoughts_tok = (int64_t)json_get_num(um, "thoughtsTokenCount", 0);
+        if (cands_tok > 0 || thoughts_tok > 0) {
+            acc->usage.output_tokens = cands_tok + thoughts_tok;
+        }
+        int64_t cached_tok = (int64_t)json_get_num(um, "cachedContentTokenCount", -1);
+        if (cached_tok >= 0) {
+            acc->usage.cache_read_tokens = cached_tok;
+        }
     }
 
     JsonVal *cands = json_obj_get(root, "candidates");
@@ -2357,9 +2396,7 @@ void pi_stream_acc_finalize(PiStreamAccumulator *acc, const PiModelInfo *model) 
         }
     }
     if (model) {
-        acc->usage.cost_usd =
-            ((double)acc->usage.input_tokens * model->input_cost_per_m +
-             (double)acc->usage.output_tokens * model->output_cost_per_m) / 1000000.0;
+        acc->usage.cost_usd = pi_calculate_usage_cost(model, &acc->usage);
     }
     if (!acc->done_called && acc->cbs.on_done) {
         acc->done_called = true;

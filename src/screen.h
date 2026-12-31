@@ -35,6 +35,8 @@ typedef struct PiScreen {
 
 bool pi_screen_enter(PiScreen *sc);
 void pi_screen_leave(PiScreen *sc);
+void pi_screen_suspend(PiScreen *sc);
+bool pi_screen_resume(PiScreen *sc);
 void pi_screen_refresh_size(PiScreen *sc);
 
 /* Frame builder: push styled rows, then flush atomically with sync output */

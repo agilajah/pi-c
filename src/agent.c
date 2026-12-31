@@ -829,6 +829,14 @@ static void bridge_done(const PiUsage *usage, const char *stop_reason, void *ud)
         b->ag->last_turn_elapsed_ms = elapsed;
         b->ag->last_turn_ttft_ms = ttft;
         b->ag->last_turn_think_chars = b->think_chars;
+        if (usage) {
+            if (b->ag->model && b->ag->model->wire == PI_WIRE_ANTHROPIC) {
+                b->ag->last_turn_ctx_tokens = usage->input_tokens + usage->cache_read_tokens +
+                                              usage->cache_write_tokens + usage->output_tokens;
+            } else {
+                b->ag->last_turn_ctx_tokens = usage->input_tokens + usage->output_tokens;
+            }
+        }
         if (usage && usage->output_tokens >= 16 && decode_ms >= 15) {
             b->ag->last_turn_decode_burst = false;
             b->ag->last_turn_tok_per_sec = (double)usage->output_tokens * 1000.0 / (double)decode_ms;
