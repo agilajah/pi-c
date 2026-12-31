@@ -58,7 +58,7 @@
     <text x="292" y="304" fill="#FDE68A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="142" font-weight="700">.</text>
 
     <text x="0" y="378" fill="#E2EEFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="29" font-weight="400">Faster than light. Compiled in C23 with FTLC.</text>
-    <text x="0" y="422" fill="#93C5FD" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18.5">12.4 ms reply  ·  1.41 MB RAM  ·  2.4 MB binary  ·  1,606 models</text>
+    <text x="0" y="422" fill="#93C5FD" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18.5">9.5 ms reply  ·  1.41 MB RAM  ·  2.4 MB binary  ·  1,606 models</text>
 
     <text x="0" y="534" fill="#FDE68A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="500">github.com/agilajah/pi-c</text>
   </g>
