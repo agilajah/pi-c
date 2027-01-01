@@ -23,7 +23,7 @@ done
     echo ""
     echo "#ifdef PI_EXT_CALLS"
     for s in "${SLUGS[@]+"${SLUGS[@]}"}"; do
-        echo "if (rt->ext_count < 64) {"
+        echo "if (rt->ext_count < 64 && pi_ext_should_load(\"${s}\")) {"
         echo "    api.current_ext_idx = (int)rt->ext_count;"
         echo "    snprintf(rt->exts[rt->ext_count].name, sizeof(rt->exts[rt->ext_count].name), \"${s}\");"
         echo "    rt->ext_count++;"

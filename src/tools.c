@@ -734,6 +734,7 @@ typedef struct PiBgJob {
     int exit_code;
     bool restored;
     bool detached_on_timeout;
+    bool emit_events;
 } PiBgJob;
 
 static PiBgJob g_bg_jobs[PI_MAX_BG_JOBS];
@@ -806,7 +807,7 @@ static void bg_refresh_job(PiBgJob *j) {
         int ec = -1;
         if (bg_read_exit_sidecar(j->log_path, &ec)) j->exit_code = ec;
         else j->exit_code = pi_file_exists(j->log_path) ? 0 : -1;
-        bg_emit_event(j->exit_code == 0 ? "job.completed" : "job.failed", j);
+        if (j->emit_events) bg_emit_event(j->exit_code == 0 ? "job.completed" : "job.failed", j);
         return;
     }
     int st = 0;
@@ -815,14 +816,14 @@ static void bg_refresh_job(PiBgJob *j) {
         j->running = false;
         j->finished_ms = pi_now_ms();
         j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-        bg_emit_event(j->exit_code == 0 ? "job.completed" : "job.failed", j);
+        if (j->emit_events) bg_emit_event(j->exit_code == 0 ? "job.completed" : "job.failed", j);
     } else if (wr < 0 && errno == ECHILD) {
         j->running = false;
         j->finished_ms = pi_now_ms();
         int ec = -1;
         if (bg_read_exit_sidecar(j->log_path, &ec)) j->exit_code = ec;
         else j->exit_code = -1;
-        bg_emit_event(j->exit_code == 0 ? "job.completed" : "job.failed", j);
+        if (j->emit_events) bg_emit_event(j->exit_code == 0 ? "job.completed" : "job.failed", j);
     }
 }
 
@@ -1009,7 +1010,8 @@ static int bg_spawn_job_internal(
     j->started_ms = pi_now_ms();
     j->running = true;
     j->detached_on_timeout = detached_on_timeout;
-    bg_emit_event("job.started", j);
+    j->emit_events = !detached_on_timeout;
+    if (j->emit_events) bg_emit_event("job.started", j);
     return slot;
 }
 
@@ -1160,10 +1162,10 @@ char *pi_tool_bash_kill(const char *args_json, bool *is_error) {
             j->running = false;
             j->finished_ms = pi_now_ms();
             j->exit_code = -15;
-            bg_emit_event("job.cancelled", j);
+            if (j->emit_events) bg_emit_event("job.cancelled", j);
         } else {
             j->exit_code = -15;
-            bg_emit_event("job.cancelled", j);
+            if (j->emit_events) bg_emit_event("job.cancelled", j);
         }
         {
             StrBuf mb; sb_init(&mb);
@@ -1331,6 +1333,8 @@ char *pi_tool_bash_ex(const char *cwd, const char *args_json, const char *offloa
             return txt;
         }
         /* Still running after timeout_ms: detach without killing */
+        j->emit_events = true;
+        bg_emit_event("job.started", j);
         if (is_error) *is_error = false;
         char *tail = read_file_tail_lines(j->log_path, 40);
         StrBuf out; sb_init(&out);
@@ -1710,7 +1714,7 @@ static const PiToolDef kBuiltinTools[] = {
     {
         "subagent",
         "Delegate a task (or parallel 'tasks' array) to isolated child agent(s) with fresh context.",
-        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"provider\":{\"type\":\"string\",\"description\":\"Optional provider override (e.g. fireworks-ai)\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override (provider/model or alias, e.g. fireworks/fw-deepseek-ultrafast, nexus)\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level (off|minimal|low|medium|high|xhigh; defaults to off for ultrafast models)\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional tool scope: readonly (read,grep,find,ls), all, or comma list (default: core 7 tools; tasks with write_paths default to read,edit,write,grep,find,ls)\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Optional per-task list of paths this worker may write (enforced via PI_WRITE_SCOPE). Must be disjoint across tasks in a batch; defaults tools to read,edit,write,grep,find,ls (no bash)\",\"items\":{\"type\":\"string\"}},\"concurrency\":{\"type\":\"integer\",\"description\":\"Max concurrent workers (1..128, default 8 or PI_SUBAGENT_CONCURRENCY; auto-throttles on 429)\"},\"topology\":{\"type\":\"string\",\"description\":\"Batch topology: flat (default; every task runs independently) or map_reduce (run the tasks as map workers, then fold their outputs into one final answer with reduce_prompt)\"},\"squad_size\":{\"type\":\"integer\",\"description\":\"Size of the worker squad for map_reduce (2..64, default 16)\"},\"reduce_prompt\":{\"type\":\"string\",\"description\":\"Instruction for the map_reduce reducer that folds worker outputs into the final answer (default: a concise synthesis)\"},\"reduce_model\":{\"type\":\"string\",\"description\":\"Optional model override for the reducer (provider/model or alias); defaults to the batch model\"},\"reduce_provider\":{\"type\":\"string\",\"description\":\"Optional provider override for the reducer (e.g. fireworks-ai); defaults to the batch provider\"},\"max_output_chars\":{\"type\":\"integer\",\"description\":\"Per-worker inline output cap (default: auto-scaled 65536/n clamped 512..4096 when >8 tasks; full output is spilled to a private /tmp dir)\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 512 subagents via adaptive sliding pool\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"thinking\":{\"type\":\"string\"},\"tools\":{\"type\":\"string\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Paths this task may write; must not overlap other tasks' write_paths\",\"items\":{\"type\":\"string\"}},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
+        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"provider\":{\"type\":\"string\",\"description\":\"Optional provider override (e.g. fireworks-ai)\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override (provider/model or alias, e.g. fireworks/fw-deepseek-ultrafast, nexus)\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level (off|minimal|low|medium|high|xhigh; defaults to off for ultrafast models)\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional tool scope: readonly (read,grep,find,ls), all, or comma list (default: core 7 tools; tasks with write_paths default to read,edit,write,grep,find,ls)\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Optional per-task list of paths this worker may write (enforced via PI_WRITE_SCOPE). Must be disjoint across tasks in a batch; defaults tools to read,edit,write,grep,find,ls (no bash)\",\"items\":{\"type\":\"string\"}},\"preload_files\":{\"type\":\"array\",\"description\":\"Optional files/line ranges pre-injected before turn 1 (string path or {path,offset,limit})\",\"items\":{}},\"context_symbols\":{\"type\":\"array\",\"description\":\"Optional symbol names resolved via LSP/local index and pre-injected before turn 1\",\"items\":{\"type\":\"string\"}},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Optional total worker timeout in ms (reserves grace window for wrap-up and writes salvage report)\"},\"concurrency\":{\"type\":\"integer\",\"description\":\"Max concurrent workers (1..128, default 8 or PI_SUBAGENT_CONCURRENCY; auto-throttles on 429)\"},\"topology\":{\"type\":\"string\",\"description\":\"Batch topology: flat (default; every task runs independently) or map_reduce (run the tasks as map workers, then fold their outputs into one final answer with reduce_prompt)\"},\"squad_size\":{\"type\":\"integer\",\"description\":\"Size of the worker squad for map_reduce (2..64, default 16)\"},\"reduce_prompt\":{\"type\":\"string\",\"description\":\"Instruction for the map_reduce reducer that folds worker outputs into the final answer (default: a concise synthesis)\"},\"reduce_model\":{\"type\":\"string\",\"description\":\"Optional model override for the reducer (provider/model or alias); defaults to the batch model\"},\"reduce_provider\":{\"type\":\"string\",\"description\":\"Optional provider override for the reducer (e.g. fireworks-ai); defaults to the batch provider\"},\"max_output_chars\":{\"type\":\"integer\",\"description\":\"Per-worker inline output cap (default: auto-scaled 65536/n clamped 512..4096 when >8 tasks; full output is spilled to a private /tmp dir)\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 512 subagents via adaptive sliding pool\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"thinking\":{\"type\":\"string\"},\"tools\":{\"type\":\"string\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Paths this task may write; must not overlap other tasks' write_paths\",\"items\":{\"type\":\"string\"}},\"preload_files\":{\"type\":\"array\",\"items\":{}},\"context_symbols\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout_ms\":{\"type\":\"integer\"},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
     }
 };
 

@@ -37,5 +37,6 @@ void pi_subagent_log_add_ex(PiSubagentLog *log, const char *role, const char *ta
 char *pi_subagent_format_log(const PiSubagentLog *log);
 
 char *pi_subagent_exec(struct PiAgent *parent, const char *args_json, bool *is_error);
+char *pi_subagent_build_preflight_context(struct PiAgent *parent, const char *eff_cwd, const char *args_json);
 
 #endif /* PI_SUBAGENT_H */

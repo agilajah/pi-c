@@ -337,7 +337,115 @@ static bool model_has_thinking_suffix(const char *spec) {
     return pi_parse_thinking(colon + 1, &tmp);
 }
 
-static char *run_single_subagent(
+static char *build_preflight_from_json(PiAgent *parent, const char *eff_cwd, JsonVal *preload_files, JsonVal *context_symbols) {
+    StrBuf sb;
+    sb_init(&sb);
+    size_t pf_bytes = 0;
+    size_t pn = (preload_files && preload_files->type == JSON_ARR) ? json_arr_len(preload_files) : 0;
+    if (pn > 8) pn = 8;
+    for (size_t i = 0; i < pn && pf_bytes < 16384; i++) {
+        JsonVal *el = json_arr_get(preload_files, i);
+        const char *rel = NULL;
+        int offset = 1;
+        int limit = 200;
+        if (el && el->type == JSON_STR) {
+            rel = el->str_val;
+        } else if (el && el->type == JSON_OBJ) {
+            rel = json_get_str(el, "path", NULL);
+            offset = (int)json_get_num(el, "offset", 1);
+            limit = (int)json_get_num(el, "limit", 200);
+        }
+        if (!rel || !rel[0]) continue;
+        if (offset < 1) offset = 1;
+        if (limit < 1) limit = 1;
+        if (limit > 500) limit = 500;
+        char *full = pi_path_resolve(eff_cwd, rel);
+        if (!full || !pi_file_exists(full) || pi_is_dir(full)) {
+            free(full);
+            continue;
+        }
+        size_t flen = 0;
+        char *content = pi_read_file(full, &flen);
+        free(full);
+        if (!content) continue;
+        StrBuf slice; sb_init(&slice);
+        int line_no = 1;
+        int end_line = offset + limit - 1;
+        const char *p = content;
+        while (*p && line_no <= end_line && slice.len < 8192) {
+            const char *nl = strchr(p, '\n');
+            size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+            if (line_no >= offset) {
+                sb_printf(&slice, "%d: ", line_no);
+                sb_putn(&slice, p, ll);
+                sb_putc(&slice, '\n');
+            }
+            if (!nl) break;
+            p = nl + 1;
+            line_no++;
+        }
+        free(content);
+        if (slice.len > 0) {
+            sb_printf(&sb, "<preload path=\"%s\" lines=\"%d..%d\">\n%s</preload>\n",
+                rel, offset, line_no, slice.data);
+            pf_bytes += slice.len;
+        }
+        sb_free(&slice);
+    }
+
+    size_t sym_bytes = 0;
+    size_t sn = (context_symbols && context_symbols->type == JSON_ARR) ? json_arr_len(context_symbols) : 0;
+    if (sn > 12) sn = 12;
+    for (size_t i = 0; i < sn && sym_bytes < 8192; i++) {
+        JsonVal *el = json_arr_get(context_symbols, i);
+        if (!el || el->type != JSON_STR || !el->str_val || !el->str_val[0]) continue;
+        const char *sym = el->str_val;
+        StrBuf qargs; sb_init(&qargs);
+        sb_puts(&qargs, "{\"symbol\":");
+        json_write_escaped(&qargs, sym);
+        sb_putc(&qargs, '}');
+        bool serr = false;
+        char *prev_cwd = parent->cwd;
+        char *eff_copy = pi_strdup(eff_cwd);
+        parent->cwd = eff_copy;
+        char *def = pi_agent_exec_tool(parent, "lsp_definition", qargs.data, &serr);
+        parent->cwd = prev_cwd;
+        free(eff_copy);
+        sb_free(&qargs);
+        if (!serr && def && def[0]) {
+            size_t dl = strlen(def);
+            if (dl > 1200) dl = 1200;
+            sb_printf(&sb, "<symbol name=\"%s\">\n", sym);
+            sb_putn(&sb, def, dl);
+            if (dl > 0 && def[dl - 1] != '\n') sb_putc(&sb, '\n');
+            sb_puts(&sb, "</symbol>\n");
+            sym_bytes += dl;
+        }
+        free(def);
+    }
+
+    if (sb.len == 0) {
+        sb_free(&sb);
+        return NULL;
+    }
+    sb_putc(&sb, '\n');
+    return sb_take(&sb);
+}
+
+char *pi_subagent_build_preflight_context(struct PiAgent *parent, const char *eff_cwd, const char *args_json) {
+    if (!parent || !args_json || !args_json[0]) return NULL;
+    char jerr[64];
+    JsonVal *a = json_parse(args_json, jerr, sizeof(jerr));
+    if (!a) return NULL;
+    const char *use_cwd = (eff_cwd && eff_cwd[0]) ? eff_cwd : pi_agent_effective_cwd(parent);
+    char *out = build_preflight_from_json(parent, use_cwd,
+        json_obj_get(a, "preload_files"),
+        json_obj_get(a, "context_symbols"));
+    json_free(a);
+    return out;
+}
+
+static char *run_single_subagent_ex(
     PiAgent *parent,
     const char *task,
     const char *role,
@@ -346,6 +454,8 @@ static char *run_single_subagent(
     const char *thinking_opt,
     const char *tools_opt,
     int max_turns,
+    int timeout_ms,
+    const char *salvage_path,
     PiSubagentStats *stats_out,
     bool *is_error
 ) {
@@ -399,8 +509,17 @@ static char *run_single_subagent(
         tl = PI_THINK_OFF;
     }
 
+    const char *eff_cwd = pi_agent_effective_cwd(parent);
     bool same_provider = (parent->model && use_model && strcmp(parent->model->provider, use_model->provider) == 0);
-    pi_agent_init(&child, parent->cwd, use_model, same_provider ? parent->api_key : NULL, tl, false, false);
+    pi_agent_init(&child, eff_cwd, use_model, same_provider ? parent->api_key : NULL, tl, false, false);
+    if (salvage_path && salvage_path[0]) {
+        snprintf(child.salvage_path, sizeof(child.salvage_path), "%s", salvage_path);
+    }
+    if (timeout_ms > 0) {
+        int64_t grace_ms = (timeout_ms >= 20000) ? 10000 : (timeout_ms / 4);
+        child.deadline_budget_ms = timeout_ms;
+        child.deadline_ms = pi_now_ms() + timeout_ms - grace_ms;
+    }
     if (use_model == &custom_m) {
         child.custom_model = custom_m;
         child.model = &child.custom_model;
@@ -454,18 +573,23 @@ static char *run_single_subagent(
         ok = pi_agent_prompt(&child, task, NULL, &out, &err);
     }
 
-    /* Anti-loss partial synthesis when worker hits max_turns before writing its final report. */
+    /* Anti-loss partial synthesis when worker hits max_turns or soft deadline before writing its final report. */
     bool is_partial = false;
-    if (!ok && child.hit_max_turns && !parent_aborted(parent)) {
+    if (!ok && (child.hit_max_turns || child.hit_timeout) && !parent_aborted(parent)) {
+        bool was_timeout = child.hit_timeout;
         child.no_tools = true;
         child.max_turns = 1;
         child.hit_max_turns = false;
+        child.hit_timeout = false;
+        child.deadline_ms = 0;
         StrBuf syn_out, syn_err;
         sb_init(&syn_out);
         sb_init(&syn_err);
         (void)pi_agent_prompt(
             &child,
-            "Turn budget reached. Do NOT call any tools. Summarize everything you found so far concisely, and note any remaining gaps.",
+            was_timeout
+                ? "Time budget reached. Do NOT call any tools. Summarize everything you found or edited so far concisely, and note any remaining gaps."
+                : "Turn budget reached. Do NOT call any tools. Summarize everything you found so far concisely, and note any remaining gaps.",
             NULL,
             &syn_out,
             &syn_err
@@ -473,7 +597,11 @@ static char *run_single_subagent(
         sb_free(&syn_err);
         if (str_has_nonspace(syn_out.data)) {
             sb_reset(&out);
-            sb_printf(&out, "[partial: reached max_turns (%d)] %s", max_turns, syn_out.data);
+            if (was_timeout) {
+                sb_printf(&out, "[partial: time budget reached] %s", syn_out.data);
+            } else {
+                sb_printf(&out, "[partial: reached max_turns (%d)] %s", max_turns, syn_out.data);
+            }
             sb_reset(&err);
             ok = true;
             is_partial = true;
@@ -515,6 +643,7 @@ static char *run_single_subagent(
             else root->metrics.worker_err++;
         }
     }
+    char *salvage_txt = (!ok) ? pi_agent_format_salvage(&child, child.hit_timeout ? "timed_out" : "error", elapsed) : NULL;
     pi_agent_free(&child);
 
     pi_subagent_log_add_ex(&parent->subagent_log, role, task, ok, elapsed, &st);
@@ -524,12 +653,32 @@ static char *run_single_subagent(
     if (!ok) {
         if (is_error) *is_error = true;
         sb_printf(&res, "[subagent:%s error] %s", role && role[0] ? role : "worker", err.data ? err.data : "failed");
+        if (salvage_txt && salvage_txt[0]) {
+            sb_printf(&res, "\n[salvage] %s", salvage_txt);
+        }
     } else {
         sb_printf(&res, "[subagent:%s]\n%s", role && role[0] ? role : "worker", out.data ? out.data : "");
     }
+    free(salvage_txt);
     sb_free(&out);
     sb_free(&err);
     return sb_take(&res);
+}
+
+static char *run_single_subagent(
+    PiAgent *parent,
+    const char *task,
+    const char *role,
+    const char *provider_opt,
+    const char *model_opt,
+    const char *thinking_opt,
+    const char *tools_opt,
+    int max_turns,
+    PiSubagentStats *stats_out,
+    bool *is_error
+) {
+    return run_single_subagent_ex(parent, task, role, provider_opt, model_opt, thinking_opt,
+        tools_opt, max_turns, 0, NULL, stats_out, is_error);
 }
 
 typedef struct SubProc {
@@ -539,6 +688,7 @@ typedef struct SubProc {
     StrBuf cap;
     int64_t t0;
     int64_t deadline;
+    char salvage_path[256];
     bool aborted;
     bool timed_out;
     bool truncated;
@@ -1037,6 +1187,11 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         int64_t *elapsed_arr = (int64_t *)calloc(n, sizeof(int64_t));
         PiSubagentStats *stats_arr = (PiSubagentStats *)calloc(n, sizeof(PiSubagentStats));
 
+        const char *eff_cwd = pi_agent_effective_cwd(parent);
+        char *shared_preflight = build_preflight_from_json(parent, eff_cwd,
+            json_obj_get(args, "preload_files"),
+            json_obj_get(args, "context_symbols"));
+
         for (size_t i = 0; i < n; i++) {
             JsonVal *it = json_arr_get(tasks, i);
             const char *t = json_get_str(it, "task", "");
@@ -1048,7 +1203,19 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             int tm = (int)json_get_num(it, "timeout_ms", default_timeout);
             if (tm < 1000) tm = 1000;
             if (tm > 600000) tm = 600000;
-            task_strs[i] = pi_strdup(t);
+            char *task_pf = build_preflight_from_json(parent, eff_cwd,
+                json_obj_get(it, "preload_files"),
+                json_obj_get(it, "context_symbols"));
+            if (shared_preflight || task_pf) {
+                StrBuf tf; sb_init(&tf);
+                if (shared_preflight) sb_puts(&tf, shared_preflight);
+                if (task_pf) sb_puts(&tf, task_pf);
+                sb_puts(&tf, t ? t : "");
+                task_strs[i] = sb_take(&tf);
+                free(task_pf);
+            } else {
+                task_strs[i] = pi_strdup(t);
+            }
             roles[i] = pi_strdup(r && r[0] ? r : "worker");
             providers[i] = pv ? pi_strdup(pv) : NULL;
             models[i] = m ? pi_strdup(m) : NULL;
@@ -1068,7 +1235,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     if (!el || el->type != JSON_STR) continue;
                     const char *raw = el->str_val;
                     if (!raw || !raw[0]) continue;
-                    char *resolved = pi_path_resolve(parent->cwd, raw);
+                    char *resolved = pi_path_resolve(eff_cwd, raw);
                     if (!resolved) continue;
                     strip_trailing_slashes(resolved);
                     wlist[wcount++] = resolved;
@@ -1082,6 +1249,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             }
         }
         json_free(args);
+        free(shared_preflight);
 
         /* Reject overlapping write_paths across tasks before launching any worker. */
         for (size_t i = 0; i < n; i++) {
@@ -1161,7 +1329,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     sb_puts(&scoped_task, task_strs[i] ? task_strs[i] : "");
                     task_for_child = scoped_task.data ? scoped_task.data : task_strs[i];
                 }
-                results[i] = run_single_subagent(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], &stats_arr[i], &serr);
+                results[i] = run_single_subagent_ex(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], timeouts[i], NULL, &stats_arr[i], &serr);
                 sb_free(&scoped_task);
                 if (scope_env || write_paths[i]) {
                     if (prev_scope) setenv("PI_WRITE_SCOPE", prev_scope, 1);
@@ -1217,6 +1385,9 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         }
                         fcntl(fds[0], F_SETFD, FD_CLOEXEC);
                         fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+                        char salv_path[256];
+                        snprintf(salv_path, sizeof(salv_path), "/tmp/pi_sub_salvage_%ld_%zu.txt", (long)getpid(), i);
+                        unlink(salv_path);
                         pid_t pid = fork();
                         if (pid < 0) {
                             close(fds[0]); close(fds[1]);
@@ -1264,7 +1435,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                             bool serr = false;
                             PiSubagentStats cst;
                             memset(&cst, 0, sizeof(cst));
-                            char *sr = run_single_subagent(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], &cst, &serr);
+                            char *sr = run_single_subagent_ex(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], timeouts[i], salv_path, &cst, &serr);
                             sb_free(&scoped_task);
                             free(scope_env);
                             unsigned char status_byte = serr ? 1 : 0;
@@ -1292,6 +1463,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         procs[active].fd = fds[0];
                         procs[active].t0 = pi_now_ms();
                         procs[active].deadline = procs[active].t0 + timeouts[i];
+                        snprintf(procs[active].salvage_path, sizeof(procs[active].salvage_path), "%s", salv_path);
                         sb_init(&procs[active].cap);
                         active++;
                     }
@@ -1347,7 +1519,14 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                                 results[idx] = pi_strdup("[aborted]");
                             } else if (procs[i].timed_out) {
                                 oks[idx] = false;
-                                results[idx] = pi_strdup("[timed out]");
+                                char *salv = procs[i].salvage_path[0] ? pi_read_file(procs[i].salvage_path, NULL) : NULL;
+                                StrBuf tm_out; sb_init(&tm_out);
+                                sb_printf(&tm_out, "[timed out after %.1fs]", (double)elapsed_arr[idx] / 1000.0);
+                                if (salv && salv[0]) {
+                                    sb_printf(&tm_out, "\n[salvage] %s", salv);
+                                }
+                                free(salv);
+                                results[idx] = sb_take(&tm_out);
                             } else if (procs[i].cap.len >= 1 + sizeof(PiSubagentStats)) {
                                 size_t hdr_sz = 1 + sizeof(PiSubagentStats);
                                 oks[idx] = (procs[i].cap.data[0] == 0);
@@ -1387,6 +1566,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                                     ok_streak = 0;
                                 }
                             }
+                            if (procs[i].salvage_path[0]) unlink(procs[i].salvage_path);
                             sb_free(&procs[i].cap);
                             active--;
                             if (i < active) procs[i] = procs[active];
@@ -1559,12 +1739,28 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
     const char *thinking_opt = json_get_str(args, "thinking", NULL);
     const char *tools_opt = json_get_str(args, "tools", NULL);
     int max_turns = (int)json_get_num(args, "max_turns", 15);
+    int single_timeout = (int)json_get_num(args, "timeout_ms", default_timeout);
+    if (single_timeout < 1000) single_timeout = 1000;
+    if (single_timeout > 600000) single_timeout = 600000;
     if (!task || !task[0]) {
         json_free(args);
         if (is_error) *is_error = true;
         return pi_strdup("subagent requires 'task' string or 'tasks' array");
     }
-    char *task_copy = pi_strdup(task);
+    const char *eff_cwd = pi_agent_effective_cwd(parent);
+    char *pf = build_preflight_from_json(parent, eff_cwd,
+        json_obj_get(args, "preload_files"),
+        json_obj_get(args, "context_symbols"));
+    char *task_copy = NULL;
+    if (pf) {
+        StrBuf tf; sb_init(&tf);
+        sb_puts(&tf, pf);
+        sb_puts(&tf, task);
+        task_copy = sb_take(&tf);
+        free(pf);
+    } else {
+        task_copy = pi_strdup(task);
+    }
     char *role_copy = pi_strdup(role && role[0] ? role : "worker");
     char *provider_copy = provider_opt ? pi_strdup(provider_opt) : NULL;
     char *model_copy = model_opt ? pi_strdup(model_opt) : NULL;
@@ -1572,7 +1768,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
     char *tools_copy = tools_opt ? pi_strdup(tools_opt) : NULL;
     json_free(args);
 
-    char *res = run_single_subagent(parent, task_copy, role_copy, provider_copy, model_copy, thinking_copy, tools_copy, max_turns, NULL, is_error);
+    char *res = run_single_subagent_ex(parent, task_copy, role_copy, provider_copy, model_copy, thinking_copy, tools_copy, max_turns, single_timeout, NULL, NULL, is_error);
     free(task_copy);
     free(role_copy);
     free(provider_copy);

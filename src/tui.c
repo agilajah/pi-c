@@ -4043,6 +4043,20 @@ static void run_slash_command(TuiState *ts, const char *line) {
         char *cj = pi_agent_capabilities_json(ts->ag);
         add_item(ts, ITEM_NOTICE, cj ? cj : "{}");
         free(cj);
+    } else if (strcmp(copy, "worktree") == 0) {
+        if (!args[0]) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "Worktree policy: %s (options: auto, ask, sticky) · effective: %s",
+                ts->ag->worktree_policy[0] ? ts->ag->worktree_policy : "ask",
+                pi_agent_effective_cwd(ts->ag));
+            add_item(ts, ITEM_NOTICE, msg);
+        } else if (pi_agent_set_worktree_policy(ts->ag, args)) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Worktree policy: %s", ts->ag->worktree_policy);
+            set_toast(ts, msg);
+        } else {
+            add_item(ts, ITEM_ERROR, "Usage: /worktree [auto|ask|sticky]");
+        }
     } else if (strcmp(copy, "max-turns") == 0) {
         if (!args[0]) {
             char msg[96];

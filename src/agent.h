@@ -113,11 +113,17 @@ typedef struct PiAgent {
 
     /* v0.1.8 P0 foundations */
     uint64_t bg_event_cursor;
-    char worktree_policy[16];  /* "auto"|"keep_a"|"multi" */
+    char worktree_policy[16];  /* "ask"|"auto"|"sticky"|"keep_a"|"multi" */
     char *drift_target_wt;
     int drift_edit_count;
     char *drift_decided_wt;
     PiTaskMetrics metrics;
+
+    /* v0.1.9 P0 salvage & soft deadline */
+    int64_t deadline_ms;
+    int64_t deadline_budget_ms;
+    bool hit_timeout;
+    char salvage_path[256];
 } PiAgent;
 
 void pi_agent_init(
@@ -183,6 +189,12 @@ char *pi_agent_bg_job_events_json(uint64_t since_seq);
 char *pi_agent_metrics_json(const PiAgent *ag);
 bool pi_agent_export_metrics(const PiAgent *ag, const char *path);
 char *pi_agent_capabilities_json(const PiAgent *ag);
+/* v0.1.9 P0 helpers: effective worktree, policy, salvage, coalesced job events */
+const char *pi_agent_effective_cwd(const PiAgent *ag);
+bool pi_agent_set_worktree_policy(PiAgent *ag, const char *policy);
+char *pi_agent_format_salvage(const PiAgent *ag, const char *reason, int64_t elapsed_ms);
+char *pi_agent_format_coalesced_job_events(const PiBgJobEvent *evs, size_t n);
+
 bool pi_agent_reconcile_edit_worktree(PiAgent *ag, const char *edited_path, StrBuf *note_out);
 const char *pi_agent_tool_purpose_class(const char *name, const char *args_json);
 bool pi_agent_detect_cycle_history(

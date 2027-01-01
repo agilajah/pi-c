@@ -36,6 +36,9 @@ typedef struct PiExtRuntime {
 void pi_ext_runtime_init(PiExtRuntime *rt, const char *cwd, bool interactive);
 void pi_ext_runtime_free(PiExtRuntime *rt);
 void pi_ext_load_all(PiExtRuntime *rt);
+void pi_ext_configure_filter(bool lean_mode, const char *enable_csv, const char *disable_csv);
+bool pi_ext_is_lean_mode(void);
+bool pi_ext_should_load(const char *slug);
 
 void pi_ext_fire_session_start(PiExtRuntime *rt);
 void pi_ext_fire_session_shutdown(PiExtRuntime *rt);

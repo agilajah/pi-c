@@ -5740,7 +5740,7 @@ static bool test_v018_confirm_no(const char *t, const char *q, void *ud) {
 }
 
 static void test_v018_p0_foundations_and_subagent_wrapup(void) {
-    ASSERT_STREQ(PI_VERSION, "0.1.8", "PI_VERSION bumped to 0.1.8");
+    ASSERT_TRUE(PI_VERSION != NULL && PI_VERSION[0] != '\0', "PI_VERSION is set");
 
     /* 1. P0-01: Task metrics JSON + unknown-cost null + export + PI_TELEMETRY=0 */
     char dir[] = "/tmp/pi_v018_a_XXXXXX";
@@ -5936,6 +5936,141 @@ static void test_v018_p0_foundations_and_subagent_wrapup(void) {
     (void)system(rm_cmd);
 }
 
+static void test_v019_salvage_worktree_coalesce_preload_and_modular(void) {
+    ASSERT_STREQ(PI_VERSION, "0.1.9", "PI_VERSION bumped to 0.1.9");
+
+    char dir_a[] = "/tmp/pi_v019_a_XXXXXX";
+    char dir_b[] = "/tmp/pi_v019_b_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir_a) != NULL && mkdtemp(dir_b) != NULL, "mkdtemp for v0.1.9");
+    char gcmd[1024];
+    snprintf(gcmd, sizeof(gcmd),
+        "git -C \"%s\" init -q && git -C \"%s\" config user.email t@t && git -C \"%s\" config user.name t && "
+        "echo a > \"%s/a.txt\" && git -C \"%s\" add . && git -C \"%s\" commit -qm init && "
+        "git -C \"%s\" init -q && git -C \"%s\" config user.email t@t && git -C \"%s\" config user.name t && "
+        "echo b > \"%s/b.txt\" && git -C \"%s\" add . && git -C \"%s\" commit -qm init",
+        dir_a, dir_a, dir_a, dir_a, dir_a, dir_a,
+        dir_b, dir_b, dir_b, dir_b, dir_b, dir_b);
+    ASSERT_TRUE(system(gcmd) == 0, "init temp repos A and B for v0.1.9");
+
+    char canon_b[PATH_MAX] = {0};
+    (void)pi_context_canonical_path(dir_b, canon_b, sizeof(canon_b));
+
+    PiModelInfo free_m = { "local", "unpriced-model", NULL, PI_WIRE_OPENAI, 32000, 4096, false, 0.0, 0.0, "http://127.0.0.1:9999/v1" };
+    PiAgent ag;
+    pi_agent_init(&ag, dir_a, &free_m, "dummy", PI_THINK_OFF, false, false);
+
+    /* 1. P0-01: Subagent salvage formatter */
+    pi_session_checkpoint_record_file(&ag.session, "crates/changes.rs");
+    PiMessage am;
+    pi_msg_init(&am, PI_ROLE_ASSISTANT);
+    pi_msg_add_text(&am, "Updated Changes inspector layout");
+    pi_msg_add_tool_call(&am, "tc1", "write", "{\"path\":\"crates/changes.rs\"}");
+    (void)pi_session_push_mem_msg(&ag.session, &am);
+    pi_msg_free(&am);
+    char *salv = pi_agent_format_salvage(&ag, "timed_out", 4321);
+    ASSERT_TRUE(salv != NULL &&
+                strstr(salv, "files_written=[crates/changes.rs]") != NULL &&
+                strstr(salv, "last_tools=[write]") != NULL &&
+                strstr(salv, "elapsed_ms=4321") != NULL &&
+                strstr(salv, "Updated Changes inspector layout") != NULL,
+                "P0-01 salvage summary captures written files, tools, elapsed, and snippet");
+    free(salv);
+
+    /* 2. P0-02: Worktree policy (auto vs sticky) and effective_cwd inheritance */
+    ASSERT_TRUE(pi_agent_set_worktree_policy(&ag, "sticky"), "set sticky policy");
+    char b_f1[640], b_f2[640];
+    snprintf(b_f1, sizeof(b_f1), "%s/f1.rs", dir_b);
+    snprintf(b_f2, sizeof(b_f2), "%s/f2.rs", dir_b);
+    ASSERT_TRUE(pi_write_file(b_f1, "1", 1) && pi_write_file(b_f2, "2", 1), "write fixture files in B");
+    StrBuf wn; sb_init(&wn);
+    (void)pi_agent_reconcile_edit_worktree(&ag, b_f1, &wn);
+    ASSERT_TRUE(!pi_agent_reconcile_edit_worktree(&ag, b_f2, &wn), "sticky policy blocks switch to B");
+    sb_free(&wn);
+
+    ASSERT_TRUE(pi_agent_set_worktree_policy(&ag, "auto"), "set auto policy");
+    ag.ext.ctx.confirm = NULL;
+    sb_init(&wn);
+    (void)pi_agent_reconcile_edit_worktree(&ag, b_f1, &wn);
+    ASSERT_TRUE(pi_agent_reconcile_edit_worktree(&ag, b_f2, &wn), "auto policy switches to canonical B without confirm");
+    sb_free(&wn);
+    ASSERT_STREQ(pi_agent_effective_cwd(&ag), canon_b, "effective_cwd inherits canonical B");
+    ASSERT_TRUE(ag.system_prompt && strstr(ag.system_prompt, canon_b) != NULL,
+                "system_prompt Git Workspace reflects switched B");
+
+    /* 3. P0-03: Zero duplicate [job.completed] for synchronous foreground bash + burst coalescing */
+    uint64_t seq0 = pi_bg_jobs_latest_seq();
+    bool ferr = false;
+    char *fres = pi_agent_exec_tool(&ag, "bash", "{\"command\":\"echo fg_ok\",\"keep_alive_on_timeout\":true}", &ferr);
+    ASSERT_TRUE(!ferr && fres && strstr(fres, "fg_ok") != NULL, "sync keep_alive foreground bash succeeds");
+    free(fres);
+    PiBgJobEvent evs[8];
+    uint64_t seq1 = seq0;
+    ASSERT_TRUE(pi_bg_jobs_poll_events(seq0, evs, 8, &seq1) == 0,
+                "P0-03 foreground command emits zero duplicate job events");
+
+    PiBgJobEvent synth[2];
+    memset(synth, 0, sizeof(synth));
+    snprintf(synth[0].kind, sizeof(synth[0].kind), "job.completed");
+    snprintf(synth[0].job_id, sizeof(synth[0].job_id), "bg_10");
+    snprintf(synth[0].workspace, sizeof(synth[0].workspace), "/tmp/w");
+    snprintf(synth[0].log_path, sizeof(synth[0].log_path), "/tmp/10.log");
+    synth[0].exit_code = 0;
+    snprintf(synth[1].kind, sizeof(synth[1].kind), "job.completed");
+    snprintf(synth[1].job_id, sizeof(synth[1].job_id), "bg_11");
+    snprintf(synth[1].workspace, sizeof(synth[1].workspace), "/tmp/w");
+    snprintf(synth[1].log_path, sizeof(synth[1].log_path), "/tmp/11.log");
+    synth[1].exit_code = 0;
+    char *coal = pi_agent_format_coalesced_job_events(synth, 2);
+    ASSERT_TRUE(coal != NULL &&
+                strstr(coal, "[jobs.completed (2)]") != NULL &&
+                strstr(coal, "bg_10") != NULL &&
+                strstr(coal, "bg_11") != NULL,
+                "P0-03 coalesces burst terminal events into one notification");
+    free(coal);
+
+    /* 4. P0-04: Pre-flight preload_files and context_symbols */
+    char rs_path[640];
+    snprintf(rs_path, sizeof(rs_path), "%s/sample.rs", canon_b);
+    ASSERT_TRUE(pi_write_file(rs_path, "pub enum BlockKind {\n    Prose,\n    Code,\n}\n", 42),
+                "write sample.rs fixture");
+    char *pf = pi_subagent_build_preflight_context(
+        &ag,
+        canon_b,
+        "{\"preload_files\":[{\"path\":\"sample.rs\",\"offset\":1,\"limit\":4}],\"context_symbols\":[\"BlockKind\"]}"
+    );
+    ASSERT_TRUE(pf != NULL &&
+                strstr(pf, "<preload path=\"sample.rs\"") != NULL &&
+                strstr(pf, "BlockKind") != NULL &&
+                strstr(pf, "<symbol name=\"BlockKind\">") != NULL,
+                "P0-04 preflight context injects preload_files and context_symbols");
+    free(pf);
+
+    /* 5. Modular opt-in extensions (--lean / --enable-ext / --disable-ext) */
+    pi_ext_configure_filter(true, NULL, NULL);
+    ASSERT_TRUE(pi_ext_is_lean_mode() &&
+                !pi_ext_should_load("swarm") &&
+                !pi_ext_should_load("board") &&
+                pi_ext_should_load("lsp"),
+                "lean mode disables swarm and board while keeping lsp");
+    char *lcaps = pi_agent_capabilities_json(&ag);
+    ASSERT_TRUE(lcaps != NULL && strstr(lcaps, "\"lean_mode\":true") != NULL &&
+                strstr(lcaps, "\"c_extensions\":[") != NULL,
+                "capabilities manifest reports lean_mode and c_extensions");
+    free(lcaps);
+
+    pi_ext_configure_filter(true, "swarm", NULL);
+    ASSERT_TRUE(pi_ext_should_load("swarm") && !pi_ext_should_load("board"),
+                "enable-ext overrides lean mode selectively for swarm");
+    pi_ext_configure_filter(false, NULL, NULL);
+    ASSERT_TRUE(pi_ext_should_load("swarm") && pi_ext_should_load("board"),
+                "default mode keeps swarm and board enabled");
+
+    pi_agent_free(&ag);
+    char rm_cmd[1024];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\" \"%s\"", dir_a, dir_b);
+    (void)system(rm_cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -5987,6 +6122,7 @@ int main(void) {
     test_v016_nala_events_and_lsp_tools();
     test_v017_multimodal_tools_and_extensions();
     test_v018_p0_foundations_and_subagent_wrapup();
+    test_v019_salvage_worktree_coalesce_preload_and_modular();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

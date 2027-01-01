@@ -194,6 +194,57 @@ void pi_ext_runtime_free(PiExtRuntime *rt) {
     sb_free(&rt->system_notes);
 }
 
+static bool g_ext_filter_configured = false;
+static bool g_ext_lean_mode = false;
+static char g_ext_enable_csv[512] = {0};
+static char g_ext_disable_csv[512] = {0};
+
+static bool csv_contains_slug(const char *csv, const char *slug) {
+    if (!csv || !csv[0] || !slug || !slug[0]) return false;
+    size_t slen = strlen(slug);
+    const char *p = csv;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if ((size_t)(end - start) == slen && strncmp(start, slug, slen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_opt_in_orchestration_ext(const char *slug) {
+    if (!slug) return false;
+    return strcmp(slug, "swarm") == 0 || strcmp(slug, "board") == 0;
+}
+
+void pi_ext_configure_filter(bool lean_mode, const char *enable_csv, const char *disable_csv) {
+    g_ext_filter_configured = true;
+    g_ext_lean_mode = lean_mode;
+    snprintf(g_ext_enable_csv, sizeof(g_ext_enable_csv), "%s", enable_csv ? enable_csv : "");
+    snprintf(g_ext_disable_csv, sizeof(g_ext_disable_csv), "%s", disable_csv ? disable_csv : "");
+}
+
+bool pi_ext_is_lean_mode(void) {
+    if (g_ext_filter_configured) return g_ext_lean_mode;
+    const char *env = getenv("PI_LEAN");
+    return env && (strcmp(env, "1") == 0 || strcmp(env, "true") == 0 || strcmp(env, "on") == 0);
+}
+
+bool pi_ext_should_load(const char *slug) {
+    if (!slug || !slug[0]) return false;
+    const char *en = g_ext_filter_configured ? g_ext_enable_csv : getenv("PI_ENABLE_EXTS");
+    const char *dis = g_ext_filter_configured ? g_ext_disable_csv : getenv("PI_DISABLE_EXTS");
+    if (csv_contains_slug(en, slug)) return true;
+    if (csv_contains_slug(dis, slug)) return false;
+    if (pi_ext_is_lean_mode() && is_opt_in_orchestration_ext(slug)) return false;
+    return true;
+}
+
 /* Generated extension registry */
 #define PI_EXT_DECLS
 #include "ext_registry.inc"

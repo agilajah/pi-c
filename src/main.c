@@ -63,6 +63,9 @@ static void print_usage(void) {
         "      --offload <noosfera|none>   Offload heavy bash commands to Noosfera Cloud\n"
         "      --rollback-on-incomplete    Snapshot & rollback git tree on max_turns/max_cost\n"
         "      --metrics-out <path>        Export task metrics JSON (no secrets) on exit\n"
+        "      --lean                      Minimal core (disables optional swarm/board/auto-offload)\n"
+        "      --enable-ext <csv>          Explicitly enable compiled-in extensions (overrides --lean)\n"
+        "      --disable-ext <csv>         Disable compiled-in extensions (comma-separated)\n"
         "  -e, --extension <file.js>       Load a plain JS extension in embedded QuickJS\n"
         " -ne, --no-extensions             Disable auto-discovered extensions\n"
         "      --skill <path>              Load an additional skill directory or SKILL.md\n"
@@ -498,6 +501,9 @@ int main(int argc, char **argv) {
     bool ag_ui_mode = false;
     bool rollback_on_incomplete = false;
     const char *metrics_out = NULL;
+    bool lean_mode = false;
+    const char *enable_ext_opt = NULL;
+    const char *disable_ext_opt = NULL;
     const char *offload_opt = NULL;
     double max_cost_opt = 0.0;
     const char *theme_path_opt = NULL;
@@ -645,6 +651,12 @@ int main(int argc, char **argv) {
             rollback_on_incomplete = true;
         } else if (!stop_opts && strcmp(a, "--metrics-out") == 0 && i + 1 < argc) {
             metrics_out = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--lean") == 0) {
+            lean_mode = true;
+        } else if (!stop_opts && strcmp(a, "--enable-ext") == 0 && i + 1 < argc) {
+            enable_ext_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--disable-ext") == 0 && i + 1 < argc) {
+            disable_ext_opt = argv[++i];
         } else if (!stop_opts && (strcmp(a, "-e") == 0 || strcmp(a, "--extension") == 0) && i + 1 < argc && js_ext_count < 32) {
             js_exts[js_ext_count++] = argv[++i];
         } else if (!stop_opts && strcmp(a, "--export") == 0 && i + 1 < argc) {
@@ -775,6 +787,9 @@ int main(int argc, char **argv) {
     bool interactive = !print_mode && !is_rpc && !is_json && !is_ag_ui && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
 
     PiAgent ag;
+    if (lean_mode || enable_ext_opt || disable_ext_opt) {
+        pi_ext_configure_filter(lean_mode, enable_ext_opt, disable_ext_opt);
+    }
     pi_agent_init(&ag, cwd, model, api_key_opt, thinking, !no_session, interactive);
     if (model == &custom_model) {
         ag.custom_model = custom_model;
