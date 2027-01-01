@@ -24,6 +24,19 @@ typedef struct PiSession {
 void pi_session_init(PiSession *s, const char *cwd, bool persistent);
 void pi_session_free(PiSession *s);
 
+typedef struct PiSessionMeta {
+    char *path;
+    char *session_id;
+    char *name;         /* explicit /name or auto-derived human-readable title */
+    char *first_prompt; /* cleaned 1-line snippet of first user message */
+    size_t msg_count;   /* number of message entries */
+    int64_t mtime_sec;  /* file mtime (epoch seconds) */
+} PiSessionMeta;
+
+char *pi_session_make_title(const char *prompt);
+bool pi_session_read_meta(const char *path, PiSessionMeta *out);
+void pi_session_free_meta(PiSessionMeta *m);
+
 /* Open/create a new JSONL session file in ~/.pi/c-sessions/<cwd-slug>/ */
 bool pi_session_create(PiSession *s, const char *model_id);
 bool pi_session_load(PiSession *s, const char *path);

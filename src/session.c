@@ -707,6 +707,209 @@ static int cmp_desc_str(const void *a, const void *b) {
     return strcmp(sb, sa);
 }
 
+char *pi_session_make_title(const char *prompt) {
+    if (!prompt) return NULL;
+    const char *p = prompt;
+    char first_attach[96] = {0};
+    StrBuf clean;
+    sb_init(&clean);
+
+    while (*p) {
+        /* Skip whitespace */
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            if (clean.len > 0 && clean.data[clean.len - 1] != ' ') sb_putc(&clean, ' ');
+            p++;
+        }
+        if (!*p) break;
+
+        /* Skip expanded <file path="...">...</file> blocks */
+        if (pi_starts_with(p, "<file path=\"")) {
+            const char *end = strstr(p, "</file>");
+            if (end) { p = end + 7; continue; }
+        }
+        /* Skip [attached ...] metadata lines */
+        if (pi_starts_with(p, "[attached ")) {
+            const char *nl = strchr(p, '\n');
+            p = nl ? nl + 1 : p + strlen(p);
+            continue;
+        }
+        /* Skip leading @path / @"path" tokens (keep first basename as fallback) */
+        if (clean.len == 0 && *p == '@') {
+            const char *s = p + 1;
+            const char *start = s;
+            const char *end = s;
+            if (*s == '"' || *s == '\'') {
+                char q = *s++;
+                start = s;
+                while (*s && *s != q) {
+                    if (q == '"' && *s == '\\' && s[1]) s++;
+                    s++;
+                }
+                end = s;
+                if (*s == q) s++;
+            } else {
+                while (*s && *s != ' ' && *s != '\n' && *s != '\t' && *s != '\r') s++;
+                end = s;
+            }
+            if (!first_attach[0] && end > start) {
+                char *ref = pi_strndup(start, (size_t)(end - start));
+                if (ref) {
+                    const char *base = strrchr(ref, '/');
+                    base = base ? base + 1 : ref;
+                    snprintf(first_attach, sizeof(first_attach), "%s", base);
+                    free(ref);
+                }
+            }
+            p = s;
+            continue;
+        }
+
+        /* Stop collecting once we have plenty of text for a 1-line title */
+        if (clean.len >= 96) break;
+        sb_putc(&clean, *p++);
+    }
+
+    while (clean.len > 0 && clean.data[clean.len - 1] == ' ') {
+        clean.data[--clean.len] = '\0';
+    }
+    if (clean.len == 0) {
+        if (first_attach[0]) {
+            sb_printf(&clean, "Discuss %s", first_attach);
+        } else {
+            sb_free(&clean);
+            return NULL;
+        }
+    }
+
+    const size_t kMax = 60;
+    if (clean.len > kMax) {
+        size_t cut = kMax;
+        while (cut > 0 && ((unsigned char)clean.data[cut] & 0xC0) == 0x80) cut--;
+        size_t sp = cut;
+        while (sp > 20 && clean.data[sp] != ' ') sp--;
+        if (clean.data[sp] == ' ') cut = sp;
+        clean.len = cut;
+        clean.data[cut] = '\0';
+        while (clean.len > 0 && clean.data[clean.len - 1] == ' ') clean.data[--clean.len] = '\0';
+        sb_puts(&clean, "...");
+    }
+    return sb_take(&clean);
+}
+
+void pi_session_free_meta(PiSessionMeta *m) {
+    if (!m) return;
+    free(m->path);
+    free(m->session_id);
+    free(m->name);
+    free(m->first_prompt);
+    memset(m, 0, sizeof(*m));
+}
+
+static char *extract_first_user_text_from_json(JsonVal *obj) {
+    if (!obj) return NULL;
+    JsonVal *msg_obj = json_obj_get(obj, "message");
+    if (msg_obj) {
+        const char *role = json_get_str(msg_obj, "role", "");
+        if (strcmp(role, "user") != 0) return NULL;
+        JsonVal *content = json_obj_get(msg_obj, "content");
+        if (content && content->type == JSON_STR && content->str_val) {
+            return pi_session_make_title(content->str_val);
+        }
+        size_t n = json_arr_len(content);
+        for (size_t i = 0; i < n; i++) {
+            JsonVal *blk = json_arr_get(content, i);
+            if (strcmp(json_get_str(blk, "type", ""), "text") == 0) {
+                const char *txt = json_get_str(blk, "text", "");
+                char *t = pi_session_make_title(txt);
+                if (t && t[0]) return t;
+                free(t);
+            }
+        }
+        return NULL;
+    }
+    const char *role = json_get_str(obj, "role", "");
+    if (strcmp(role, "user") != 0) return NULL;
+    JsonVal *blocks = json_obj_get(obj, "blocks");
+    size_t n = json_arr_len(blocks);
+    for (size_t i = 0; i < n; i++) {
+        JsonVal *blk = json_arr_get(blocks, i);
+        if (strcmp(json_get_str(blk, "type", ""), "text") == 0) {
+            const char *txt = json_get_str(blk, "text", "");
+            char *t = pi_session_make_title(txt);
+            if (t && t[0]) return t;
+            free(t);
+        }
+    }
+    return NULL;
+}
+
+bool pi_session_read_meta(const char *path, PiSessionMeta *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!path || !path[0]) return false;
+    out->path = pi_strdup(path);
+
+    struct stat st;
+    if (stat(path, &st) == 0) out->mtime_sec = (int64_t)st.st_mtime;
+
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t nread;
+    size_t valid = 0;
+    while ((nread = getline(&line, &cap, fp)) > 0) {
+        (void)nread;
+        char *t = pi_trim_inplace(line);
+        if (!t[0]) continue;
+        char jerr[64];
+        JsonVal *obj = json_parse(t, jerr, sizeof(jerr));
+        if (!obj) continue;
+        valid++;
+        const char *type = json_get_str(obj, "type", "");
+        if (strcmp(type, "session") == 0) {
+            const char *sid = json_get_str(obj, "id", "");
+            if (sid[0]) {
+                free(out->session_id);
+                out->session_id = pi_strdup(sid);
+            }
+        } else if (strcmp(type, "session_info") == 0) {
+            const char *nm = json_get_str(obj, "name", "");
+            if (nm[0]) {
+                free(out->name);
+                out->name = pi_strdup(nm);
+            }
+        } else if (strcmp(type, "message") == 0) {
+            out->msg_count++;
+            if (!out->first_prompt) {
+                out->first_prompt = extract_first_user_text_from_json(obj);
+            }
+        }
+        json_free(obj);
+    }
+    free(line);
+    fclose(fp);
+
+    if (!out->session_id || !out->session_id[0]) {
+        const char *base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        const char *dash = strrchr(base, '-');
+        const char *src = dash ? dash + 1 : base;
+        size_t slen = strlen(src);
+        if (slen > 6 && strcmp(src + slen - 6, ".jsonl") == 0) slen -= 6;
+        free(out->session_id);
+        out->session_id = pi_strndup(src, slen);
+    }
+    if (!out->name || !out->name[0]) {
+        free(out->name);
+        out->name = (out->first_prompt && out->first_prompt[0])
+            ? pi_strdup(out->first_prompt)
+            : pi_strdup("Untitled session");
+    }
+    return valid > 0;
+}
+
 char **pi_session_list(const char *cwd, size_t *out_count) {
     if (out_count) *out_count = 0;
     char *dir = session_dir_for_cwd(cwd);
@@ -781,6 +984,23 @@ char *pi_session_resolve_path(const char *cwd, const char *spec) {
             const char *base = strrchr(list[i], '/');
             base = base ? base + 1 : list[i];
             if (pi_icontains(base, spec)) {
+                found = pi_strdup(list[i]);
+                break;
+            }
+        }
+    }
+    /* Pass 3: match human-readable session name or first prompt (>= 3 chars) */
+    if (!found && strlen(spec) >= 3) {
+        for (size_t i = 0; i < count; i++) {
+            PiSessionMeta meta;
+            if (!pi_session_read_meta(list[i], &meta)) {
+                pi_session_free_meta(&meta);
+                continue;
+            }
+            bool match = (meta.name && pi_icontains(meta.name, spec)) ||
+                         (meta.first_prompt && pi_icontains(meta.first_prompt, spec));
+            pi_session_free_meta(&meta);
+            if (match) {
                 found = pi_strdup(list[i]);
                 break;
             }

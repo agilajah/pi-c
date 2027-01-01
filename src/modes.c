@@ -1214,11 +1214,20 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
             if (i > 0) sb_putc(&sb, ',');
             const char *base = strrchr(list[i], '/');
             base = base ? base + 1 : list[i];
+            PiSessionMeta meta;
+            memset(&meta, 0, sizeof(meta));
+            (void)pi_session_read_meta(list[i], &meta);
             sb_puts(&sb, "{\"path\":");
             json_write_escaped(&sb, list[i]);
             sb_puts(&sb, ",\"filename\":");
             json_write_escaped(&sb, base);
-            sb_putc(&sb, '}');
+            sb_puts(&sb, ",\"session_id\":");
+            json_write_escaped(&sb, meta.session_id ? meta.session_id : "");
+            sb_puts(&sb, ",\"name\":");
+            json_write_escaped(&sb, meta.name ? meta.name : "");
+            sb_printf(&sb, ",\"msg_count\":%zu,\"mtime\":%lld}",
+                meta.msg_count, (long long)meta.mtime_sec);
+            pi_session_free_meta(&meta);
         }
         sb_puts(&sb, "]}");
         pi_session_free_list(list, sc);

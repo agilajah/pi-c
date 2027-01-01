@@ -663,7 +663,17 @@ int main(int argc, char **argv) {
         size_t n = 0;
         char **list = pi_session_list(cwd, &n);
         if (n == 0) printf("No saved sessions for %s\n", cwd);
-        for (size_t i = 0; i < n; i++) printf("%s\n", list[i]);
+        for (size_t i = 0; i < n; i++) {
+            PiSessionMeta meta;
+            memset(&meta, 0, sizeof(meta));
+            (void)pi_session_read_meta(list[i], &meta);
+            const char *sid = (meta.session_id && meta.session_id[0]) ? meta.session_id : "-";
+            char short_id[12];
+            snprintf(short_id, sizeof(short_id), "%.8s", sid);
+            const char *nm = (meta.name && meta.name[0]) ? meta.name : "Untitled session";
+            printf("%-10s  %-52s  (%3zu msgs)  %s\n", short_id, nm, meta.msg_count, list[i]);
+            pi_session_free_meta(&meta);
+        }
         pi_session_free_list(list, n);
         sb_free(&prompt_sb);
         free(cwd);

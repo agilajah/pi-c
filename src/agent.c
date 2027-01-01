@@ -973,6 +973,13 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     pi_context_attach_images(ag->cwd, full_prompt.data, NULL, 0, &umsg);
     pi_session_append_msg(&ag->session, &umsg, NULL);
     pi_msg_free(&umsg);
+    if (ag->depth == 0 && (!ag->session.name || !ag->session.name[0])) {
+        char *auto_title = pi_session_make_title(eff_prompt);
+        if (auto_title && auto_title[0]) {
+            (void)pi_session_set_name(&ag->session, auto_title);
+        }
+        free(auto_title);
+    }
     pi_js_ext_fire_message_event(&ag->js_ext, "message_end", "user", full_prompt.data);
 
     if (ag->model->wire == PI_WIRE_ACP) {

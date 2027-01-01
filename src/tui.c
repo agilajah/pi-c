@@ -48,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "pi_version.h"
@@ -394,7 +395,7 @@ typedef struct TuiState {
     char oauth_url[1024];
     char oauth_code[128];
     bool oauth_cancelled;
-    char *resume_files[128];
+    PiSessionMeta resume_items[128];
     size_t resume_count;
     const char *confirm_title;
     const char *confirm_question;
@@ -1055,10 +1056,12 @@ static void fmt_ctx(int ctx, char *out, size_t cap) {
 }
 
 /* ---------- Autocomplete Helper ---------- */
+static bool tui_is_instant_busy_slash(const char *trimmed);
+
 static void update_autocomplete(TuiState *ts) {
     ts->ac_active = false;
     ts->ac_match_count = 0;
-    if (ts->modal != MODAL_NONE || ts->busy || !ts->editor.data || ts->editor.len == 0) return;
+    if (ts->modal != MODAL_NONE || !ts->editor.data || ts->editor.len == 0) return;
 
     const char *ed = ts->editor.data;
     if (ed[0] == '/' && strchr(ed, ' ') == NULL && strchr(ed, '\n') == NULL) {
@@ -1067,7 +1070,15 @@ static void update_autocomplete(TuiState *ts) {
         for (int i = 0; kBuiltinSlash[i].name && ts->ac_match_count < 64; i++) {
             if (!q[0] || pi_icontains(kBuiltinSlash[i].name, q)) {
                 snprintf(ts->ac_match_buf[ts->ac_match_count], 256, "/%s", kBuiltinSlash[i].name);
-                snprintf(ts->ac_match_desc[ts->ac_match_count], 128, "%s", kBuiltinSlash[i].desc);
+                if (ts->busy) {
+                    char probe[96];
+                    snprintf(probe, sizeof(probe), "/%s x", kBuiltinSlash[i].name);
+                    bool instant = tui_is_instant_busy_slash(probe);
+                    snprintf(ts->ac_match_desc[ts->ac_match_count], 128, "%s %s",
+                        instant ? "[now]" : "[next]", kBuiltinSlash[i].desc);
+                } else {
+                    snprintf(ts->ac_match_desc[ts->ac_match_count], 128, "%s", kBuiltinSlash[i].desc);
+                }
                 ts->ac_match_count++;
             }
         }
@@ -1182,6 +1193,53 @@ static void format_model_display_id(const PiModelInfo *m, int max_w, char *out, 
     out[head_len + 1] = '.';
     memcpy(out + head_len + 2, buf + len - (size_t)tail_len, (size_t)tail_len);
     out[head_len + 2 + tail_len] = '\0';
+}
+
+static void fmt_relative_age(int64_t mtime_sec, char *buf, size_t cap) {
+    if (mtime_sec <= 0) { snprintf(buf, cap, "-"); return; }
+    int64_t diff = (int64_t)time(NULL) - mtime_sec;
+    if (diff < 0) diff = 0;
+    if (diff < 60) snprintf(buf, cap, "now");
+    else if (diff < 3600) snprintf(buf, cap, "%lldm ago", (long long)(diff / 60));
+    else if (diff < 86400) snprintf(buf, cap, "%lldh ago", (long long)(diff / 3600));
+    else if (diff < 86400 * 14) snprintf(buf, cap, "%lldd ago", (long long)(diff / 86400));
+    else snprintf(buf, cap, "%lldw ago", (long long)(diff / (86400 * 7)));
+}
+
+static size_t collect_filtered_resumes(const TuiState *ts, size_t *out_indices, size_t cap) {
+    const char *q = ts->modal_query.data ? ts->modal_query.data : "";
+    size_t n = 0;
+    for (size_t i = 0; i < ts->resume_count && n < cap; i++) {
+        const PiSessionMeta *m = &ts->resume_items[i];
+        if (q[0]) {
+            const char *base = m->path ? strrchr(m->path, '/') : NULL;
+            base = base ? base + 1 : (m->path ? m->path : "");
+            char combo[512];
+            snprintf(combo, sizeof(combo), "%s %s %s %s",
+                m->name ? m->name : "",
+                m->first_prompt ? m->first_prompt : "",
+                m->session_id ? m->session_id : "",
+                base);
+            if (!matches_all_tokens(combo, q)) continue;
+        }
+        out_indices[n++] = i;
+    }
+    return n;
+}
+
+static void clear_resume_items(TuiState *ts) {
+    for (size_t i = 0; i < ts->resume_count; i++) {
+        pi_session_free_meta(&ts->resume_items[i]);
+    }
+    ts->resume_count = 0;
+}
+
+static int cmp_resume_meta_desc(const void *a, const void *b) {
+    const PiSessionMeta *ma = (const PiSessionMeta *)a;
+    const PiSessionMeta *mb = (const PiSessionMeta *)b;
+    if (mb->mtime_sec > ma->mtime_sec) return 1;
+    if (mb->mtime_sec < ma->mtime_sec) return -1;
+    return 0;
 }
 
 /* ---------- Modal Renderer ---------- */
@@ -1504,32 +1562,69 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
         }
         *show_cur_out = false;
     } else if (ts->modal == MODAL_RESUME) {
+        size_t idxs[128];
+        size_t fn = collect_filtered_resumes(ts, idxs, 128);
         StrBuf hdr; sb_init(&hdr);
-        sb_printf(&hdr, "%s\x1b[1mResume Session%s%s  %s[Enter load · Esc close]%s",
-            PI_FG_CYAN, PI_RST, PI_BG_MODAL, PI_FG_DIM, PI_BG_MODAL);
+        sb_printf(&hdr, "%s\x1b[1mResume Session (%zu/%zu)%s%s  %s[type to filter · Enter load · Esc close]%s",
+            PI_FG_CYAN, fn, ts->resume_count, PI_RST, PI_BG_MODAL, PI_FG_DIM, PI_BG_MODAL);
         sb_reset(&ln); pi_append_padded_line(&ln, hdr.data, PI_BG_MODAL, w, 1);
         pi_screen_push_line(sc, ln.data);
         sb_free(&hdr);
-        if (ts->resume_count == 0) {
+
+        const char *q = ts->modal_query.data ? ts->modal_query.data : "";
+        StrBuf qline; sb_init(&qline);
+        sb_printf(&qline, "%s> %s%s", PI_FG_AMBER, PI_FG_TEXT, q);
+        sb_reset(&ln); pi_append_padded_line(&ln, qline.data, PI_BG_MODAL, w, 1);
+        pi_screen_push_line(sc, ln.data);
+        sb_free(&qline);
+        *cur_row_out = base_row_1idx + 1;
+        *cur_col_out = 4 + (int)pi_utf8_display_width(q);
+        *show_cur_out = true;
+
+        if (fn == 0) {
             StrBuf em; sb_init(&em);
-            sb_printf(&em, "%s(no saved sessions for this directory)", PI_FG_DIM);
+            sb_printf(&em, "%s%s", PI_FG_DIM,
+                ts->resume_count == 0 ? "(no saved sessions for this directory)" : "(no matching sessions)");
             sb_reset(&ln); pi_append_padded_line(&ln, em.data, PI_BG_MODAL, w, 2);
             sb_free(&em);
             pi_screen_push_line(sc, ln.data);
         } else {
-            int max_show = 8;
+            int max_show = 10;
+            if (ts->modal_sel >= (int)fn) ts->modal_sel = (int)fn - 1;
+            if (ts->modal_sel < 0) ts->modal_sel = 0;
             if (ts->modal_sel < ts->modal_scroll) ts->modal_scroll = ts->modal_sel;
             if (ts->modal_sel >= ts->modal_scroll + max_show) ts->modal_scroll = ts->modal_sel - max_show + 1;
-            for (int i = 0; i < max_show && (size_t)(ts->modal_scroll + i) < ts->resume_count; i++) {
-                int idx = ts->modal_scroll + i;
-                const char *base = strrchr(ts->resume_files[idx], '/');
-                base = base ? base + 1 : ts->resume_files[idx];
-                const char *bg = (idx == ts->modal_sel) ? PI_BG_SEL : PI_BG_MODAL;
-                sb_reset(&ln); pi_append_padded_line(&ln, base, bg, w, 2);
+            int title_w = w - 28;
+            if (title_w < 16) title_w = 16;
+            for (int i = 0; i < max_show && (size_t)(ts->modal_scroll + i) < fn; i++) {
+                const PiSessionMeta *m = &ts->resume_items[idxs[ts->modal_scroll + i]];
+                const char *bg = ((ts->modal_scroll + i) == ts->modal_sel) ? PI_BG_SEL : PI_BG_MODAL;
+                char age[16];
+                fmt_relative_age(m->mtime_sec, age, sizeof(age));
+                const char *raw_title = (m->name && m->name[0]) ? m->name : "Untitled session";
+                char tbuf[128];
+                size_t tlen = strlen(raw_title);
+                if ((int)tlen > title_w) {
+                    size_t cut = (size_t)(title_w > 3 ? title_w - 3 : title_w);
+                    if (cut >= sizeof(tbuf) - 4) cut = sizeof(tbuf) - 4;
+                    while (cut > 0 && ((unsigned char)raw_title[cut] & 0xC0) == 0x80) cut--;
+                    memcpy(tbuf, raw_title, cut);
+                    memcpy(tbuf + cut, "...", 4);
+                } else {
+                    snprintf(tbuf, sizeof(tbuf), "%s", raw_title);
+                }
+                char sid[12];
+                snprintf(sid, sizeof(sid), "%.8s", (m->session_id && m->session_id[0]) ? m->session_id : "-");
+                StrBuf row; sb_init(&row);
+                sb_printf(&row, "%s%-7s%s  %s%-*s%s  %s%3zum  %s%s",
+                    PI_FG_DIM, age, bg,
+                    PI_FG_TEXT, title_w, tbuf, bg,
+                    PI_FG_CYAN, m->msg_count, sid, bg);
+                sb_reset(&ln); pi_append_padded_line(&ln, row.data, bg, w, 2);
                 pi_screen_push_line(sc, ln.data);
+                sb_free(&row);
             }
         }
-        *show_cur_out = false;
     } else if (ts->modal == MODAL_SETTINGS) {
         StrBuf hdr; sb_init(&hdr);
         sb_printf(&hdr, "%s\x1b[1mSettings%s%s  %s[Enter toggle · Esc close]%s",
@@ -1627,8 +1722,10 @@ static int modal_height(const TuiState *ts) {
             return 1 + show;
         }
         case MODAL_RESUME: {
-            int show = ts->resume_count == 0 ? 1 : (ts->resume_count > 8 ? 8 : (int)ts->resume_count);
-            return 1 + show;
+            size_t idxs[128];
+            size_t fn = collect_filtered_resumes(ts, idxs, 128);
+            int show = fn == 0 ? 1 : (fn > 10 ? 10 : (int)fn);
+            return 2 + show;
         }
         case MODAL_SETTINGS: return 4;
         case MODAL_HOTKEYS: return 14;
@@ -1892,6 +1989,18 @@ static void render_frame(TuiState *ts) {
     StrBuf left1; sb_init(&left1);
     sb_printf(&left1, "%s%s", PI_FG_DIM, ts->ag->cwd ? ts->ag->cwd : ".");
     if (ts->git_branch[0]) sb_printf(&left1, " (%s)", ts->git_branch);
+    if (ts->ag->session.name && ts->ag->session.name[0]) {
+        sb_puts(&left1, " · ");
+        size_t sn = strlen(ts->ag->session.name);
+        if (sn > 32) {
+            size_t cut = 29;
+            while (cut > 0 && ((unsigned char)ts->ag->session.name[cut] & 0xC0) == 0x80) cut--;
+            sb_putn(&left1, ts->ag->session.name, cut);
+            sb_puts(&left1, "...");
+        } else {
+            sb_puts(&left1, ts->ag->session.name);
+        }
+    }
     sb_puts(&left1, PI_RST);
 
     const char *toast = (pi_now_ms() < ts->toast_until_ms && ts->toast[0]) ? ts->toast : "";
@@ -2285,6 +2394,7 @@ static bool tui_is_instant_busy_slash(const char *trimmed) {
 
     if (clen == 4 && strncmp(s, "help", 4) == 0) return true;
     if (clen == 4 && strncmp(s, "copy", 4) == 0) return true;
+    if (clen == 5 && strncmp(s, "paste", 5) == 0) return true;
     if (clen == 3 && strncmp(s, "ext", 3) == 0) return true;
     if (clen == 3 && strncmp(s, "mcp", 3) == 0) return true;
     if (clen == 9 && strncmp(s, "subagents", 9) == 0) return true;
@@ -2734,12 +2844,22 @@ static void open_model_modal(TuiState *ts) {
 }
 
 static void open_resume_modal(TuiState *ts) {
-    for (size_t i = 0; i < ts->resume_count; i++) free(ts->resume_files[i]);
-    ts->resume_count = 0;
+    clear_resume_items(ts);
     size_t cnt = 0;
     char **list = pi_session_list(ts->ag->cwd, &cnt);
-    for (size_t i = 0; i < cnt && i < 128; i++) ts->resume_files[ts->resume_count++] = pi_strdup(list[i]);
+    for (size_t i = 0; i < cnt && ts->resume_count < 128; i++) {
+        PiSessionMeta meta;
+        if (pi_session_read_meta(list[i], &meta)) {
+            ts->resume_items[ts->resume_count++] = meta;
+        } else {
+            pi_session_free_meta(&meta);
+        }
+    }
     pi_session_free_list(list, cnt);
+    if (ts->resume_count > 1) {
+        qsort(ts->resume_items, ts->resume_count, sizeof(PiSessionMeta), cmp_resume_meta_desc);
+    }
+    sb_reset(&ts->modal_query);
     ts->modal = MODAL_RESUME;
     ts->modal_sel = 0;
     ts->modal_scroll = 0;
@@ -3093,12 +3213,30 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
             ts->modal = MODAL_NONE;
         }
     } else if (ts->modal == MODAL_RESUME) {
+        size_t idxs[128];
+        size_t fn = collect_filtered_resumes(ts, idxs, 128);
         if (ev.kind == KEY_UP && ts->modal_sel > 0) ts->modal_sel--;
-        else if (ev.kind == KEY_DOWN && ts->modal_sel + 1 < (int)ts->resume_count) ts->modal_sel++;
-        else if (ev.kind == KEY_ENTER && ts->resume_count > 0) {
-            if (pi_session_load(&ts->ag->session, ts->resume_files[ts->modal_sel])) {
+        else if (ev.kind == KEY_DOWN && ts->modal_sel + 1 < (int)fn) ts->modal_sel++;
+        else if (ev.kind == KEY_PGUP) { ts->modal_sel -= 8; if (ts->modal_sel < 0) ts->modal_sel = 0; }
+        else if (ev.kind == KEY_PGDN) { ts->modal_sel += 8; if (ts->modal_sel >= (int)fn) ts->modal_sel = fn > 0 ? (int)fn - 1 : 0; }
+        else if (ev.kind == KEY_HOME) { ts->modal_sel = 0; ts->modal_scroll = 0; }
+        else if (ev.kind == KEY_END) { ts->modal_sel = fn > 0 ? (int)fn - 1 : 0; }
+        else if (ev.kind == KEY_BACKSPACE && ts->modal_query.len > 0) {
+            ts->modal_query.data[--ts->modal_query.len] = '\0';
+            ts->modal_sel = 0;
+            ts->modal_scroll = 0;
+        } else if (ev.kind == KEY_CHAR) {
+            sb_putc(&ts->modal_query, (char)ev.ch);
+            ts->modal_sel = 0;
+            ts->modal_scroll = 0;
+        } else if (ev.kind == KEY_ENTER && fn > 0 && ts->modal_sel >= 0 && (size_t)ts->modal_sel < fn) {
+            const PiSessionMeta *pick = &ts->resume_items[idxs[ts->modal_sel]];
+            if (pi_session_load(&ts->ag->session, pick->path)) {
+                ts->ag->last_turn_ctx_tokens = (int64_t)pi_agent_estimate_tokens(ts->ag);
                 populate_items_from_session(ts);
-                set_toast(ts, "Loaded session");
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Resumed: %s", (pick->name && pick->name[0]) ? pick->name : "session");
+                set_toast(ts, msg);
             }
             ts->modal = MODAL_NONE;
         }
@@ -3645,7 +3783,9 @@ static void apply_autocomplete(TuiState *ts, bool execute_if_slash) {
         sb_puts(&ts->editor, pick);
         ts->cursor = ts->editor.len;
         ts->ac_active = false;
-        if (execute_if_slash) {
+        bool needs_arg = (strcmp(pick, "/steer") == 0 || strcmp(pick, "/queue") == 0 ||
+                          strcmp(pick, "/name") == 0 || strcmp(pick, "/goal") == 0);
+        if (execute_if_slash && !needs_arg) {
             char *line = pi_strdup(ts->editor.data);
             sb_reset(&ts->editor);
             ts->cursor = 0;
@@ -3945,7 +4085,7 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
     sb_free(&ts.skill_summary);
     for (int i = 0; i < ts.hist_count; i++) free(ts.history[i]);
     for (size_t i = 0; i < ts.ac_file_count; i++) free(ts.ac_files[i]);
-    for (size_t i = 0; i < ts.resume_count; i++) free(ts.resume_files[i]);
+    clear_resume_items(&ts);
     tui_queue_clear(ts.steer_queue, &ts.steer_count);
     tui_queue_clear(ts.queued_prompts, &ts.queued_count);
     return 0;

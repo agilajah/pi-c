@@ -4562,6 +4562,79 @@ static void test_dropped_paths_and_media_context(void) {
     rmdir(dir);
 }
 
+static void test_human_readable_sessions(void) {
+    char *t1 = pi_session_make_title("  Fix auth\n  refresh   token bug  ");
+    ASSERT_STREQ(t1, "Fix auth refresh token bug", "title collapses whitespace and newlines");
+    free(t1);
+
+    char *t2 = pi_session_make_title("<file path=\"a.c\">\nint x;\n</file>\n@\"/tmp/Screen Recording 1.mov\" Explain this bug");
+    ASSERT_STREQ(t2, "Explain this bug", "title strips expanded file blocks and leading @\"path\"");
+    free(t2);
+
+    char *t3 = pi_session_make_title("[attached video: /tmp/demo.mov (12 MB)]\n@/tmp/demo.mov");
+    ASSERT_STREQ(t3, "Discuss demo.mov", "title falls back to attachment basename when prompt has no text");
+    free(t3);
+
+    char *t4 = pi_session_make_title("This is a very long first user prompt describing a complex multi-file refactor across several backend services");
+    ASSERT_TRUE(t4 && strlen(t4) <= 64 && strstr(t4, "...") != NULL,
+                "long title truncates cleanly with ellipsis");
+    free(t4);
+
+    char tmpl[] = "/tmp/pi_sess_meta_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "session meta temp dir created");
+    if (!dir) return;
+
+    char *prev_override = getenv("PI_SESSION_DIR") ? pi_strdup(getenv("PI_SESSION_DIR")) : NULL;
+    setenv("PI_SESSION_DIR", dir, 1);
+
+    PiSession s1;
+    pi_session_init(&s1, dir, true);
+    ASSERT_TRUE(pi_session_create(&s1, "claude-sonnet-4-5"), "create session 1");
+    PiMessage m1; pi_msg_init(&m1, PI_ROLE_USER); pi_msg_add_text(&m1, "Fix authentication refresh token bug");
+    pi_session_append_msg(&s1, &m1, NULL); pi_msg_free(&m1);
+    PiMessage m2; pi_msg_init(&m2, PI_ROLE_ASSISTANT); pi_msg_add_text(&m2, "On it.");
+    pi_session_append_msg(&s1, &m2, NULL); pi_msg_free(&m2);
+    char *p1 = pi_strdup(s1.path);
+    pi_session_free(&s1);
+
+    PiSession s2;
+    pi_session_init(&s2, dir, true);
+    ASSERT_TRUE(pi_session_create(&s2, "claude-sonnet-4-5"), "create session 2");
+    PiMessage m3; pi_msg_init(&m3, PI_ROLE_USER); pi_msg_add_text(&m3, "Initial question");
+    pi_session_append_msg(&s2, &m3, NULL); pi_msg_free(&m3);
+    pi_session_set_name(&s2, "Custom Session Name");
+    char *p2 = pi_strdup(s2.path);
+    pi_session_free(&s2);
+
+    PiSessionMeta meta1, meta2;
+    ASSERT_TRUE(pi_session_read_meta(p1, &meta1), "read meta 1");
+    ASSERT_STREQ(meta1.name, "Fix authentication refresh token bug", "auto title derived from first user message");
+    ASSERT_TRUE(meta1.msg_count == 2, "meta 1 msg_count == 2");
+    ASSERT_TRUE(meta1.mtime_sec > 0, "meta 1 has mtime");
+    pi_session_free_meta(&meta1);
+
+    ASSERT_TRUE(pi_session_read_meta(p2, &meta2), "read meta 2");
+    ASSERT_STREQ(meta2.name, "Custom Session Name", "explicit session_info name wins");
+    ASSERT_TRUE(meta2.msg_count == 1, "meta 2 msg_count == 1");
+    pi_session_free_meta(&meta2);
+
+    char *r1 = pi_session_resolve_path(dir, "refresh token");
+    ASSERT_STREQ(r1, p1, "resolve session by auto-derived title");
+    free(r1);
+
+    char *r2 = pi_session_resolve_path(dir, "Custom Session");
+    ASSERT_STREQ(r2, p2, "resolve session by explicit name");
+    free(r2);
+
+    if (prev_override) { setenv("PI_SESSION_DIR", prev_override, 1); free(prev_override); }
+    else unsetenv("PI_SESSION_DIR");
+
+    unlink(p1); unlink(p2);
+    free(p1); free(p2);
+    rmdir(dir);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4601,6 +4674,7 @@ int main(void) {
     test_bash_child_detached_session();
     test_screen_selection_and_copy();
     test_dropped_paths_and_media_context();
+    test_human_readable_sessions();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
