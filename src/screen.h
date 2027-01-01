@@ -44,6 +44,11 @@ void pi_screen_begin(PiScreen *sc);
 void pi_screen_push_line(PiScreen *sc, const char *line);
 void pi_screen_flush(const PiScreen *sc, int cursor_row, int cursor_col, bool show_cursor);
 
+/* Mouse drag-selection helpers (ANSI & UTF-8 aware) */
+char *pi_screen_extract_selection(const PiScreen *sc, int r0, int c0, int r1, int c1);
+void pi_screen_apply_selection(PiScreen *sc, int r0, int c0, int r1, int c1);
+void pi_screen_copy_osc52(const char *text);
+
 /* UTF-8 / ANSI helpers */
 size_t pi_utf8_display_width(const char *s);
 void pi_append_padded_line(StrBuf *dst, const char *text, const char *bg_ansi, int width, int pad_x);

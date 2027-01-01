@@ -4433,6 +4433,135 @@ static void test_bash_child_detached_session(void) {
     }
 }
 
+static void test_screen_selection_and_copy(void) {
+    PiScreen sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.rows = 4;
+    sc.cols = 40;
+    pi_screen_push_line(&sc, "\x1b[38;2;110;200;220mHello\x1b[0m world      ");
+    pi_screen_push_line(&sc, "\x1b[1mLine two\x1b[0m here      ");
+    pi_screen_push_line(&sc, "Kopi \xE2\x98\x95 hangat");
+
+    char *s1 = pi_screen_extract_selection(&sc, 0, 6, 0, 39);
+    ASSERT_STREQ(s1, "world", "single-line selection strips ANSI and trailing spaces");
+    free(s1);
+
+    char *s2 = pi_screen_extract_selection(&sc, 1, 7, 0, 6);
+    ASSERT_STREQ(s2, "world\nLine two", "reversed multi-line selection extracts accurately");
+    free(s2);
+
+    char *s3 = pi_screen_extract_selection(&sc, 2, 0, 2, 12);
+    ASSERT_STREQ(s3, "Kopi \xE2\x98\x95 hangat", "UTF-8 selection preserves multibyte glyph");
+    free(s3);
+
+    size_t w_before = pi_utf8_display_width(sc.lines[0]);
+    pi_screen_apply_selection(&sc, 0, 0, 0, 8);
+    ASSERT_TRUE(strstr(sc.lines[0], "\x1b[7m") != NULL && strstr(sc.lines[0], "\x1b[27m") != NULL,
+                "apply_selection inserts reverse-video markers");
+    ASSERT_TRUE(pi_utf8_display_width(sc.lines[0]) == w_before,
+                "apply_selection keeps display width unchanged");
+
+    for (size_t i = 0; i < sc.line_count; i++) free(sc.lines[i]);
+    free(sc.lines);
+}
+
+static void test_dropped_paths_and_media_context(void) {
+    char tmpl[] = "/tmp/pi_drop_test_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "drop test temp dir created");
+    if (!dir) return;
+
+    char vid_path[512], img_path[512], txt_path[512];
+    snprintf(vid_path, sizeof(vid_path), "%s/Screen Recording 1.mov", dir);
+    snprintf(img_path, sizeof(img_path), "%s/Shot 1.png", dir);
+    snprintf(txt_path, sizeof(txt_path), "%s/notes 1.txt", dir);
+
+    FILE *fv = fopen(vid_path, "wb");
+    if (fv) { unsigned char d[8] = {0, 0, 0, 0x18, 'f', 't', 'y', 'p'}; fwrite(d, 1, 8, fv); fclose(fv); }
+    FILE *fi = fopen(img_path, "wb");
+    if (fi) { unsigned char d[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}; fwrite(d, 1, 8, fi); fclose(fi); }
+    FILE *ft = fopen(txt_path, "wb");
+    if (ft) { fputs("hello note\n", ft); fclose(ft); }
+
+    /* 1. Single-quoted dropped path */
+    StrBuf q1; sb_init(&q1);
+    sb_printf(&q1, "'%s'", vid_path);
+    StrBuf norm; sb_init(&norm);
+    size_t cnt = 0; char fname[128] = {0};
+    ASSERT_TRUE(pi_normalize_dropped_paths(q1.data, &norm, &cnt, fname, sizeof(fname)),
+                "normalizes single-quoted dropped video path");
+    ASSERT_TRUE(cnt == 1 && strcmp(fname, "Screen Recording 1.mov") == 0,
+                "single-quoted path count and basename match");
+    ASSERT_TRUE(norm.data && strstr(norm.data, "@\"") != NULL && strstr(norm.data, "Screen Recording 1.mov\"") != NULL,
+                "quoted @\"path\" emitted for path with spaces");
+    sb_free(&q1); sb_free(&norm);
+
+    /* 2. Backslash-escaped spaces */
+    StrBuf esc; sb_init(&esc);
+    for (const char *p = vid_path; *p; p++) {
+        if (*p == ' ') sb_putc(&esc, '\\');
+        sb_putc(&esc, *p);
+    }
+    sb_init(&norm);
+    ASSERT_TRUE(pi_normalize_dropped_paths(esc.data, &norm, &cnt, fname, sizeof(fname)),
+                "normalizes backslash-escaped dropped path");
+    ASSERT_TRUE(cnt == 1, "escaped path count is 1");
+    sb_free(&esc); sb_free(&norm);
+
+    /* 3. file:// URI with %20 */
+    StrBuf uri; sb_init(&uri);
+    sb_puts(&uri, "file://");
+    for (const char *p = img_path; *p; p++) {
+        if (*p == ' ') sb_puts(&uri, "%20");
+        else sb_putc(&uri, *p);
+    }
+    sb_init(&norm);
+    ASSERT_TRUE(pi_normalize_dropped_paths(uri.data, &norm, &cnt, fname, sizeof(fname)),
+                "normalizes file:// URI dropped image path");
+    ASSERT_TRUE(cnt == 1 && strcmp(fname, "Shot 1.png") == 0,
+                "file:// URI basename decoded");
+    sb_free(&uri); sb_free(&norm);
+
+    /* 4. Multi-file drop */
+    StrBuf multi; sb_init(&multi);
+    sb_printf(&multi, "'%s' '%s'\n", vid_path, txt_path);
+    sb_init(&norm);
+    ASSERT_TRUE(pi_normalize_dropped_paths(multi.data, &norm, &cnt, fname, sizeof(fname)),
+                "normalizes multiple dropped files");
+    ASSERT_TRUE(cnt == 2, "multi-file drop count is 2");
+    sb_free(&multi); sb_free(&norm);
+
+    /* 5. Normal text/code paste must NOT be rewritten */
+    sb_init(&norm);
+    ASSERT_TRUE(!pi_normalize_dropped_paths("hello world from clipboard", &norm, &cnt, fname, sizeof(fname)),
+                "ignores plain text paste");
+    ASSERT_TRUE(!pi_normalize_dropped_paths("/does/not/exist/file.mov", &norm, &cnt, fname, sizeof(fname)),
+                "ignores nonexistent path");
+    sb_free(&norm);
+
+    /* 6. Quoted @path expansion safely handles video/text/image */
+    StrBuf prompt; sb_init(&prompt);
+    sb_printf(&prompt, "Check @\"%s\" and @\"%s\" and @\"%s\"", vid_path, img_path, txt_path);
+    char *exp = pi_context_expand_at_files(dir, prompt.data, NULL, 0);
+    ASSERT_TRUE(exp && strstr(exp, "[attached video:") != NULL, "video expands to metadata tag");
+    ASSERT_TRUE(exp && strstr(exp, "ftyp") == NULL, "video raw binary bytes are NOT dumped");
+    ASSERT_TRUE(exp && strstr(exp, "[attached image:") != NULL, "image expands to image tag");
+    ASSERT_TRUE(exp && strstr(exp, "hello note") != NULL, "text file with spaces expands inline");
+    free(exp);
+
+    PiMessage pm;
+    pi_msg_init(&pm, PI_ROLE_USER);
+    size_t nimg = pi_context_attach_images(dir, prompt.data, NULL, 0, &pm);
+    ASSERT_TRUE(nimg == 1, "quoted @image attaches as PI_BLOCK_IMAGE");
+    pi_msg_free(&pm);
+    sb_free(&prompt);
+
+    unlink(vid_path);
+    unlink(img_path);
+    unlink(txt_path);
+    rmdir(dir);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4470,6 +4599,8 @@ int main(void) {
     test_compaction_prune_and_sliding_tail();
     test_context_overflow_detection();
     test_bash_child_detached_session();
+    test_screen_selection_and_copy();
+    test_dropped_paths_and_media_context();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -1,10 +1,12 @@
 #include "context.h"
 #include "packages.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static char *find_git_root(const char *cwd) {
     char *home = pi_home_dir();
@@ -291,27 +293,273 @@ const char *pi_image_mime_for_path(const char *path) {
     return NULL;
 }
 
-static void attach_file(const char *cwd, const char *ref, StrBuf *out) {
-    if (pi_image_mime_for_path(ref)) {
-        char *full = pi_path_resolve(cwd, ref);
-        if (pi_file_exists(full) && !pi_is_dir(full)) {
-            sb_printf(out, "\n[attached image: %s]\n", ref);
+const char *pi_media_kind_for_path(const char *path) {
+    if (!path) return NULL;
+    const char *base = strrchr(path, '/');
+    const char *dot = strrchr(base ? base + 1 : path, '.');
+    if (!dot) return NULL;
+    static const char *const kImg[] = {
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif",
+        ".bmp", ".tiff", ".tif", ".ico", ".avif", NULL
+    };
+    static const char *const kVid[] = {
+        ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".wmv",
+        ".flv", ".mpeg", ".mpg", NULL
+    };
+    static const char *const kAud[] = {
+        ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".flac", NULL
+    };
+    static const char *const kDoc[] = {
+        ".pdf", ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls",
+        ".pages", ".key", ".numbers", NULL
+    };
+    static const char *const kArc[] = {
+        ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+        ".dmg", ".pkg", ".iso", ".wasm", ".bin", ".exe", ".dylib", ".so", ".a", NULL
+    };
+    for (int i = 0; kImg[i]; i++) if (pi_strcasecmp(dot, kImg[i]) == 0) return "image";
+    for (int i = 0; kVid[i]; i++) if (pi_strcasecmp(dot, kVid[i]) == 0) return "video";
+    for (int i = 0; kAud[i]; i++) if (pi_strcasecmp(dot, kAud[i]) == 0) return "audio";
+    for (int i = 0; kDoc[i]; i++) if (pi_strcasecmp(dot, kDoc[i]) == 0) return "document";
+    for (int i = 0; kArc[i]; i++) if (pi_strcasecmp(dot, kArc[i]) == 0) return "archive";
+    return NULL;
+}
+
+static void format_byte_size(off_t bytes, char *buf, size_t cap) {
+    if (bytes >= 1024 * 1024) {
+        snprintf(buf, cap, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+    } else if (bytes >= 1024) {
+        snprintf(buf, cap, "%.1f KB", (double)bytes / 1024.0);
+    } else {
+        snprintf(buf, cap, "%lld B", (long long)bytes);
+    }
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static char *decode_file_uri_inplace(const char *s) {
+    if (!s) return NULL;
+    const char *p = s;
+    bool is_uri = false;
+    if (pi_starts_with(p, "file://localhost/")) {
+        p += strlen("file://localhost");
+        is_uri = true;
+    } else if (pi_starts_with(p, "file:///")) {
+        p += strlen("file://");
+        is_uri = true;
+    }
+    if (!is_uri) return pi_strdup(s);
+    StrBuf out;
+    sb_init(&out);
+    while (*p) {
+        if (*p == '%' && p[1] && p[2]) {
+            int hi = hex_val(p[1]), lo = hex_val(p[2]);
+            if (hi >= 0 && lo >= 0) {
+                sb_putc(&out, (char)((hi << 4) | lo));
+                p += 3;
+                continue;
+            }
         }
+        sb_putc(&out, *p++);
+    }
+    return sb_take(&out);
+}
+
+static bool extract_at_ref(const char *p, char **ref_out, const char **next_out) {
+    if (!p || *p != '@') return false;
+    const char *s = p + 1;
+    StrBuf raw;
+    sb_init(&raw);
+    if (*s == '"' || *s == '\'') {
+        char q = *s++;
+        while (*s && *s != q) {
+            if (q == '"' && *s == '\\' && s[1]) {
+                s++;
+                sb_putc(&raw, *s++);
+                continue;
+            }
+            sb_putc(&raw, *s++);
+        }
+        if (*s != q) {
+            sb_free(&raw);
+            return false;
+        }
+        s++;
+    } else {
+        while (*s && *s != ' ' && *s != '\n' && *s != '\t' && *s != ',' && *s != ')') {
+            if (*s == '\\' && s[1] && *s != '\n') {
+                s++;
+                sb_putc(&raw, *s++);
+                continue;
+            }
+            sb_putc(&raw, *s++);
+        }
+    }
+    if (raw.len == 0) {
+        sb_free(&raw);
+        return false;
+    }
+    char *decoded = decode_file_uri_inplace(raw.data);
+    sb_free(&raw);
+    *ref_out = decoded;
+    *next_out = s;
+    return decoded && decoded[0];
+}
+
+static bool path_needs_quotes(const char *p) {
+    for (const char *s = p; *s; s++) {
+        if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '"' || *s == '\'' || *s == ',' || *s == ')') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool pi_normalize_dropped_paths(const char *raw, StrBuf *out, size_t *out_count, char *first_name_out, size_t first_name_cap) {
+    if (!raw || !out) return false;
+    if (out_count) *out_count = 0;
+    if (first_name_out && first_name_cap > 0) first_name_out[0] = '\0';
+
+    const char *p = raw;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (!*p) return false;
+
+    char *home = pi_home_dir();
+    char *paths[32];
+    size_t count = 0;
+    bool valid = true;
+
+    while (*p) {
+        if (count >= 32) { valid = false; break; }
+        StrBuf tok;
+        sb_init(&tok);
+        if (*p == '\'' || *p == '"') {
+            char q = *p++;
+            while (*p && *p != q) {
+                if (q == '"' && *p == '\\' && p[1]) {
+                    p++;
+                    sb_putc(&tok, *p++);
+                    continue;
+                }
+                sb_putc(&tok, *p++);
+            }
+            if (*p != q) { sb_free(&tok); valid = false; break; }
+            p++;
+        } else {
+            while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+                if (*p == '\\' && p[1] && p[1] != '\n') {
+                    p++;
+                    sb_putc(&tok, *p++);
+                    continue;
+                }
+                sb_putc(&tok, *p++);
+            }
+        }
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+
+        if (tok.len == 0) { sb_free(&tok); valid = false; break; }
+        char *decoded = decode_file_uri_inplace(tok.data);
+        sb_free(&tok);
+        if (!decoded) { valid = false; break; }
+
+        char *resolved = NULL;
+        if (pi_starts_with(decoded, "~/") && home) {
+            resolved = pi_path_join(home, decoded + 2);
+            free(decoded);
+        } else {
+            resolved = decoded;
+        }
+        struct stat st;
+        if (!resolved || resolved[0] != '/' || stat(resolved, &st) != 0) {
+            free(resolved);
+            valid = false;
+            break;
+        }
+        paths[count++] = resolved;
+    }
+    free(home);
+
+    if (!valid || count == 0) {
+        for (size_t i = 0; i < count; i++) free(paths[i]);
+        return false;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        if (path_needs_quotes(paths[i])) {
+            sb_puts(out, "@\"");
+            for (const char *s = paths[i]; *s; s++) {
+                if (*s == '"' || *s == '\\') sb_putc(out, '\\');
+                sb_putc(out, *s);
+            }
+            sb_puts(out, "\" ");
+        } else {
+            sb_putc(out, '@');
+            sb_puts(out, paths[i]);
+            sb_putc(out, ' ');
+        }
+    }
+    if (out_count) *out_count = count;
+    if (first_name_out && first_name_cap > 0) {
+        const char *base = strrchr(paths[0], '/');
+        base = base ? base + 1 : paths[0];
+        snprintf(first_name_out, first_name_cap, "%s", base);
+    }
+    for (size_t i = 0; i < count; i++) free(paths[i]);
+    return true;
+}
+
+static void attach_file(const char *cwd, const char *ref, StrBuf *out) {
+    char *full = pi_path_resolve(cwd, ref);
+    struct stat st;
+    if (stat(full, &st) != 0) {
         free(full);
         return;
     }
-    char *full = pi_path_resolve(cwd, ref);
+    if (S_ISDIR(st.st_mode)) {
+        sb_printf(out, "\n[attached directory: %s]\n", ref);
+        free(full);
+        return;
+    }
+    if (pi_image_mime_for_path(ref)) {
+        sb_printf(out, "\n[attached image: %s]\n", ref);
+        free(full);
+        return;
+    }
+    const char *kind = pi_media_kind_for_path(ref);
+    if (kind) {
+        char sz[32];
+        format_byte_size(st.st_size, sz, sizeof(sz));
+        sb_printf(out, "\n[attached %s: %s (%s)]\n", kind, ref, sz);
+        free(full);
+        return;
+    }
     size_t len = 0;
     char *content = pi_read_file(full, &len);
+    free(full);
     if (content) {
-        if (len > 32768) len = 32768;
-        sb_printf(out, "\n<file path=\"%s\">\n", ref);
-        sb_putn(out, content, len);
-        if (len > 0 && content[len - 1] != '\n') sb_putc(out, '\n');
-        sb_puts(out, "</file>\n");
+        size_t probe = len < 512 ? len : 512;
+        bool is_bin = false;
+        for (size_t i = 0; i < probe; i++) {
+            if (content[i] == '\0') { is_bin = true; break; }
+        }
+        if (is_bin) {
+            char sz[32];
+            format_byte_size((off_t)len, sz, sizeof(sz));
+            sb_printf(out, "\n[attached binary file: %s (%s)]\n", ref, sz);
+        } else {
+            if (len > 32768) len = 32768;
+            sb_printf(out, "\n<file path=\"%s\">\n", ref);
+            sb_putn(out, content, len);
+            if (len > 0 && content[len - 1] != '\n') sb_putc(out, '\n');
+            sb_puts(out, "</file>\n");
+        }
         free(content);
     }
-    free(full);
 }
 
 static bool attach_single_image(const char *cwd, const char *ref, PiMessage *msg) {
@@ -353,16 +601,14 @@ size_t pi_context_attach_images(
     const char *p = prompt;
     while (*p) {
         if (*p == '@' && (p == prompt || p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t')) {
-            const char *start = p + 1;
-            const char *end = start;
-            while (*end && *end != ' ' && *end != '\n' && *end != '\t' && *end != ',' && *end != ')') end++;
-            if (end > start) {
-                char *ref = pi_strndup(start, (size_t)(end - start));
+            char *ref = NULL;
+            const char *next = NULL;
+            if (extract_at_ref(p, &ref, &next)) {
                 if (attach_single_image(cwd, ref, msg)) added++;
                 free(ref);
+                p = next;
+                continue;
             }
-            p = end;
-            continue;
         }
         p++;
     }
@@ -376,25 +622,23 @@ char *pi_context_expand_at_files(const char *cwd, const char *prompt, const char
         attach_file(cwd, extra_files[i], &out);
     }
     if (prompt) sb_puts(&out, prompt);
-    /* Also scan inline @path tokens referencing existing files */
+    /* Also scan inline @path tokens referencing existing files (supports quotes/escapes/file://) */
     if (prompt) {
         const char *p = prompt;
         while (*p) {
             if (*p == '@' && (p == prompt || p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t')) {
-                const char *start = p + 1;
-                const char *end = start;
-                while (*end && *end != ' ' && *end != '\n' && *end != '\t' && *end != ',' && *end != ')') end++;
-                if (end > start) {
-                    char *ref = pi_strndup(start, (size_t)(end - start));
+                char *ref = NULL;
+                const char *next = NULL;
+                if (extract_at_ref(p, &ref, &next)) {
                     char *full = pi_path_resolve(cwd, ref);
-                    if (pi_file_exists(full) && !pi_is_dir(full)) {
+                    if (pi_file_exists(full)) {
                         attach_file(cwd, ref, &out);
                     }
                     free(full);
                     free(ref);
+                    p = next;
+                    continue;
                 }
-                p = end;
-                continue;
             }
             p++;
         }

@@ -44,7 +44,10 @@ typedef enum PiKeyKind {
     PI_KEY_PASTE_START,
     PI_KEY_PASTE_END,
     PI_KEY_MOUSE_UP,
-    PI_KEY_MOUSE_DOWN
+    PI_KEY_MOUSE_DOWN,
+    PI_KEY_MOUSE_PRESS,
+    PI_KEY_MOUSE_DRAG,
+    PI_KEY_MOUSE_RELEASE
 } PiKeyKind;
 
 typedef enum PiAction {

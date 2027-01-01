@@ -92,12 +92,17 @@ typedef PiKeyKind KeyKind;
 #define KEY_CTRL_W      PI_KEY_CTRL_W
 #define KEY_PASTE_START PI_KEY_PASTE_START
 #define KEY_PASTE_END   PI_KEY_PASTE_END
-#define KEY_MOUSE_UP    PI_KEY_MOUSE_UP
-#define KEY_MOUSE_DOWN  PI_KEY_MOUSE_DOWN
+#define KEY_MOUSE_UP      PI_KEY_MOUSE_UP
+#define KEY_MOUSE_DOWN    PI_KEY_MOUSE_DOWN
+#define KEY_MOUSE_PRESS   PI_KEY_MOUSE_PRESS
+#define KEY_MOUSE_DRAG    PI_KEY_MOUSE_DRAG
+#define KEY_MOUSE_RELEASE PI_KEY_MOUSE_RELEASE
 
 typedef struct KeyEvent {
     KeyKind kind;
     unsigned char ch;
+    int mx;
+    int my;
 } KeyEvent;
 
 static bool tui_is_foreground_tty(void) {
@@ -192,9 +197,17 @@ static KeyEvent poll_key(int timeout_ms) {
                     if (nx == 'M' || nx == 'm') break;
                 }
                 mseq[mlen] = '\0';
-                int btn = atoi(mseq);
-                if (btn == 64) { ev.kind = KEY_MOUSE_UP; return ev; }
-                if (btn == 65) { ev.kind = KEY_MOUSE_DOWN; return ev; }
+                int btn = 0, mx = 0, my = 0;
+                char term = 0;
+                if (sscanf(mseq, "%d;%d;%d%c", &btn, &mx, &my, &term) == 4) {
+                    ev.mx = mx;
+                    ev.my = my;
+                    if (btn == 64 && term == 'M') { ev.kind = KEY_MOUSE_UP; return ev; }
+                    if (btn == 65 && term == 'M') { ev.kind = KEY_MOUSE_DOWN; return ev; }
+                    if (term == 'm') { ev.kind = KEY_MOUSE_RELEASE; return ev; }
+                    if ((btn & 3) == 0 && (btn & 32) != 0 && term == 'M') { ev.kind = KEY_MOUSE_DRAG; return ev; }
+                    if ((btn & 3) == 0 && (btn & 32) == 0 && term == 'M') { ev.kind = KEY_MOUSE_PRESS; return ev; }
+                }
                 return ev;
             }
             /* Extended CSI sequences: e.g. 3~, 5~, 6~, 1;3C, 13;2u, 200~ */
@@ -330,9 +343,15 @@ typedef struct TuiState {
     StrBuf editor;
     size_t cursor;
     bool in_paste;
+    StrBuf paste_buf;
     char *history[200];
     int hist_count;
     int hist_idx;
+
+    /* Mouse drag-selection state */
+    bool sel_active;
+    bool sel_has;
+    int sel_r0, sel_c0, sel_r1, sel_c1;
 
     /* Autocomplete state */
     bool ac_active;
@@ -1533,25 +1552,27 @@ static void push_modal_box(PiScreen *sc, int cols, TuiState *ts, int *cur_row_ou
         }
         *show_cur_out = false;
     } else if (ts->modal == MODAL_HOTKEYS) {
-        char hk_buf[11][96];
+        char hk_buf[13][96];
         snprintf(hk_buf[0], 96, "%-13s Open model selector (/model)", pi_keybindings_label(&ts->kb, PI_ACT_MODEL_SELECTOR));
         snprintf(hk_buf[1], 96, "%-13s Cycle next model", pi_keybindings_label(&ts->kb, PI_ACT_CYCLE_MODEL));
         snprintf(hk_buf[2], 96, "%-13s Cycle thinking level (off..xhigh)", pi_keybindings_label(&ts->kb, PI_ACT_CYCLE_THINKING));
         snprintf(hk_buf[3], 96, "%-13s Expand / collapse tool output", pi_keybindings_label(&ts->kb, PI_ACT_TOGGLE_TOOLS));
         snprintf(hk_buf[4], 96, "%-13s Show / hide thinking blocks", pi_keybindings_label(&ts->kb, PI_ACT_TOGGLE_THINKING));
         snprintf(hk_buf[5], 96, "%s / %s    Scroll transcript (or mouse wheel)", pi_keybindings_label(&ts->kb, PI_ACT_SCROLL_UP), pi_keybindings_label(&ts->kb, PI_ACT_SCROLL_DOWN));
-        snprintf(hk_buf[6], 96, "%-13s Session tree / rewind (%s)", pi_keybindings_label(&ts->kb, PI_ACT_OPEN_TREE), "/tree");
-        snprintf(hk_buf[7], 96, "%-13s Fork session (%s)", pi_keybindings_label(&ts->kb, PI_ACT_FORK), "/fork");
-        snprintf(hk_buf[8], 96, "Esc           Close menu / interrupt active response");
-        snprintf(hk_buf[9], 96, "Ctrl+C/D      Clear input / exit when empty");
-        snprintf(hk_buf[10], 96, "!cmd / !!cmd  Run bash (attach / local only)");
+        snprintf(hk_buf[6], 96, "Drag mouse    Select & auto-copy text (Shift+drag for terminal)");
+        snprintf(hk_buf[7], 96, "Ctrl+V/Cmd+V  Paste image/file path (or drag-drop videos/files)");
+        snprintf(hk_buf[8], 96, "Enter/Alt+Ent Steer now / queue follow-up while AI is running");
+        snprintf(hk_buf[9], 96, "%-13s Session tree / rewind (%s) · %s fork", pi_keybindings_label(&ts->kb, PI_ACT_OPEN_TREE), "/tree", pi_keybindings_label(&ts->kb, PI_ACT_FORK));
+        snprintf(hk_buf[10], 96, "Esc           Close menu / interrupt active response");
+        snprintf(hk_buf[11], 96, "Ctrl+C/D      Clear input / exit when empty");
+        snprintf(hk_buf[12], 96, "!cmd / !!cmd  Run bash (attach / local only)");
         StrBuf hdr; sb_init(&hdr);
         sb_printf(&hdr, "%s\x1b[1mKeyboard Shortcuts%s%s  %s[Esc close · custom: keybindings.json]%s",
             PI_FG_CYAN, PI_RST, PI_BG_MODAL, PI_FG_DIM, PI_BG_MODAL);
         sb_reset(&ln); pi_append_padded_line(&ln, hdr.data, PI_BG_MODAL, w, 1);
         pi_screen_push_line(sc, ln.data);
         sb_free(&hdr);
-        for (int i = 0; i < 11; i++) {
+        for (int i = 0; i < 13; i++) {
             sb_reset(&ln); pi_append_padded_line(&ln, hk_buf[i], PI_BG_MODAL, w, 2);
             pi_screen_push_line(sc, ln.data);
         }
@@ -1610,7 +1631,7 @@ static int modal_height(const TuiState *ts) {
             return 1 + show;
         }
         case MODAL_SETTINGS: return 4;
-        case MODAL_HOTKEYS: return 12;
+        case MODAL_HOTKEYS: return 14;
         case MODAL_CONFIRM: return 2;
         default: return 0;
     }
@@ -1939,7 +1960,257 @@ static void render_frame(TuiState *ts) {
     sb_free(&right2);
     sb_free(&f2);
 
+    if (ts->sel_has) {
+        pi_screen_apply_selection(&ts->sc, ts->sel_r0, ts->sel_c0, ts->sel_r1, ts->sel_c1);
+    }
     pi_screen_flush(&ts->sc, cur_row, cur_col, show_cur);
+}
+
+/* ---------- Clipboard Copy, Media Paste & Drag-Drop Helpers ---------- */
+static bool tui_copy_to_clipboard(const char *text) {
+    if (!text || !text[0]) return false;
+    pi_screen_copy_osc52(text);
+#ifdef __APPLE__
+    FILE *cp = popen("pbcopy </dev/null >/dev/null 2>&1", "w");
+#else
+    FILE *cp = popen("wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || xsel -ib 2>/dev/null", "w");
+#endif
+    if (!cp) return true; /* OSC 52 already sent */
+    fputs(text, cp);
+    return pclose(cp) == 0;
+}
+
+static void tui_insert_text(TuiState *ts, const char *text) {
+    if (!ts || !text || !text[0]) return;
+    size_t len = strlen(text);
+    sb_reserve(&ts->editor, len + 1);
+    if (!ts->editor.data) return;
+    if (ts->cursor < ts->editor.len) {
+        memmove(ts->editor.data + ts->cursor + len, ts->editor.data + ts->cursor, ts->editor.len - ts->cursor + 1);
+    } else {
+        ts->editor.data[ts->editor.len + len] = '\0';
+    }
+    memcpy(ts->editor.data + ts->cursor, text, len);
+    ts->editor.len += len;
+    ts->cursor += len;
+    ts->editor.data[ts->editor.len] = '\0';
+}
+
+static void tui_insert_formatted_ref(TuiState *ts, const char *ref_text) {
+    if (!ts || !ref_text || !ref_text[0]) return;
+    if (ts->cursor > 0 && ts->editor.data &&
+        ts->editor.data[ts->cursor - 1] != ' ' &&
+        ts->editor.data[ts->cursor - 1] != '\n' &&
+        ts->editor.data[ts->cursor - 1] != '\t') {
+        tui_insert_text(ts, " ");
+    }
+    tui_insert_text(ts, ref_text);
+}
+
+static void tui_toast_attached(TuiState *ts, size_t count, const char *first_name) {
+    char msg[160];
+    if (count > 1) {
+        snprintf(msg, sizeof(msg), "Attached %zu paths (%s, ...)", count, first_name ? first_name : "");
+    } else if (first_name && first_name[0]) {
+        const char *kind = pi_media_kind_for_path(first_name);
+        if (kind) snprintf(msg, sizeof(msg), "Attached %s: %s", kind, first_name);
+        else snprintf(msg, sizeof(msg), "Attached: %s", first_name);
+    } else {
+        snprintf(msg, sizeof(msg), "Attached path");
+    }
+    set_toast(ts, msg);
+}
+
+static char *read_popen_all(const char *cmd) {
+    FILE *p = popen(cmd, "r");
+    if (!p) return NULL;
+    StrBuf sb;
+    sb_init(&sb);
+    char buf[1024];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), p)) > 0) sb_putn(&sb, buf, n);
+    (void)pclose(p);
+    if (sb.len == 0) { sb_free(&sb); return NULL; }
+    return sb_take(&sb);
+}
+
+static bool tui_paste_clipboard_media(TuiState *ts, bool fallback_text) {
+#ifdef __APPLE__
+    char tmpl[] = "/tmp/pi_clip_XXXXXX";
+    int fd = mkstemp(tmpl);
+    char png_path[128] = {0};
+    if (fd >= 0) {
+        close(fd);
+        snprintf(png_path, sizeof(png_path), "%s.png", tmpl);
+        unlink(tmpl);
+    }
+    if (png_path[0]) {
+        StrBuf cmd;
+        sb_init(&cmd);
+        sb_printf(&cmd,
+            "osascript -l JavaScript -e '"
+            "ObjC.import(\"AppKit\");"
+            "var pb=$.NSPasteboard.generalPasteboard;"
+            "var f=pb.propertyListForType(\"NSFilenamesPboardType\");"
+            "var fu=f?ObjC.unwrap(f):null;"
+            "if(Array.isArray(fu) && fu.length>0){fu.map(function(p){return \"FILE:\"+p;}).join(\"\\n\");}"
+            "else{var img=$.NSImage.alloc.initWithPasteboard(pb);"
+            "if(img && !img.isNil() && img.isValid){var rep=$.NSBitmapImageRep.imageRepWithData(img.TIFFRepresentation);"
+            "var d=(rep && !rep.isNil())?rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG,$({})):null;"
+            "if(d && !d.isNil() && d.writeToFileAtomically(\"%s\",true)){\"IMG:%s\";}else{\"\";}}else{\"\";}}' </dev/null 2>/dev/null",
+            png_path, png_path);
+        char *res = read_popen_all(cmd.data);
+        sb_free(&cmd);
+        if (res) {
+            char *tr = pi_trim_inplace(res);
+            if (pi_starts_with(tr, "IMG:")) {
+                unlink(tmpl);
+                struct stat st;
+                if (stat(png_path, &st) == 0 && st.st_size > 0) {
+                    StrBuf ref; sb_init(&ref);
+                    sb_printf(&ref, "@%s ", png_path);
+                    tui_insert_formatted_ref(ts, ref.data);
+                    sb_free(&ref);
+                    set_toast(ts, "Pasted clipboard image");
+                    free(res);
+                    return true;
+                }
+            } else if (pi_starts_with(tr, "FILE:")) {
+                unlink(png_path);
+                StrBuf raw_paths; sb_init(&raw_paths);
+                char *line = tr;
+                while (line && *line) {
+                    char *nl = strchr(line, '\n');
+                    if (nl) *nl = '\0';
+                    if (pi_starts_with(line, "FILE:")) {
+                        const char *fp = line + 5;
+                        sb_putc(&raw_paths, '\'');
+                        for (const char *s = fp; *s; s++) {
+                            if (*s == '\'') sb_puts(&raw_paths, "'\\''");
+                            else sb_putc(&raw_paths, *s);
+                        }
+                        sb_puts(&raw_paths, "' ");
+                    }
+                    line = nl ? nl + 1 : NULL;
+                }
+                StrBuf norm; sb_init(&norm);
+                size_t cnt = 0; char fname[128] = {0};
+                bool ok = pi_normalize_dropped_paths(raw_paths.data, &norm, &cnt, fname, sizeof(fname));
+                sb_free(&raw_paths);
+                if (ok) {
+                    tui_insert_formatted_ref(ts, norm.data);
+                    tui_toast_attached(ts, cnt, fname);
+                    sb_free(&norm);
+                    free(res);
+                    return true;
+                }
+                sb_free(&norm);
+            }
+            free(res);
+        }
+        unlink(png_path);
+    }
+    if (fallback_text) {
+        char *txt = read_popen_all("pbpaste </dev/null 2>/dev/null");
+        if (txt && txt[0]) {
+            StrBuf norm; sb_init(&norm);
+            size_t cnt = 0; char fname[128] = {0};
+            if (pi_normalize_dropped_paths(txt, &norm, &cnt, fname, sizeof(fname))) {
+                tui_insert_formatted_ref(ts, norm.data);
+                tui_toast_attached(ts, cnt, fname);
+            } else {
+                tui_insert_text(ts, txt);
+            }
+            sb_free(&norm);
+            free(txt);
+            return true;
+        }
+        free(txt);
+    }
+    if (!fallback_text) set_toast(ts, "No image or file in clipboard");
+    return false;
+#else
+    char tmpl[] = "/tmp/pi_clip_XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd >= 0) {
+        close(fd);
+        char png_path[128];
+        snprintf(png_path, sizeof(png_path), "%s.png", tmpl);
+        unlink(tmpl);
+        StrBuf cmd; sb_init(&cmd);
+        sb_printf(&cmd,
+            "(wl-paste --type image/png > \"%s\" 2>/dev/null || "
+            "xclip -selection clipboard -t image/png -o > \"%s\" 2>/dev/null) </dev/null",
+            png_path, png_path);
+        int sr = system(cmd.data);
+        sb_free(&cmd);
+        struct stat st;
+        if (sr == 0 && stat(png_path, &st) == 0 && st.st_size > 0) {
+            StrBuf ref; sb_init(&ref);
+            sb_printf(&ref, "@%s ", png_path);
+            tui_insert_formatted_ref(ts, ref.data);
+            sb_free(&ref);
+            set_toast(ts, "Pasted clipboard image");
+            return true;
+        }
+        unlink(png_path);
+    }
+    if (fallback_text) {
+        char *txt = read_popen_all("(wl-paste --no-newline 2>/dev/null || xclip -o -selection clipboard 2>/dev/null) </dev/null");
+        if (txt && txt[0]) {
+            StrBuf norm; sb_init(&norm);
+            size_t cnt = 0; char fname[128] = {0};
+            if (pi_normalize_dropped_paths(txt, &norm, &cnt, fname, sizeof(fname))) {
+                tui_insert_formatted_ref(ts, norm.data);
+                tui_toast_attached(ts, cnt, fname);
+            } else {
+                tui_insert_text(ts, txt);
+            }
+            sb_free(&norm);
+            free(txt);
+            return true;
+        }
+        free(txt);
+    }
+    if (!fallback_text) set_toast(ts, "No image in clipboard");
+    return false;
+#endif
+}
+
+static bool tui_handle_mouse_select(TuiState *ts, KeyEvent ev) {
+    if (ev.kind == KEY_MOUSE_PRESS) {
+        ts->sel_active = true;
+        ts->sel_has = false;
+        ts->sel_r0 = ts->sel_r1 = ev.my - 1;
+        ts->sel_c0 = ts->sel_c1 = ev.mx - 1;
+        return true;
+    }
+    if (ev.kind == KEY_MOUSE_DRAG) {
+        if (!ts->sel_active) return false;
+        ts->sel_r1 = ev.my - 1;
+        ts->sel_c1 = ev.mx - 1;
+        ts->sel_has = (ts->sel_r0 != ts->sel_r1 || ts->sel_c0 != ts->sel_c1);
+        return true;
+    }
+    if (ev.kind == KEY_MOUSE_RELEASE) {
+        if (!ts->sel_active) return false;
+        ts->sel_active = false;
+        if (ts->sel_has) {
+            char *copied = pi_screen_extract_selection(&ts->sc, ts->sel_r0, ts->sel_c0, ts->sel_r1, ts->sel_c1);
+            if (copied && copied[0]) {
+                (void)tui_copy_to_clipboard(copied);
+                size_t lines = 1;
+                for (const char *p = copied; *p; p++) if (*p == '\n') lines++;
+                char msg[64];
+                if (lines > 1) snprintf(msg, sizeof(msg), "Copied %zu lines", lines);
+                else snprintf(msg, sizeof(msg), "Copied %zu chars", strlen(copied));
+                set_toast(ts, msg);
+            }
+            free(copied);
+        }
+        return true;
+    }
+    return false;
 }
 
 /* Forward declarations for mid-stream editor & queue helpers */
@@ -2032,16 +2303,36 @@ static bool tui_is_instant_busy_slash(const char *trimmed) {
 }
 
 static bool tui_handle_editor_key(TuiState *ts, KeyEvent ev) {
-    if (ev.kind == KEY_PASTE_START) { ts->in_paste = true; return true; }
-    if (ev.kind == KEY_PASTE_END) { ts->in_paste = false; return true; }
+    if (ev.kind == KEY_PASTE_START) {
+        ts->in_paste = true;
+        sb_reset(&ts->paste_buf);
+        return true;
+    }
+    if (ev.kind == KEY_PASTE_END) {
+        ts->in_paste = false;
+        if (ts->paste_buf.len == 0) {
+            (void)tui_paste_clipboard_media(ts, false);
+        } else {
+            StrBuf norm; sb_init(&norm);
+            size_t cnt = 0; char fname[128] = {0};
+            if (pi_normalize_dropped_paths(ts->paste_buf.data, &norm, &cnt, fname, sizeof(fname))) {
+                tui_insert_formatted_ref(ts, norm.data);
+                tui_toast_attached(ts, cnt, fname);
+            } else {
+                tui_insert_text(ts, ts->paste_buf.data);
+            }
+            sb_free(&norm);
+        }
+        sb_reset(&ts->paste_buf);
+        return true;
+    }
     if (ts->in_paste) {
         if (ev.kind == KEY_ENTER || ev.kind == KEY_ALT_ENTER || ev.kind == KEY_NEWLINE || ev.kind == KEY_CTRL_J) {
-            insert_char(ts, '\n');
+            sb_putc(&ts->paste_buf, '\n');
         } else if (ev.kind == KEY_TAB) {
-            insert_char(ts, ' ');
-            insert_char(ts, ' ');
+            sb_putc(&ts->paste_buf, '\t');
         } else if (ev.kind == KEY_CHAR) {
-            insert_char(ts, (char)ev.ch);
+            sb_putc(&ts->paste_buf, (char)ev.ch);
         }
         return true;
     }
@@ -2197,10 +2488,18 @@ static void tui_poll_tick(void *ud) {
             need_redraw = true;
             continue;
         }
-        if (ev.kind == KEY_PGUP) { pi_scroll_up(&ts->scroll, 8); need_redraw = true; continue; }
-        if (ev.kind == KEY_PGDN) { pi_scroll_down(&ts->scroll, 8); need_redraw = true; continue; }
-        if (ev.kind == KEY_MOUSE_UP) { pi_scroll_up(&ts->scroll, 3); need_redraw = true; continue; }
-        if (ev.kind == KEY_MOUSE_DOWN) { pi_scroll_down(&ts->scroll, 3); need_redraw = true; continue; }
+        if (ev.kind == KEY_CTRL_CHAR && ev.ch == 'v') {
+            (void)tui_paste_clipboard_media(ts, true);
+            update_autocomplete(ts);
+            need_redraw = true;
+            continue;
+        }
+        if (tui_handle_mouse_select(ts, ev)) { need_redraw = true; continue; }
+        if (ev.kind == KEY_PGUP) { ts->sel_has = false; pi_scroll_up(&ts->scroll, 8); need_redraw = true; continue; }
+        if (ev.kind == KEY_PGDN) { ts->sel_has = false; pi_scroll_down(&ts->scroll, 8); need_redraw = true; continue; }
+        if (ev.kind == KEY_MOUSE_UP) { ts->sel_has = false; pi_scroll_up(&ts->scroll, 3); need_redraw = true; continue; }
+        if (ev.kind == KEY_MOUSE_DOWN) { ts->sel_has = false; pi_scroll_down(&ts->scroll, 3); need_redraw = true; continue; }
+        ts->sel_has = false;
         if (ev.kind == KEY_END && ts->editor.len == 0 && ts->scroll.pinned) {
             pi_scroll_reset(&ts->scroll);
             need_redraw = true;
@@ -2978,18 +3277,8 @@ static void run_slash_command(TuiState *ts, const char *line) {
         if (!last) {
             add_item(ts, ITEM_NOTICE, "No assistant reply to copy yet.");
         } else {
-#ifdef __APPLE__
-            FILE *cp = popen("pbcopy", "w");
-#else
-            FILE *cp = popen("wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || xsel -ib 2>/dev/null", "w");
-#endif
-            if (cp) {
-                fputs(last, cp);
-                int cr = pclose(cp);
-                set_toast(ts, cr == 0 ? "Copied last reply to clipboard" : "Clipboard command failed");
-            } else {
-                add_item(ts, ITEM_ERROR, "Failed to open clipboard helper.");
-            }
+            bool ok = tui_copy_to_clipboard(last);
+            set_toast(ts, ok ? "Copied last reply to clipboard" : "Copied via OSC 52");
         }
     } else if (strcmp(copy, "templates") == 0) {
         StrBuf tlist; sb_init(&tlist);
@@ -3070,39 +3359,9 @@ static void run_slash_command(TuiState *ts, const char *line) {
             dispatch_tui_input(ts, args);
         }
     } else if (strcmp(copy, "paste") == 0) {
-#ifdef __APPLE__
-        char path[] = "/tmp/pi_clip_XXXXXX";
-        int fd = mkstemp(path);
-        if (fd >= 0) {
-            close(fd);
-            char png_path[128];
-            snprintf(png_path, sizeof(png_path), "%s.png", path);
-            unlink(path);
-            StrBuf cmd; sb_init(&cmd);
-            sb_printf(&cmd,
-                "osascript -e 'try' -e 'set d to the clipboard as «class PNGf»' "
-                "-e 'set f to open for access POSIX file \"%s\" with write permission' "
-                "-e 'write d to f' -e 'close access f' -e 'end try' >/dev/null 2>&1",
-                png_path);
-            int sr = system(cmd.data);
-            sb_free(&cmd);
-            struct stat st;
-            if (sr == 0 && stat(png_path, &st) == 0 && st.st_size > 0) {
-                StrBuf tag; sb_init(&tag);
-                sb_printf(&tag, "@%s ", png_path);
-                if (ts->editor.len > 0 && ts->editor.data[ts->editor.len - 1] != ' ') sb_putc(&ts->editor, ' ');
-                sb_puts(&ts->editor, tag.data);
-                ts->cursor = ts->editor.len;
-                sb_free(&tag);
-                set_toast(ts, "Attached clipboard image");
-            } else {
-                unlink(png_path);
-                add_item(ts, ITEM_NOTICE, "No image in clipboard (or use @path/to/image.png).");
-            }
+        if (!tui_paste_clipboard_media(ts, false)) {
+            add_item(ts, ITEM_NOTICE, "No image or file in clipboard (you can also Ctrl+V, Cmd+V, or drag-drop files/videos).");
         }
-#else
-        add_item(ts, ITEM_NOTICE, "Clipboard image paste is macOS-only; attach with @path/to/image.png.");
-#endif
     } else if (strcmp(copy, "mcp") == 0) {
         char *st = pi_mcp_format_status(&ts->ag->mcp);
         add_item(ts, ITEM_NOTICE, st);
@@ -3422,6 +3681,7 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
     ts.active_think_idx = -1;
     ts.active_asst_idx = -1;
     sb_init(&ts.editor);
+    sb_init(&ts.paste_buf);
     sb_init(&ts.modal_query);
     sb_init(&ts.ctx_summary);
     sb_init(&ts.skill_summary);
@@ -3510,6 +3770,17 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
             tui_handle_suspend_resume(&ts);
             continue;
         }
+        if (ev.kind == KEY_CTRL_CHAR && ev.ch == 'v') {
+            ts.sel_has = false;
+            (void)tui_paste_clipboard_media(&ts, true);
+            continue;
+        }
+        if (tui_handle_mouse_select(&ts, ev)) {
+            continue;
+        }
+        if (ev.kind == KEY_MOUSE_UP) { ts.sel_has = false; pi_scroll_up(&ts.scroll, 3); continue; }
+        if (ev.kind == KEY_MOUSE_DOWN) { ts.sel_has = false; pi_scroll_down(&ts.scroll, 3); continue; }
+        ts.sel_has = false;
 
         if (ts.modal != MODAL_NONE) {
             handle_modal_key(&ts, ev);
@@ -3559,11 +3830,6 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
             } else {
                 add_item(&ts, ITEM_ERROR, ferr);
             }
-            continue;
-        }
-        if (ev.kind == KEY_MOUSE_UP) { pi_scroll_up(&ts.scroll, 3); continue; }
-        if (ev.kind == KEY_MOUSE_DOWN) {
-            pi_scroll_down(&ts.scroll, 3);
             continue;
         }
         if (ev.kind == KEY_END && ts.editor.len == 0 && ts.scroll.pinned) {
@@ -3673,6 +3939,7 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
 
     clear_items(&ts);
     sb_free(&ts.editor);
+    sb_free(&ts.paste_buf);
     sb_free(&ts.modal_query);
     sb_free(&ts.ctx_summary);
     sb_free(&ts.skill_summary);

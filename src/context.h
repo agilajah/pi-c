@@ -27,6 +27,13 @@ char *pi_context_build_system_prompt_ex(const char *cwd, const PiExtRuntime *rt,
 /* Return MIME type ("image/png", etc.) if path has an image extension, else NULL. */
 const char *pi_image_mime_for_path(const char *path);
 
+/* Return media category ("image", "video", "audio", "document", "archive") or NULL. */
+const char *pi_media_kind_for_path(const char *path);
+
+/* If raw contains only dropped/quoted/escaped/file:// paths that exist on disk,
+ * normalize them to @path / @"path" tokens in out and return true. */
+bool pi_normalize_dropped_paths(const char *raw, StrBuf *out, size_t *out_count, char *first_name_out, size_t first_name_cap);
+
 /* Expand @path file references inside a user prompt (skips binary image bytes). */
 char *pi_context_expand_at_files(const char *cwd, const char *prompt, const char *const *extra_files, size_t extra_count);
 
