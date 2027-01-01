@@ -10,6 +10,7 @@ typedef struct PiSettings {
     char default_model[128];
     char default_thinking[16];
     char theme[64];
+    char offload[32];
     bool expand_tools;
     bool show_thinking;
     int thinking_budgets[6];

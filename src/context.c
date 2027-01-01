@@ -3,6 +3,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -186,39 +187,110 @@ char *pi_context_build_system_prompt(const char *cwd, const PiExtRuntime *rt) {
     return pi_context_build_system_prompt_ex(cwd, rt, NULL);
 }
 
+static void git_shell_escape(const char *s, StrBuf *out) {
+    for (; s && *s; s++) {
+        if (*s == '\'') sb_puts(out, "'\\''");
+        else sb_putc(out, *s);
+    }
+}
+
+static void git_read_branch(const char *dir, char *branch, size_t cap) {
+    branch[0] = '\0';
+    StrBuf esc; sb_init(&esc);
+    git_shell_escape(dir, &esc);
+    StrBuf cmd; sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' symbolic-ref --short HEAD </dev/null 2>/dev/null || git -C '%s' rev-parse --short HEAD </dev/null 2>/dev/null", esc.data, esc.data);
+    FILE *bp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    sb_free(&esc);
+    if (bp) {
+        if (fgets(branch, (int)cap, bp)) pi_trim_inplace(branch);
+        (void)pclose(bp);
+    }
+}
+
+static void append_git_container_children(const char *cwd, StrBuf *sb) {
+    DIR *dp = opendir(cwd);
+    if (!dp) return;
+    struct dirent *de;
+    char children[8][512];
+    char branches[8][128];
+    int found = 0;
+    while ((de = readdir(dp)) != NULL && found < 8) {
+        if (de->d_name[0] == '.') continue;
+        char *child = pi_path_join(cwd, de->d_name);
+        if (!child) continue;
+        struct stat st;
+        if (stat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
+            char *gpath = pi_path_join(child, ".git");
+            if (gpath && stat(gpath, &st) == 0) {
+                snprintf(children[found], sizeof(children[found]), "%s", child);
+                git_read_branch(child, branches[found], sizeof(branches[found]));
+                found++;
+            }
+            free(gpath);
+        }
+        free(child);
+    }
+    closedir(dp);
+    if (found == 0) return;
+
+    sb_puts(sb, "\n# Git Workspace\n");
+    sb_puts(sb, "- Note: current directory is a container holding child git worktrees (NOT a repo root itself):\n");
+    for (int i = 0; i < found; i++) {
+        sb_printf(sb, "  - %s", children[i]);
+        if (branches[i][0]) sb_printf(sb, " (branch: %s)", branches[i]);
+        sb_putc(sb, '\n');
+    }
+    sb_puts(sb, "- Use these paths directly (or switch with /cwd <dir>); avoid repeating pwd or git worktree list.\n");
+}
+
 static void append_git_workspace_info(const char *cwd, StrBuf *sb) {
     if (!cwd || !cwd[0] || !sb) return;
     StrBuf esc;
     sb_init(&esc);
-    for (const char *s = cwd; *s; s++) {
-        if (*s == '\'') sb_puts(&esc, "'\\''");
-        else sb_putc(&esc, *s);
-    }
+    git_shell_escape(cwd, &esc);
 
     StrBuf cmd;
     sb_init(&cmd);
     sb_printf(&cmd, "git -C '%s' rev-parse --show-toplevel </dev/null 2>/dev/null", esc.data);
     FILE *p = popen(cmd.data, "r");
     sb_free(&cmd);
-    if (!p) { sb_free(&esc); return; }
 
     char top[512] = {0};
-    bool ok = (fgets(top, sizeof(top), p) != NULL);
-    int rc = pclose(p);
-    if (!ok || rc != 0) { sb_free(&esc); return; }
-    pi_trim_inplace(top);
-    if (!top[0]) { sb_free(&esc); return; }
+    bool has_top = false;
+    if (p) {
+        bool ok = (fgets(top, sizeof(top), p) != NULL);
+        int rc = pclose(p);
+        if (ok && rc == 0) {
+            pi_trim_inplace(top);
+            if (top[0]) has_top = true;
+        }
+    }
+
+    if (has_top) {
+        char *home = pi_home_dir();
+        char cwd_real[PATH_MAX] = {0};
+        char top_real[PATH_MAX] = {0};
+        char home_real[PATH_MAX] = {0};
+        const char *cr = realpath(cwd, cwd_real) ? cwd_real : cwd;
+        const char *tr = realpath(top, top_real) ? top_real : top;
+        const char *hr = (home && realpath(home, home_real)) ? home_real : home;
+        /* Ignore a stray ~/.git dotfile repo when cwd is a subdirectory inside $HOME */
+        if (hr && strcmp(tr, hr) == 0 && strcmp(cr, hr) != 0) {
+            has_top = false;
+        }
+        free(home);
+    }
+
+    if (!has_top) {
+        sb_free(&esc);
+        append_git_container_children(cwd, sb);
+        return;
+    }
 
     char branch[128] = {0};
-    sb_init(&cmd);
-    sb_printf(&cmd, "git -C '%s' symbolic-ref --short HEAD </dev/null 2>/dev/null || git -C '%s' rev-parse --short HEAD </dev/null 2>/dev/null", esc.data, esc.data);
-    FILE *bp = popen(cmd.data, "r");
-    sb_free(&cmd);
-    if (bp) {
-        (void)fgets(branch, sizeof(branch), bp);
-        (void)pclose(bp);
-        pi_trim_inplace(branch);
-    }
+    git_read_branch(cwd, branch, sizeof(branch));
 
     sb_puts(sb, "\n# Git Workspace\n");
     sb_printf(sb, "- Active worktree: %s", top);
@@ -230,42 +302,43 @@ static void append_git_workspace_info(const char *cwd, StrBuf *sb) {
     FILE *wp = popen(cmd.data, "r");
     sb_free(&cmd);
     sb_free(&esc);
-    if (!wp) return;
-
-    StrBuf others;
-    sb_init(&others);
-    char line[600];
-    char cur_wt[512] = {0};
-    char cur_br[128] = {0};
-    int count = 0;
-    while (count < 8) {
-        bool eof = (fgets(line, sizeof(line), wp) == NULL);
-        if (!eof) pi_trim_inplace(line);
-        if (eof || line[0] == '\0') {
-            if (cur_wt[0] && strcmp(cur_wt, top) != 0) {
-                if (others.len > 0) sb_puts(&others, ", ");
-                sb_puts(&others, cur_wt);
-                if (cur_br[0]) sb_printf(&others, " [%s]", cur_br);
-                count++;
+    if (wp) {
+        StrBuf others;
+        sb_init(&others);
+        char line[600];
+        char cur_wt[512] = {0};
+        char cur_br[128] = {0};
+        int count = 0;
+        while (count < 8) {
+            bool eof = (fgets(line, sizeof(line), wp) == NULL);
+            if (!eof) pi_trim_inplace(line);
+            if (eof || line[0] == '\0') {
+                if (cur_wt[0] && strcmp(cur_wt, top) != 0) {
+                    if (others.len > 0) sb_puts(&others, ", ");
+                    sb_puts(&others, cur_wt);
+                    if (cur_br[0]) sb_printf(&others, " [%s]", cur_br);
+                    count++;
+                }
+                cur_wt[0] = '\0';
+                cur_br[0] = '\0';
+                if (eof) break;
+                continue;
             }
-            cur_wt[0] = '\0';
-            cur_br[0] = '\0';
-            if (eof) break;
-            continue;
+            if (pi_starts_with(line, "worktree ")) {
+                snprintf(cur_wt, sizeof(cur_wt), "%s", line + 9);
+            } else if (pi_starts_with(line, "branch refs/heads/")) {
+                snprintf(cur_br, sizeof(cur_br), "%s", line + 18);
+            } else if (pi_starts_with(line, "HEAD ") && !cur_br[0]) {
+                snprintf(cur_br, sizeof(cur_br), "%.7s", line + 5);
+            }
         }
-        if (pi_starts_with(line, "worktree ")) {
-            snprintf(cur_wt, sizeof(cur_wt), "%s", line + 9);
-        } else if (pi_starts_with(line, "branch refs/heads/")) {
-            snprintf(cur_br, sizeof(cur_br), "%s", line + 18);
-        } else if (pi_starts_with(line, "HEAD ") && !cur_br[0]) {
-            snprintf(cur_br, sizeof(cur_br), "%.7s", line + 5);
+        (void)pclose(wp);
+        if (others.len > 0) {
+            sb_printf(sb, "- Other worktrees: %s\n", others.data);
         }
+        sb_free(&others);
     }
-    (void)pclose(wp);
-    if (others.len > 0) {
-        sb_printf(sb, "- Other worktrees: %s\n", others.data);
-    }
-    sb_free(&others);
+    sb_puts(sb, "- Use the paths above directly; avoid repeating pwd or git worktree list unless you switch directories.\n");
 }
 
 char *pi_context_build_system_prompt_ex(const char *cwd, const PiExtRuntime *rt, const PiContextOptions *opts) {

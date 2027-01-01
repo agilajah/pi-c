@@ -97,6 +97,8 @@ static void apply_upstream_settings_json(PiSettings *st, JsonVal *root) {
     if (!st || !root || root->type != JSON_OBJ) return;
     const char *th = json_get_str(root, "theme", NULL);
     if (th && th[0]) snprintf(st->theme, sizeof(st->theme), "%s", th);
+    const char *off = json_get_str(root, "offload", NULL);
+    if (off && off[0]) snprintf(st->offload, sizeof(st->offload), "%s", off);
     const char *dt = json_get_str(root, "default_thinking", NULL);
     if (!dt) dt = json_get_str(root, "defaultThinkingLevel", NULL);
     if (dt && dt[0]) snprintf(st->default_thinking, sizeof(st->default_thinking), "%s", dt);
@@ -268,10 +270,12 @@ bool pi_settings_load(PiSettings *st) {
             const char *dm = json_get_str(root, "default_model", "");
             const char *dt = json_get_str(root, "default_thinking", "");
             const char *th = json_get_str(root, "theme", "");
+            const char *off = json_get_str(root, "offload", "");
             if (dp[0]) snprintf(st->default_provider, sizeof(st->default_provider), "%s", dp);
             if (dm[0]) snprintf(st->default_model, sizeof(st->default_model), "%s", dm);
             if (dt[0]) snprintf(st->default_thinking, sizeof(st->default_thinking), "%s", dt);
             if (th[0]) snprintf(st->theme, sizeof(st->theme), "%s", th);
+            if (off[0]) snprintf(st->offload, sizeof(st->offload), "%s", off);
             st->expand_tools = json_get_bool(root, "expand_tools", false);
             st->show_thinking = json_get_bool(root, "show_thinking", true);
             apply_upstream_settings_json(st, root);
@@ -321,6 +325,8 @@ bool pi_settings_save(const PiSettings *st) {
     json_write_escaped(&sb, st->default_thinking[0] ? st->default_thinking : "off");
     sb_puts(&sb, ",\n  \"theme\": ");
     json_write_escaped(&sb, st->theme[0] ? st->theme : "dark");
+    sb_puts(&sb, ",\n  \"offload\": ");
+    json_write_escaped(&sb, st->offload[0] ? st->offload : "none");
     sb_printf(&sb, ",\n  \"expand_tools\": %s", st->expand_tools ? "true" : "false");
     sb_printf(&sb, ",\n  \"show_thinking\": %s\n}\n", st->show_thinking ? "true" : "false");
 

@@ -4933,6 +4933,84 @@ static void test_wave2_bg_jobs_offload_and_rollback(void) {
     (void)system(cmd);
 }
 
+static void test_interactive_turns_worktree_container_and_ro_bash(void) {
+    /* 1. Interactive TUI defaults to unlimited (0, matching upstream pi); non-interactive defaults to 64 */
+    PiModelInfo custom_m;
+    char merr[128];
+    const PiModelInfo *m = pi_resolve_model("openai", "gpt-4o-mini", "test-key", NULL, &custom_m, merr, sizeof(merr));
+    ASSERT_TRUE(m != NULL, "resolved model for max_turns test");
+    if (m) {
+        PiAgent ag_tui, ag_cli;
+        pi_agent_init(&ag_tui, "/tmp", m, "test-key", PI_THINK_OFF, false, true);
+        ASSERT_TRUE(ag_tui.max_turns == 0, "interactive agent defaults to unlimited max_turns (0)");
+        pi_agent_free(&ag_tui);
+
+        pi_agent_init(&ag_cli, "/tmp", m, "test-key", PI_THINK_OFF, false, false);
+        ASSERT_TRUE(ag_cli.max_turns == 64, "non-interactive agent defaults to max_turns 64");
+        pi_agent_free(&ag_cli);
+    }
+
+    /* 2. Conservative read-only bash inspection classifier */
+    ASSERT_TRUE(pi_agent_is_readonly_bash(
+        "pwd; git worktree list | head -8; git status --short | head -6; command -v pi-c && pi-c --version"),
+        "readonly bash accepts inspection pipeline");
+    ASSERT_TRUE(pi_agent_is_readonly_bash("FOO=bar git -C /tmp/repo branch -a"),
+        "readonly bash accepts env assignment and git -C branch list");
+    ASSERT_TRUE(!pi_agent_is_readonly_bash("cargo test"), "readonly bash rejects cargo test");
+    ASSERT_TRUE(!pi_agent_is_readonly_bash("echo x > f"), "readonly bash rejects redirect");
+    ASSERT_TRUE(!pi_agent_is_readonly_bash("git worktree add ../wt"), "readonly bash rejects git worktree add");
+    ASSERT_TRUE(!pi_agent_is_readonly_bash("rm -rf tmp"), "readonly bash rejects rm");
+    ASSERT_TRUE(!pi_agent_is_readonly_bash("git commit -m hi"), "readonly bash rejects git commit");
+
+    /* 3. Container directory holding child git repos/worktrees */
+    char cdir[] = "/tmp/pi_wt_container_XXXXXX";
+    ASSERT_TRUE(mkdtemp(cdir) != NULL, "mkdtemp for worktree container test");
+    char cmd[768];
+    snprintf(cmd, sizeof(cmd),
+        "mkdir -p \"%s/repo_a\" \"%s/repo_b\" && "
+        "git -C \"%s/repo_a\" init -b feat-alpha >/dev/null 2>&1 && "
+        "git -C \"%s/repo_b\" init -b feat-beta >/dev/null 2>&1",
+        cdir, cdir, cdir, cdir);
+    ASSERT_TRUE(system(cmd) == 0, "init two child repos in container");
+
+    char *sys = pi_context_build_system_prompt(cdir, NULL);
+    ASSERT_TRUE(sys && strstr(sys, "# Git Workspace") != NULL,
+        "container prompt includes # Git Workspace");
+    ASSERT_TRUE(sys && strstr(sys, "repo_a") != NULL && strstr(sys, "feat-alpha") != NULL,
+        "container prompt lists repo_a and branch");
+    ASSERT_TRUE(sys && strstr(sys, "repo_b") != NULL && strstr(sys, "feat-beta") != NULL,
+        "container prompt lists repo_b and branch");
+    free(sys);
+
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", cdir);
+    (void)system(cmd);
+
+    /* 4. PiSettings offload save/load round-trip in isolated HOME */
+    const char *orig_home = getenv("HOME");
+    char *saved_home = orig_home ? pi_strdup(orig_home) : NULL;
+    char hdir[] = "/tmp/pi_settings_home_XXXXXX";
+    ASSERT_TRUE(mkdtemp(hdir) != NULL, "mkdtemp for settings offload test");
+    setenv("HOME", hdir, 1);
+
+    PiSettings st;
+    pi_settings_defaults(&st);
+    snprintf(st.offload, sizeof(st.offload), "noosfera");
+    ASSERT_TRUE(pi_settings_save(&st), "save settings with offload=noosfera");
+
+    PiSettings loaded;
+    ASSERT_TRUE(pi_settings_load(&loaded), "load saved settings");
+    ASSERT_STREQ(loaded.offload, "noosfera", "offload round-trips cleanly");
+
+    if (saved_home) {
+        setenv("HOME", saved_home, 1);
+        free(saved_home);
+    } else {
+        unsetenv("HOME");
+    }
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", hdir);
+    (void)system(cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4977,6 +5055,7 @@ int main(void) {
     test_read_outline_and_max_cost();
     test_smart_session_digest();
     test_wave2_bg_jobs_offload_and_rollback();
+    test_interactive_turns_worktree_container_and_ro_bash();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

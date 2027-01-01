@@ -293,6 +293,9 @@ static const SlashEntry kBuiltinSlash[] = {
     { "rewind",   "Alias for /tree" },
     { "fork",     "Fork current session into a new JSONL file" },
     { "name",     "Set or show session display name" },
+    { "cwd",      "Switch working directory/worktree (/cwd <path>)" },
+    { "max-turns","Set turn limit per prompt (/max-turns <N|unlimited>)" },
+    { "offload",  "Offload heavy commands (/offload <noosfera|none>)" },
     { "mode",     "Switch mode (default|plan|review|fast)" },
     { "theme",    "Switch TUI theme (dark|light|orbital|blood|<file>)" },
     { "copy",     "Copy last assistant reply to clipboard" },
@@ -2421,6 +2424,8 @@ static bool tui_is_instant_busy_slash(const char *trimmed) {
     if (clen == 9 && strncmp(s, "subagents", 9) == 0) return true;
     if (clen == 9 && strncmp(s, "templates", 9) == 0) return true;
     if (clen == 4 && strncmp(s, "name", 4) == 0) return true;
+    if (clen == 9 && strncmp(s, "max-turns", 9) == 0) return true;
+    if (clen == 7 && strncmp(s, "offload", 7) == 0) return true;
     if (clen == 5 && strncmp(s, "theme", 5) == 0) return true;
     if (clen == 4 && strncmp(s, "quit", 4) == 0) return true;
     if (clen == 4 && strncmp(s, "exit", 4) == 0) return true;
@@ -3568,6 +3573,71 @@ static void run_slash_command(TuiState *ts, const char *line) {
             snprintf(msg, sizeof(msg), "Session name: %s", ts->ag->session.name ? ts->ag->session.name : "(unnamed)");
             add_item(ts, ITEM_NOTICE, msg);
         }
+    } else if (strcmp(copy, "cwd") == 0) {
+        if (!args[0]) {
+            char msg[1024];
+            snprintf(msg, sizeof(msg), "Current working directory: %s", ts->ag->cwd ? ts->ag->cwd : ".");
+            add_item(ts, ITEM_NOTICE, msg);
+        } else {
+            char *target = NULL;
+            if (args[0] == '~' && (args[1] == '/' || args[1] == '\0')) {
+                char *home = pi_home_dir();
+                if (home) {
+                    target = (args[1] == '/') ? pi_path_join(home, args + 2) : pi_strdup(home);
+                    free(home);
+                }
+            } else {
+                target = pi_path_resolve(ts->ag->cwd, args);
+            }
+            char cerr[256] = {0};
+            if (target && pi_agent_set_cwd(ts->ag, target, cerr, sizeof(cerr))) {
+                char msg[1024];
+                snprintf(msg, sizeof(msg), "Working dir: %s", ts->ag->cwd);
+                set_toast(ts, msg);
+            } else {
+                add_item(ts, ITEM_ERROR, cerr[0] ? cerr : "Could not change working directory.");
+            }
+            free(target);
+        }
+    } else if (strcmp(copy, "max-turns") == 0) {
+        if (!args[0]) {
+            char msg[96];
+            if (ts->ag->max_turns <= 0) snprintf(msg, sizeof(msg), "Turn limit: unlimited (matches upstream pi)");
+            else snprintf(msg, sizeof(msg), "Turn limit: %d", ts->ag->max_turns);
+            add_item(ts, ITEM_NOTICE, msg);
+        } else if (pi_strcasecmp(args, "unlimited") == 0 || pi_strcasecmp(args, "off") == 0 || strcmp(args, "0") == 0) {
+            ts->ag->max_turns = 0;
+            set_toast(ts, "Turn limit: unlimited");
+        } else {
+            int n = atoi(args);
+            if (n >= 1 && n <= 500) {
+                ts->ag->max_turns = n;
+                char msg[64];
+                snprintf(msg, sizeof(msg), "Turn limit: %d", n);
+                set_toast(ts, msg);
+            } else {
+                add_item(ts, ITEM_ERROR, "Usage: /max-turns <1..500|0|unlimited>");
+            }
+        }
+    } else if (strcmp(copy, "offload") == 0) {
+        if (!args[0]) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Heavy command offload: %s (options: noosfera, none)",
+                ts->ag->offload_mode[0] ? ts->ag->offload_mode : "none");
+            add_item(ts, ITEM_NOTICE, msg);
+        } else if (pi_strcasecmp(args, "noosfera") == 0) {
+            snprintf(ts->ag->offload_mode, sizeof(ts->ag->offload_mode), "noosfera");
+            snprintf(ts->settings.offload, sizeof(ts->settings.offload), "noosfera");
+            pi_settings_save(&ts->settings);
+            set_toast(ts, "Offload: noosfera (saved)");
+        } else if (pi_strcasecmp(args, "none") == 0 || pi_strcasecmp(args, "off") == 0) {
+            ts->ag->offload_mode[0] = '\0';
+            snprintf(ts->settings.offload, sizeof(ts->settings.offload), "none");
+            pi_settings_save(&ts->settings);
+            set_toast(ts, "Offload: none (saved)");
+        } else {
+            add_item(ts, ITEM_ERROR, "Usage: /offload <noosfera|none>");
+        }
     } else if (strcmp(copy, "mode") == 0) {
         if (!args[0]) {
             char msg[128];
@@ -4024,6 +4094,8 @@ static void apply_autocomplete(TuiState *ts, bool execute_if_slash) {
         ts->ac_active = false;
         bool needs_arg = (strcmp(pick, "/steer") == 0 || strcmp(pick, "/queue") == 0 ||
                           strcmp(pick, "/name") == 0 || strcmp(pick, "/goal") == 0 ||
+                          strcmp(pick, "/cwd") == 0 || strcmp(pick, "/max-turns") == 0 ||
+                          strcmp(pick, "/offload") == 0 ||
                           strcmp(pick, "/pin") == 0 || strcmp(pick, "/unpin") == 0);
         if (execute_if_slash && !needs_arg) {
             char *line = pi_strdup(ts->editor.data);

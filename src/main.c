@@ -56,7 +56,7 @@ static void print_usage(void) {
         "  -a, --approve                   Require confirmation before mutating tools\n"
         " -na, --no-approve                Disable confirmation prompts (default)\n"
         "      --goal <objective>          Set an active goal with goal_update/goal_complete\n"
-        "      --max-turns <N>             Max agent turns per prompt (1..500, env PI_MAX_TURNS)\n"
+        "      --max-turns <N>             Max agent turns per prompt (0=unlimited, 1..500, env PI_MAX_TURNS)\n"
         "      --max-cost <USD>            Hard cost brake (exit 3 when reached, env PI_MAX_COST)\n"
         "      --summary-only              Print compact summary only (full log in /tmp/pi_run_*.log)\n"
         "      --json-summary              Print single-line JSON summary (full log in /tmp/pi_run_*.log)\n"
@@ -622,7 +622,7 @@ int main(int argc, char **argv) {
             goal_opt = argv[++i];
         } else if (!stop_opts && strcmp(a, "--max-turns") == 0 && i + 1 < argc) {
             max_turns_opt = atoi(argv[++i]);
-            if (max_turns_opt < 1) max_turns_opt = 1;
+            if (max_turns_opt < 0) max_turns_opt = 0;
             if (max_turns_opt > 500) max_turns_opt = 500;
             max_turns_set = true;
         } else if (!stop_opts && strcmp(a, "--max-cost") == 0 && i + 1 < argc) {
@@ -815,18 +815,20 @@ int main(int argc, char **argv) {
         const char *env_mt = getenv("PI_MAX_TURNS");
         if (env_mt && env_mt[0]) {
             max_turns_opt = atoi(env_mt);
-            if (max_turns_opt < 1) max_turns_opt = 1;
+            if (max_turns_opt < 0) max_turns_opt = 0;
             if (max_turns_opt > 500) max_turns_opt = 500;
             max_turns_set = true;
         }
     }
     if (max_turns_set) ag.max_turns = max_turns_opt;
-    else if (goal_opt && goal_opt[0]) ag.max_turns = 128;
+    else if (!interactive && goal_opt && goal_opt[0]) ag.max_turns = 128;
     if (max_cost_opt > 0.0) ag.max_cost_usd = max_cost_opt;
     if (rollback_on_incomplete) ag.rollback_on_incomplete = true;
     if (offload_opt) {
         if (strcmp(offload_opt, "none") == 0) ag.offload_mode[0] = '\0';
         else snprintf(ag.offload_mode, sizeof(ag.offload_mode), "%s", offload_opt);
+    } else if (!ag.offload_mode[0] && settings.offload[0] && strcmp(settings.offload, "none") != 0) {
+        snprintf(ag.offload_mode, sizeof(ag.offload_mode), "%s", settings.offload);
     }
     if (goal_opt && goal_opt[0]) {
         pi_goal_start(&ag.goal, goal_opt);

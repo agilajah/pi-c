@@ -3,6 +3,7 @@
 #include "json.h"
 #include "packages.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,201 @@ static bool is_tracked_readonly_tool(const char *name) {
     return strcmp(name, "read") == 0 || strcmp(name, "grep") == 0 ||
            strcmp(name, "find") == 0 || strcmp(name, "ls") == 0 ||
            strcmp(name, "read_outline") == 0 || strcmp(name, "lsp") == 0;
+}
+
+static bool ro_tok_eq(const char *tok, size_t len, const char *lit) {
+    size_t l = strlen(lit);
+    return len == l && strncmp(tok, lit, len) == 0;
+}
+
+static bool ro_is_word_char(char c) {
+    return isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.';
+}
+
+static bool ro_has_forbidden_token(const char *cmd) {
+    static const char *const kBlocked[] = {
+        "rm ", "mv ", "cp ", "mkdir", "touch", "chmod", "chown",
+        "sed ", "awk ", "tee ", "cargo", "bun ", "npm ", "pnpm",
+        "yarn ", "make", "python", "node ", "kill", "pkill",
+        "curl", "wget", "nc.ts", NULL
+    };
+    for (int i = 0; kBlocked[i]; i++) {
+        if (strstr(cmd, kBlocked[i]) != NULL) return true;
+    }
+    return false;
+}
+
+static bool ro_check_git_segment(const char *p, const char *end) {
+    while (p < end) {
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p >= end) return true;
+        if (strncmp(p, "-C", 2) == 0 && (p + 2 == end || isspace((unsigned char)p[2]))) {
+            p += 2;
+            while (p < end && isspace((unsigned char)*p)) p++;
+            if (p < end && (*p == '"' || *p == '\'')) {
+                char q = *p++;
+                while (p < end && *p != q) { if (*p == '\\' && q == '"' && p + 1 < end) p++; p++; }
+                if (p < end) p++;
+            } else {
+                while (p < end && !isspace((unsigned char)*p)) p++;
+            }
+            continue;
+        }
+        if (strncmp(p, "--no-pager", 10) == 0 && (p + 10 == end || isspace((unsigned char)p[10]))) {
+            p += 10;
+            continue;
+        }
+        break;
+    }
+    while (p < end && isspace((unsigned char)*p)) p++;
+    if (p >= end) return false;
+    const char *ws = p;
+    while (p < end && ro_is_word_char(*p)) p++;
+    size_t wl = (size_t)(p - ws);
+    while (p < end && isspace((unsigned char)*p)) p++;
+
+    if (ro_tok_eq(ws, wl, "status") || ro_tok_eq(ws, wl, "rev-parse") ||
+        ro_tok_eq(ws, wl, "log") || ro_tok_eq(ws, wl, "diff") ||
+        ro_tok_eq(ws, wl, "show") || ro_tok_eq(ws, wl, "ls-files") ||
+        ro_tok_eq(ws, wl, "remote") || ro_tok_eq(ws, wl, "describe") ||
+        ro_tok_eq(ws, wl, "tag")) {
+        return true;
+    }
+    if (ro_tok_eq(ws, wl, "worktree")) {
+        if (p >= end) return true;
+        const char *sub = p;
+        while (p < end && ro_is_word_char(*p)) p++;
+        return ro_tok_eq(sub, (size_t)(p - sub), "list");
+    }
+    if (ro_tok_eq(ws, wl, "branch")) {
+        while (p < end) {
+            while (p < end && isspace((unsigned char)*p)) p++;
+            if (p >= end) break;
+            if (*p == '-') {
+                const char *fl = p;
+                while (p < end && !isspace((unsigned char)*p)) p++;
+                size_t flen = (size_t)(p - fl);
+                if (ro_tok_eq(fl, flen, "-d") || ro_tok_eq(fl, flen, "-D") ||
+                    ro_tok_eq(fl, flen, "-m") || ro_tok_eq(fl, flen, "-M")) {
+                    return false;
+                }
+            } else {
+                while (p < end && !isspace((unsigned char)*p)) p++;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool ro_check_segment(const char *start, const char *end) {
+    const char *p = start;
+    while (p < end && isspace((unsigned char)*p)) p++;
+    if (p >= end) return true;
+
+    /* Skip leading VAR=... environment assignments */
+    while (p < end) {
+        const char *q = p;
+        if (isalpha((unsigned char)*q) || *q == '_') {
+            q++;
+            while (q < end && (isalnum((unsigned char)*q) || *q == '_')) q++;
+            if (q < end && *q == '=') {
+                p = q + 1;
+                if (p < end && (*p == '"' || *p == '\'')) {
+                    char qc = *p++;
+                    while (p < end && *p != qc) { if (*p == '\\' && qc == '"' && p + 1 < end) p++; p++; }
+                    if (p < end) p++;
+                } else {
+                    while (p < end && !isspace((unsigned char)*p)) p++;
+                }
+                while (p < end && isspace((unsigned char)*p)) p++;
+                continue;
+            }
+        }
+        break;
+    }
+    if (p >= end) return true;
+
+    const char *ws = p;
+    while (p < end && !isspace((unsigned char)*p)) p++;
+    size_t wl = (size_t)(p - ws);
+
+    if (ro_tok_eq(ws, wl, "git")) return ro_check_git_segment(p, end);
+
+    static const char *const kAllowed[] = {
+        "cd", "pwd", "ls", "find", "rg", "grep", "cat", "head", "tail",
+        "wc", "stat", "file", "command", "which", "env", "printenv",
+        "echo", "true", "pi-c", "sort", "uniq", "cut", "tr",
+        "basename", "dirname", "realpath", NULL
+    };
+    for (int i = 0; kAllowed[i]; i++) {
+        if (ro_tok_eq(ws, wl, kAllowed[i])) return true;
+    }
+    return false;
+}
+
+bool pi_agent_is_readonly_bash(const char *cmd) {
+    if (!cmd || !cmd[0]) return false;
+    if (strchr(cmd, '>') != NULL || strchr(cmd, '`') != NULL || strstr(cmd, "$(") != NULL) {
+        return false;
+    }
+    if (ro_has_forbidden_token(cmd)) return false;
+
+    const char *p = cmd;
+    const char *seg_start = cmd;
+    int seg_count = 0;
+    char quote = 0;
+
+    while (*p) {
+        if (quote) {
+            if (*p == '\\' && quote == '"' && p[1]) { p += 2; continue; }
+            if (*p == quote) quote = 0;
+            p++;
+            continue;
+        }
+        if (*p == '\'' || *p == '"') {
+            quote = *p++;
+            continue;
+        }
+        if (*p == '\\' && p[1]) {
+            p += 2;
+            continue;
+        }
+        if (*p == ';' || *p == '|' || (*p == '&' && p[1] == '&')) {
+            const char *q = seg_start;
+            while (q < p && isspace((unsigned char)*q)) q++;
+            if (q < p) {
+                if (!ro_check_segment(q, p)) return false;
+                seg_count++;
+            }
+            if ((*p == '|' && p[1] == '|') || (*p == '&' && p[1] == '&')) p += 2;
+            else p += 1;
+            seg_start = p;
+            continue;
+        }
+        p++;
+    }
+    if (quote) return false;
+    {
+        const char *q = seg_start;
+        while (q < p && isspace((unsigned char)*q)) q++;
+        if (q < p) {
+            if (!ro_check_segment(q, p)) return false;
+            seg_count++;
+        }
+    }
+    return seg_count > 0;
+}
+
+static bool is_readonly_inspection_bash_args(const char *args_json) {
+    if (!args_json || !args_json[0]) return false;
+    char jerr[64];
+    JsonVal *v = json_parse(args_json, jerr, sizeof(jerr));
+    if (!v) return false;
+    const char *cmd = json_get_str(v, "command", NULL);
+    bool ok = pi_agent_is_readonly_bash(cmd);
+    json_free(v);
+    return ok;
 }
 
 typedef struct RoCallEntry {
@@ -728,7 +924,7 @@ void pi_agent_init(
     ag->cwd = pi_strdup(cwd ? cwd : ".");
     ag->model = model;
     ag->thinking = thinking;
-    ag->max_turns = 64;
+    ag->max_turns = interactive ? 0 : 64;
     {
         const char *mcost = getenv("PI_MAX_COST");
         if (mcost && mcost[0]) {
@@ -1143,7 +1339,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     memset(ro_cache, 0, sizeof(ro_cache));
     ag->hit_max_turns = false;
     ag->hit_max_cost = false;
-    for (int turn = 1; turn <= ag->max_turns; turn++) {
+    for (int turn = 1; ag->max_turns <= 0 || turn <= ag->max_turns; turn++) {
         /* Hard cost brake check before issuing another LLM request. */
         if (ag->max_cost_usd > 0.0 && ag->session.total_usage.cost_usd >= ag->max_cost_usd) {
             ag->hit_max_cost = true;
@@ -1401,7 +1597,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             }
             /* Keep working if an explicit --goal is still active and goal_complete wasn't called yet. */
             if (!agent_is_aborted(ag) && ag->depth == 0 && ag->goal.active &&
-                goal_nudges < 3 && turn < ag->max_turns) {
+                goal_nudges < 3 && (ag->max_turns <= 0 || turn < ag->max_turns)) {
                 goal_nudges++;
                 PiMessage gm;
                 pi_msg_init(&gm, PI_ROLE_USER);
@@ -1422,7 +1618,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 &settle_nudge
             );
             if (!allow_settle && !agent_is_aborted(ag) && ag->depth == 0 &&
-                ext_settle_nudges < 3 && turn < ag->max_turns &&
+                ext_settle_nudges < 3 && (ag->max_turns <= 0 || turn < ag->max_turns) &&
                 settle_nudge && settle_nudge[0]) {
                 ext_settle_nudges++;
                 PiMessage em;
@@ -1684,7 +1880,8 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 t_block = NULL;
             } else {
                 int rhits = 1;
-                if (is_tracked_readonly_tool(b->name)) {
+                if (is_tracked_readonly_tool(b->name) ||
+                    (strcmp(b->name, "bash") == 0 && is_readonly_inspection_bash_args(b->args_json))) {
                     rhits = ro_cache_record(ro_cache, &ro_cache_count, b->name, b->args_json);
                 } else {
                     ro_cache_clear(ro_cache, &ro_cache_count);
@@ -1769,7 +1966,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         }
     }
 
-    if (ok && !settled && !agent_is_aborted(ag)) {
+    if (ok && !settled && !agent_is_aborted(ag) && ag->max_turns > 0) {
         ag->hit_max_turns = true;
         ok = false;
         fprintf(stderr, "warning: max_turns (%d) reached before task finished\n", ag->max_turns);
