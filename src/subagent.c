@@ -3,8 +3,10 @@
 #include "json.h"
 #include "settings.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -445,8 +447,180 @@ char *pi_subagent_build_preflight_context(struct PiAgent *parent, const char *ef
     return out;
 }
 
+static uint64_t subagent_fnv1a(const char *s) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int acquire_cargo_lock(const char *cwd) {
+    char resolved[PATH_MAX];
+    const char *base = realpath(cwd ? cwd : ".", resolved);
+    if (!base) base = cwd ? cwd : ".";
+    uint64_t h = subagent_fnv1a(base);
+    char lpath[128];
+    snprintf(lpath, sizeof(lpath), "/tmp/pi_cargo_lock_%016llx.lock", (unsigned long long)h);
+    int fd = open(lpath, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) return -1;
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    while (fcntl(fd, F_SETLKW, &fl) != 0) {
+        if (errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static void release_cargo_lock(int fd) {
+    if (fd < 0) return;
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_UNLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    (void)fcntl(fd, F_SETLK, &fl);
+    close(fd);
+}
+
+static void err_files_add_unique(char **out_paths, size_t *count, size_t max_paths, const char *raw, size_t len) {
+    if (*count >= max_paths || !raw || len == 0) return;
+    while (len > 0 && isspace((unsigned char)*raw)) { raw++; len--; }
+    while (len > 0 && isspace((unsigned char)raw[len - 1])) len--;
+    if (len >= 2 && raw[0] == '.' && raw[1] == '/') { raw += 2; len -= 2; }
+    if (len == 0 || len >= PATH_MAX) return;
+    if (memchr(raw, ' ', len) != NULL || memchr(raw, '\t', len) != NULL) return;
+    if (len >= 7 && (strncmp(raw, "http://", 7) == 0 || strncmp(raw, "https://", 8) == 0)) return;
+    for (size_t i = 0; i < *count; i++) {
+        if (strlen(out_paths[i]) == len && strncmp(out_paths[i], raw, len) == 0) return;
+    }
+    out_paths[*count] = pi_strndup(raw, len);
+    if (out_paths[*count]) (*count)++;
+}
+
+size_t pi_subagent_parse_error_files(const char *output, char **out_paths, size_t max_paths) {
+    if (!output || !out_paths || max_paths == 0) return 0;
+    size_t count = 0;
+    const char *p = output;
+    while (*p && count < max_paths) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        const char *line = p;
+        size_t orig_llen = llen;
+        p = nl ? nl + 1 : p + llen;
+
+        if (llen > 0 && line[llen - 1] == '\r') llen--;
+        const char *trim = line;
+        size_t tlen = llen;
+        while (tlen > 0 && (*trim == ' ' || *trim == '\t')) { trim++; tlen--; }
+        if (tlen < 4) continue;
+
+        /* 1. rustc / Cargo: "  --> path/to/file.rs:12:5" */
+        if (tlen > 4 && strncmp(trim, "--> ", 4) == 0) {
+            const char *path_start = trim + 4;
+            size_t rem = tlen - 4;
+            const char *colon = (const char *)memchr(path_start, ':', rem);
+            if (colon && colon > path_start) {
+                const char *dig = colon + 1;
+                if (dig < trim + tlen && isdigit((unsigned char)*dig)) {
+                    err_files_add_unique(out_paths, &count, max_paths, path_start, (size_t)(colon - path_start));
+                    continue;
+                }
+            }
+        }
+
+        /* 2. TypeScript (tsc): "path/to/file.ts(10,4): error TS..." */
+        {
+            const char *lp = (const char *)memchr(trim, '(', tlen);
+            if (lp && lp > trim) {
+                size_t plen = (size_t)(lp - trim);
+                const char *dot = NULL;
+                for (size_t k = 0; k < plen; k++) {
+                    if (trim[k] == '.') dot = trim + k;
+                }
+                if (dot && memchr(trim, ' ', plen) == NULL) {
+                    const char *q = lp + 1;
+                    const char *end = trim + tlen;
+                    const char *r1 = q;
+                    while (q < end && isdigit((unsigned char)*q)) q++;
+                    if (q > r1 && q < end && *q == ',') {
+                        q++;
+                        const char *c1 = q;
+                        while (q < end && isdigit((unsigned char)*q)) q++;
+                        if (q > c1 && q + 1 < end && q[0] == ')' && q[1] == ':') {
+                            err_files_add_unique(out_paths, &count, max_paths, trim, plen);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 3. clang / gcc / Go: "path/to/file.c:18:5: error: ..." (or "fatal error:") */
+        {
+            char lbuf[1024];
+            size_t cpy = tlen < sizeof(lbuf) - 1 ? tlen : sizeof(lbuf) - 1;
+            memcpy(lbuf, trim, cpy);
+            lbuf[cpy] = '\0';
+            if (strstr(lbuf, ": error:") != NULL || strstr(lbuf, ": fatal error:") != NULL) {
+                const char *c1 = strchr(lbuf, ':');
+                if (c1 && c1 > lbuf && isdigit((unsigned char)c1[1])) {
+                    size_t plen = (size_t)(c1 - lbuf);
+                    const char *dot = NULL;
+                    for (size_t k = 0; k < plen; k++) {
+                        if (lbuf[k] == '.') dot = lbuf + k;
+                    }
+                    if (dot && memchr(lbuf, ' ', plen) == NULL) {
+                        err_files_add_unique(out_paths, &count, max_paths, lbuf, plen);
+                        continue;
+                    }
+                }
+            }
+        }
+        (void)orig_llen;
+    }
+    return count;
+}
+
+static bool error_path_matches_scope(const char *eff_cwd, const char *err_path, const char *scope_path) {
+    if (!err_path || !scope_path || !err_path[0] || !scope_path[0]) return false;
+    if (strcmp(err_path, scope_path) == 0) return true;
+    size_t el = strlen(err_path), sl = strlen(scope_path);
+    if (el > sl && err_path[el - sl - 1] == '/' && strcmp(err_path + el - sl, scope_path) == 0) return true;
+    if (sl > el && scope_path[sl - el - 1] == '/' && strcmp(scope_path + sl - el, err_path) == 0) return true;
+    /* Check prefix if scope_path is a directory. */
+    if (el > sl && strncmp(err_path, scope_path, sl) == 0 && (scope_path[sl - 1] == '/' || err_path[sl] == '/')) return true;
+    char *ep_abs = pi_path_resolve(eff_cwd ? eff_cwd : ".", err_path);
+    char *sp_abs = pi_path_resolve(eff_cwd ? eff_cwd : ".", scope_path);
+    bool match = false;
+    if (ep_abs && sp_abs) {
+        char ep_r[PATH_MAX], sp_r[PATH_MAX];
+        const char *er = realpath(ep_abs, ep_r) ? ep_r : ep_abs;
+        const char *sr = realpath(sp_abs, sp_r) ? sp_r : sp_abs;
+        size_t erl = strlen(er), srl = strlen(sr);
+        if (strcmp(er, sr) == 0) match = true;
+        else if (erl > srl && strncmp(er, sr, srl) == 0 && (sr[srl - 1] == '/' || er[srl] == '/')) match = true;
+    }
+    free(ep_abs);
+    free(sp_abs);
+    return match;
+}
+
 bool pi_subagent_run_verify_cmd(const char *cwd, const char *verify_cmd, StrBuf *out_buf) {
     if (!verify_cmd || !verify_cmd[0]) return true;
+    int lock_fd = -1;
+    if (strstr(verify_cmd, "cargo") != NULL) {
+        lock_fd = acquire_cargo_lock(cwd ? cwd : ".");
+    }
     StrBuf vargs; sb_init(&vargs);
     sb_puts(&vargs, "{\"command\":");
     json_write_escaped(&vargs, verify_cmd);
@@ -454,6 +628,7 @@ bool pi_subagent_run_verify_cmd(const char *cwd, const char *verify_cmd, StrBuf 
     bool verr = false;
     char *vres = pi_tool_bash(cwd ? cwd : ".", vargs.data, NULL, &verr);
     sb_free(&vargs);
+    if (lock_fd >= 0) release_cargo_lock(lock_fd);
     if (out_buf && vres && vres[0]) {
         sb_puts(out_buf, vres);
     }
@@ -1264,6 +1439,11 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         int shared_vret = (int)json_get_num(args, "verify_retries", 2);
         if (shared_vret < 0) shared_vret = 0;
         if (shared_vret > 3) shared_vret = 3;
+        const char *batch_vcmd_raw = json_get_str(args, "batch_verify_cmd", NULL);
+        char *batch_vcmd = (batch_vcmd_raw && batch_vcmd_raw[0]) ? pi_strdup(batch_vcmd_raw) : NULL;
+        int batch_vretries = (int)json_get_num(args, "batch_verify_retries", 1);
+        if (batch_vretries < 0) batch_vretries = 0;
+        if (batch_vretries > 2) batch_vretries = 2;
 
         const char *eff_cwd = pi_agent_effective_cwd(parent);
         char *shared_preflight = build_preflight_from_json(parent, eff_cwd,
@@ -1370,6 +1550,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     free(turns); free(timeouts); free(results); free(oks);
                     free(elapsed_arr); free(stats_arr);
                     free(reduce_prompt); free(reduce_model); free(reduce_provider); free(reduce_tools);
+                    free(batch_vcmd);
                     if (is_error) *is_error = true;
                     return sb_take(&msg);
                 }
@@ -1671,9 +1852,122 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
 
         int64_t wall_ms = pi_now_ms() - batch_t0;
 
+        /* P0-03: Optional batch-level verify command with compiler-error ownership routing. */
+        StrBuf batch_verify_summary;
+        sb_init(&batch_verify_summary);
+        bool batch_verify_failed = false;
+        if (batch_vcmd && batch_vcmd[0] && !parent_aborted(parent)) {
+            StrBuf bv_out;
+            sb_init(&bv_out);
+            bool bv_pass = false;
+            int bv_rounds = 0;
+            for (int bvr = 0; bvr <= batch_vretries; bvr++) {
+                sb_reset(&bv_out);
+                bv_pass = pi_subagent_run_verify_cmd(eff_cwd, batch_vcmd, &bv_out);
+                bv_rounds = bvr;
+                if (bv_pass) break;
+                if (bvr >= batch_vretries || parent_aborted(parent)) break;
+
+                char *err_files[32];
+                size_t ef_count = pi_subagent_parse_error_files(bv_out.data ? bv_out.data : "", err_files, 32);
+                size_t routed = 0;
+                for (size_t i = 0; i < n && !parent_aborted(parent); i++) {
+                    if (!write_paths[i] || write_path_counts[i] == 0) continue;
+                    StrBuf matched_files;
+                    sb_init(&matched_files);
+                    size_t mcount = 0;
+                    for (size_t e = 0; e < ef_count; e++) {
+                        bool hit = false;
+                        for (size_t wp = 0; wp < write_path_counts[i]; wp++) {
+                            if (error_path_matches_scope(eff_cwd, err_files[e], write_paths[i][wp])) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if (hit) {
+                            if (mcount > 0) sb_puts(&matched_files, ", ");
+                            sb_puts(&matched_files, err_files[e]);
+                            mcount++;
+                        }
+                    }
+                    if (mcount == 0) {
+                        sb_free(&matched_files);
+                        continue;
+                    }
+                    routed++;
+                    StrBuf fix_prompt;
+                    sb_init(&fix_prompt);
+                    sb_printf(&fix_prompt,
+                        "Batch verification command `%s` failed on file(s) you own (%s).\n"
+                        "Fix ONLY the compiler/test errors in your write_paths scope and stop.\n\n"
+                        "Original task:\n%s\n\nCompiler/verify output:\n",
+                        batch_vcmd, matched_files.data ? matched_files.data : "", task_strs[i] ? task_strs[i] : "");
+                    if (bv_out.data && bv_out.len > 0) {
+                        size_t take = bv_out.len > 6000 ? 6000 : bv_out.len;
+                        size_t start = bv_out.len - take;
+                        sb_putn(&fix_prompt, bv_out.data + start, take);
+                    }
+                    sb_free(&matched_files);
+
+                    const char *old_scope = getenv("PI_WRITE_SCOPE");
+                    char *prev_scope = old_scope ? pi_strdup(old_scope) : NULL;
+                    char *scope_env = build_write_scope_env(write_paths[i], write_path_counts[i]);
+                    if (scope_env) setenv("PI_WRITE_SCOPE", scope_env, 1);
+                    free(scope_env);
+
+                    const char *tools_for_fix = (tools_arr[i] && tools_arr[i][0])
+                        ? tools_arr[i] : PI_WRITE_SCOPE_DEFAULT_TOOLS;
+                    int fix_turns = turns[i] > 6 ? 6 : turns[i];
+                    if (fix_turns < 2) fix_turns = 2;
+                    bool ferr = false;
+                    PiSubagentStats fst;
+                    memset(&fst, 0, sizeof(fst));
+                    char *fres = run_single_subagent_ex(
+                        parent, fix_prompt.data, roles[i],
+                        providers[i], models[i], thinkings[i],
+                        tools_for_fix, fix_turns, timeouts[i],
+                        NULL, NULL, 0, &fst, &ferr);
+                    sb_free(&fix_prompt);
+
+                    if (prev_scope) { setenv("PI_WRITE_SCOPE", prev_scope, 1); free(prev_scope); }
+                    else unsetenv("PI_WRITE_SCOPE");
+
+                    StrBuf comb;
+                    sb_init(&comb);
+                    if (results[i] && results[i][0]) sb_printf(&comb, "%s\n\n", results[i]);
+                    sb_printf(&comb, "[batch_verify retry #%d (%s)]\n%s",
+                        bvr + 1, !ferr ? "ok" : "err", fres ? fres : "");
+                    free(fres);
+                    free(results[i]);
+                    results[i] = sb_take(&comb);
+                    if (!ferr && !oks[i]) { oks[i] = true; ok_count++; if (err_count > 0) err_count--; }
+                }
+                for (size_t e = 0; e < ef_count; e++) free(err_files[e]);
+                if (routed == 0) break;
+            }
+            if (bv_pass) {
+                if (bv_rounds > 0) {
+                    sb_printf(&batch_verify_summary, "\n\n[batch_verify PASS: %s (fixed in %d round%s)]",
+                        batch_vcmd, bv_rounds, bv_rounds == 1 ? "" : "s");
+                } else {
+                    sb_printf(&batch_verify_summary, "\n\n[batch_verify PASS: %s]", batch_vcmd);
+                }
+            } else {
+                batch_verify_failed = true;
+                sb_printf(&batch_verify_summary, "\n\n[batch_verify FAIL after %d round%s: %s]\n",
+                    bv_rounds, bv_rounds == 1 ? "" : "s", batch_vcmd);
+                if (bv_out.data && bv_out.len > 0) {
+                    size_t take = bv_out.len > 4000 ? 4000 : bv_out.len;
+                    size_t start = bv_out.len - take;
+                    sb_putn(&batch_verify_summary, bv_out.data + start, take);
+                }
+            }
+            sb_free(&bv_out);
+        }
+
         StrBuf merged;
         sb_init(&merged);
-        bool any_err = false;
+        bool any_err = batch_verify_failed;
 
         /* Read all batch stats up front while the per-worker arrays are still live
          * (the map-reduce path frees them before emitting its verbose line). */
@@ -1807,6 +2101,12 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     (long long)avg_ttft, median_tps, tok_sum);
             }
         }
+
+        if (batch_verify_summary.len > 0) {
+            sb_putn(&merged, batch_verify_summary.data, batch_verify_summary.len);
+        }
+        sb_free(&batch_verify_summary);
+        free(batch_vcmd);
 
         for (size_t i = 0; i < n; i++) free(verify_cmds[i]);
         free(verify_cmds); free(verify_retries_arr);

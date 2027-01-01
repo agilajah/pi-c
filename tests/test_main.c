@@ -13,9 +13,12 @@
 #include "settings.h"
 #include "sigv4.h"
 #include "str.h"
+#include "subagent.h"
 #include "templates.h"
 #include "theme.h"
 #include "tools.h"
+
+extern bool pi_lsp_find_workspace_root(const char *start_path, const char *lang, char *out, size_t cap);
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -6075,7 +6078,7 @@ static void test_v019_salvage_worktree_coalesce_preload_and_modular(void) {
 }
 
 static void test_v020_multimodal_read_oauth_heredoc_verify_and_visual_eval(void) {
-    ASSERT_STREQ(PI_VERSION, "0.2.0", "PI_VERSION bumped to 0.2.0");
+    ASSERT_TRUE(PI_VERSION[0] != '\0', "PI_VERSION is non-empty");
 
     char dir[] = "/tmp/pi_v020_XXXXXX";
     ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp for v0.2.0");
@@ -6301,6 +6304,411 @@ static void test_v020_multimodal_read_oauth_heredoc_verify_and_visual_eval(void)
     (void)system(rm_cmd);
 }
 
+static void test_v021_oauth_backoff_lsp_batch_verify_and_crop(void) {
+    ASSERT_STREQ(PI_VERSION, "0.2.1", "PI_VERSION bumped to 0.2.1");
+
+    char dir[] = "/tmp/pi_v021_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp for v0.2.1");
+
+    /* 1. P0-01: OAuth seconds-to-ms normalization, 429 disk backoff, zero stampede, non-expired fallback */
+    {
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_TRUE(srv >= 0, "v021 mock OAuth socket");
+        int one = 1;
+        (void)setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        ASSERT_TRUE(bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(srv, 16) == 0,
+                    "v021 bind/listen mock OAuth server");
+        socklen_t alen = sizeof(addr);
+        ASSERT_TRUE(getsockname(srv, (struct sockaddr *)&addr, &alen) == 0, "v021 getsockname");
+        int port = (int)ntohs(addr.sin_port);
+        int fl = fcntl(srv, F_GETFL, 0);
+        (void)fcntl(srv, F_SETFL, fl | O_NONBLOCK);
+
+        char adir[512];
+        snprintf(adir, sizeof(adir), "%s/agent", dir);
+        ASSERT_TRUE(pi_mkdir_p(adir), "v021 mkdir agent dir");
+        char *prev_adir = getenv("PI_CODING_AGENT_DIR") ? pi_strdup(getenv("PI_CODING_AGENT_DIR")) : NULL;
+        char *prev_url = getenv("PI_OAUTH_TOKEN_URL") ? pi_strdup(getenv("PI_OAUTH_TOKEN_URL")) : NULL;
+        char *prev_bo = getenv("PI_OAUTH_429_BACKOFF_MS") ? pi_strdup(getenv("PI_OAUTH_429_BACKOFF_MS")) : NULL;
+        pi_settings_set_agent_dir(adir);
+        char url_buf[128];
+        snprintf(url_buf, sizeof(url_buf), "http://127.0.0.1:%d/oauth/token", port);
+        setenv("PI_OAUTH_TOKEN_URL", url_buf, 1);
+        setenv("PI_OAUTH_429_BACKOFF_MS", "15000", 1);
+
+        /* 1a. Unix-seconds expires normalized to ms -> 0 refresh calls */
+        char auth_path[640];
+        snprintf(auth_path, sizeof(auth_path), "%s/auth.json", adir);
+        int64_t future_sec = (int64_t)time(NULL) + 3600;
+        char auth_json[512];
+        snprintf(auth_json, sizeof(auth_json),
+            "{\"anthropic\":{\"type\":\"oauth\",\"access\":\"sec_tok\",\"refresh\":\"ref_sec\",\"expires\":%lld}}\n",
+            (long long)future_sec);
+        ASSERT_TRUE(pi_write_file(auth_path, auth_json, strlen(auth_json)), "write seconds-based auth.json");
+        pi_auth_invalidate_cache();
+        PiCredential sc;
+        ASSERT_TRUE(pi_auth_get_credential("anthropic", NULL, &sc), "read seconds-based oauth cred");
+        ASSERT_TRUE(sc.expires_ms > 100000000000LL, "P0-01 expires in seconds normalized to ms");
+        StrBuf ebuf; sb_init(&ebuf);
+        ASSERT_TRUE(pi_oauth_ensure_fresh("anthropic", &sc, &ebuf), "valid seconds-normalized token needs no refresh");
+        sb_free(&ebuf);
+        pi_cred_free(&sc);
+
+        /* 1b. HTTP 429 from refresh -> 4 concurrent workers trigger EXACTLY 1 hit, backoff persisted, non-expired fallback works */
+        int64_t near_exp_ms = pi_epoch_ms() + 60000; /* inside 120s refresh margin, NOT hard-expired */
+        ASSERT_TRUE(pi_auth_set_oauth("anthropic", "near_tok", "ref_429", near_exp_ms, NULL, NULL),
+                    "seed near-expiry anthropic token");
+
+        pid_t kids4[4];
+        for (int k = 0; k < 4; k++) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                PiCredential c;
+                memset(&c, 0, sizeof(c));
+                c.type = PI_CRED_OAUTH;
+                c.token = pi_strdup("near_tok");
+                c.refresh_token = pi_strdup("ref_429");
+                c.expires_ms = near_exp_ms;
+                StrBuf eb; sb_init(&eb);
+                bool ok = pi_oauth_ensure_fresh("anthropic", &c, &eb);
+                bool good = ok && c.token && strcmp(c.token, "near_tok") == 0;
+                sb_free(&eb);
+                pi_cred_free(&c);
+                _exit(good ? 0 : 1);
+            }
+            kids4[k] = pid;
+        }
+        int hits_429 = 0, reaped = 0, all_ok = 1;
+        int64_t end_ms = pi_now_ms() + 8000;
+        while (reaped < 4 && pi_now_ms() < end_ms) {
+            struct pollfd pfd = { .fd = srv, .events = POLLIN, .revents = 0 };
+            (void)poll(&pfd, 1, 20);
+            if (pfd.revents & POLLIN) {
+                int cfd = accept(srv, NULL, NULL);
+                if (cfd >= 0) {
+                    char req[2048];
+                    ssize_t rn = read(cfd, req, sizeof(req) - 1);
+                    (void)rn;
+                    hits_429++;
+                    (void)poll(NULL, 0, 60);
+                    const char *body = "{\"error\":\"rate_limited\"}";
+                    char resp[512];
+                    snprintf(resp, sizeof(resp),
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                        strlen(body), body);
+                    ssize_t wn = write(cfd, resp, strlen(resp));
+                    (void)wn;
+                    close(cfd);
+                }
+            }
+            for (int k = 0; k < 4; k++) {
+                if (kids4[k] > 0) {
+                    int wst = 0;
+                    if (waitpid(kids4[k], &wst, WNOHANG) == kids4[k]) {
+                        if (!(WIFEXITED(wst) && WEXITSTATUS(wst) == 0)) all_ok = 0;
+                        kids4[k] = -1;
+                        reaped++;
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            if (kids4[k] > 0) { kill(kids4[k], SIGKILL); waitpid(kids4[k], NULL, 0); all_ok = 0; }
+        }
+        ASSERT_TRUE(all_ok == 1, "P0-01 4 concurrent workers survive HTTP 429 via non-expired fallback token");
+        ASSERT_TRUE(hits_429 == 1, "P0-01 HTTP 429 refresh triggers exactly 1 request (zero stampede)");
+
+        char bo_path[640];
+        snprintf(bo_path, sizeof(bo_path), "%s/oauth_backoff_anthropic", adir);
+        ASSERT_TRUE(pi_file_exists(bo_path), "P0-01 persistent oauth_backoff_anthropic file created on 429");
+
+        /* 1c. Hard-expired token during active backoff fails cleanly with actionable hint without hitting server */
+        PiCredential he;
+        memset(&he, 0, sizeof(he));
+        he.type = PI_CRED_OAUTH;
+        he.token = pi_strdup("dead_tok");
+        he.refresh_token = pi_strdup("ref_429");
+        he.expires_ms = 1000;
+        StrBuf herr; sb_init(&herr);
+        bool he_ok = pi_oauth_ensure_fresh("anthropic", &he, &herr);
+        ASSERT_TRUE(!he_ok && herr.data && strstr(herr.data, "pi-c auth") != NULL,
+                    "P0-01 hard-expired token during cooldown returns actionable pi-c auth error");
+        sb_free(&herr);
+        pi_cred_free(&he);
+
+        /* 1d. Clear backoff & verify 6 concurrent workers with expired token make EXACTLY 1 HTTP 200 refresh */
+        unlink(bo_path);
+        ASSERT_TRUE(pi_auth_set_oauth("anthropic", "old_tok", "ref_ok", 1000, NULL, NULL),
+                    "seed expired token for 200 refresh");
+        pid_t kids6[6];
+        for (int k = 0; k < 6; k++) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                PiCredential c;
+                memset(&c, 0, sizeof(c));
+                c.type = PI_CRED_OAUTH;
+                c.token = pi_strdup("old_tok");
+                c.refresh_token = pi_strdup("ref_ok");
+                c.expires_ms = 1000;
+                StrBuf eb; sb_init(&eb);
+                bool ok = pi_oauth_ensure_fresh("anthropic", &c, &eb);
+                bool good = ok && c.token && strcmp(c.token, "new_tok_v3") == 0;
+                sb_free(&eb);
+                pi_cred_free(&c);
+                _exit(good ? 0 : 1);
+            }
+            kids6[k] = pid;
+        }
+        int hits_200 = 0;
+        reaped = 0;
+        all_ok = 1;
+        end_ms = pi_now_ms() + 8000;
+        while (reaped < 6 && pi_now_ms() < end_ms) {
+            struct pollfd pfd = { .fd = srv, .events = POLLIN, .revents = 0 };
+            (void)poll(&pfd, 1, 20);
+            if (pfd.revents & POLLIN) {
+                int cfd = accept(srv, NULL, NULL);
+                if (cfd >= 0) {
+                    char req[2048];
+                    ssize_t rn = read(cfd, req, sizeof(req) - 1);
+                    (void)rn;
+                    hits_200++;
+                    (void)poll(NULL, 0, 50);
+                    const char *body = "{\"access_token\":\"new_tok_v3\",\"refresh_token\":\"ref_v3\",\"expires_in\":3600}";
+                    char resp[512];
+                    snprintf(resp, sizeof(resp),
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                        strlen(body), body);
+                    ssize_t wn = write(cfd, resp, strlen(resp));
+                    (void)wn;
+                    close(cfd);
+                }
+            }
+            for (int k = 0; k < 6; k++) {
+                if (kids6[k] > 0) {
+                    int wst = 0;
+                    if (waitpid(kids6[k], &wst, WNOHANG) == kids6[k]) {
+                        if (!(WIFEXITED(wst) && WEXITSTATUS(wst) == 0)) all_ok = 0;
+                        kids6[k] = -1;
+                        reaped++;
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < 6; k++) {
+            if (kids6[k] > 0) { kill(kids6[k], SIGKILL); waitpid(kids6[k], NULL, 0); all_ok = 0; }
+        }
+        ASSERT_TRUE(all_ok == 1, "P0-01 6 concurrent workers refresh cleanly on HTTP 200");
+        ASSERT_TRUE(hits_200 == 1, "P0-01 cache invalidation ensures exactly 1 HTTP 200 refresh across 6 workers");
+
+        close(srv);
+        if (prev_adir) { pi_settings_set_agent_dir(prev_adir); free(prev_adir); }
+        else { unsetenv("PI_CODING_AGENT_DIR"); }
+        if (prev_url) { setenv("PI_OAUTH_TOKEN_URL", prev_url, 1); free(prev_url); }
+        else { unsetenv("PI_OAUTH_TOKEN_URL"); }
+        if (prev_bo) { setenv("PI_OAUTH_429_BACKOFF_MS", prev_bo, 1); free(prev_bo); }
+        else { unsetenv("PI_OAUTH_429_BACKOFF_MS"); }
+    }
+
+    /* 2. P0-02: Rust [workspace] root detection, stderr diagnostics, and server->client request reply */
+    {
+        char ws_root[512], crate_dir[512], src_dir[512], rs_file[512];
+        snprintf(ws_root, sizeof(ws_root), "%s/rust_ws", dir);
+        snprintf(crate_dir, sizeof(crate_dir), "%s/crates/a", ws_root);
+        snprintf(src_dir, sizeof(src_dir), "%s/src", crate_dir);
+        snprintf(rs_file, sizeof(rs_file), "%s/lib.rs", src_dir);
+        ASSERT_TRUE(pi_mkdir_p(src_dir), "mkdir nested rust crate");
+        char ws_toml[560], cr_toml[560];
+        snprintf(ws_toml, sizeof(ws_toml), "%s/Cargo.toml", ws_root);
+        snprintf(cr_toml, sizeof(cr_toml), "%s/Cargo.toml", crate_dir);
+        const char *ws_txt = "[workspace]\nmembers = [\"crates/a\"]\n";
+        const char *cr_txt = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n";
+        const char *rs_txt = "pub fn ok() -> i32 { 1 }\n";
+        ASSERT_TRUE(pi_write_file(ws_toml, ws_txt, strlen(ws_txt)), "write workspace Cargo.toml");
+        ASSERT_TRUE(pi_write_file(cr_toml, cr_txt, strlen(cr_txt)), "write crate Cargo.toml");
+        ASSERT_TRUE(pi_write_file(rs_file, rs_txt, strlen(rs_txt)), "write lib.rs");
+
+        char detected[PATH_MAX], expected[PATH_MAX];
+        ASSERT_TRUE(pi_lsp_find_workspace_root(rs_file, "rust", detected, sizeof(detected)),
+                    "pi_lsp_find_workspace_root succeeds");
+        const char *exp_p = realpath(ws_root, expected) ? expected : ws_root;
+        ASSERT_STREQ(detected, exp_p, "P0-02 picks outermost Cargo [workspace] root over inner crate");
+
+        /* Mock LSP that writes stderr and exits immediately during initialize */
+        char mock_fail[512];
+        snprintf(mock_fail, sizeof(mock_fail), "%s/mock_lsp_fail.sh", dir);
+        const char *fail_sh = "#!/bin/sh\necho 'mock-lsp: missing workspace manifest' >&2\nexit 1\n";
+        ASSERT_TRUE(pi_write_file(mock_fail, fail_sh, strlen(fail_sh)) && chmod(mock_fail, 0755) == 0,
+                    "write mock_lsp_fail.sh");
+
+        char *prev_lsp = getenv("PI_LSP_CMD") ? pi_strdup(getenv("PI_LSP_CMD")) : NULL;
+        setenv("PI_LSP_CMD", mock_fail, 1);
+        PiModelInfo lm = { "openai", "gpt-4o", NULL, PI_WIRE_OPENAI, 128000, 16384, true, 0, 0, "https://api.openai.com/v1" };
+        PiAgent ag;
+        pi_agent_init(&ag, ws_root, &lm, "test", PI_THINK_OFF, false, false);
+        pi_ext_load_all(&ag.ext);
+        bool derr = false;
+        char dargs[600];
+        snprintf(dargs, sizeof(dargs), "{\"path\":\"%s\",\"timeout_ms\":1000}", rs_file);
+        char *dres = pi_agent_exec_tool(&ag, "lsp_diagnostics", dargs, &derr);
+        ASSERT_TRUE(dres && strstr(dres, "missing workspace manifest") != NULL,
+                    "P0-02 lsp_diagnostics surfaces LSP stderr on initialize failure");
+        free(dres);
+
+        bool serr = false;
+        char *sres = pi_agent_exec_tool(&ag, "lsp", "{\"action\":\"status\"}", &serr);
+        ASSERT_TRUE(!serr && sres && strstr(sres, "Last init error:") != NULL &&
+                    strstr(sres, "missing workspace manifest") != NULL,
+                    "P0-02 lsp status surfaces Last init error with stderr tail");
+        free(sres);
+
+        /* Mock LSP that sends workspace/configuration BEFORE replying to initialize */
+        char mock_req[512];
+        snprintf(mock_req, sizeof(mock_req), "%s/mock_lsp_req.py", dir);
+        const char *req_py =
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "def read_msg():\n"
+            "    cl = 0\n"
+            "    while True:\n"
+            "        ln = sys.stdin.buffer.readline()\n"
+            "        if not ln: return None\n"
+            "        if ln in (b'\\r\\n', b'\\n'): break\n"
+            "        if ln.lower().startswith(b'content-length:'): cl = int(ln.split(b':',1)[1].strip())\n"
+            "    return json.loads(sys.stdin.buffer.read(cl).decode()) if cl else None\n"
+            "def send_msg(obj):\n"
+            "    b = json.dumps(obj).encode()\n"
+            "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n"
+            "    sys.stdout.buffer.flush()\n"
+            "m = read_msg()\n"
+            "if m and m.get('method') == 'initialize':\n"
+            "    send_msg({'jsonrpc':'2.0','id':99,'method':'workspace/configuration','params':{'items':[{'section':'rust-analyzer'}]}})\n"
+            "    rep = read_msg()\n"
+            "    ok = rep and rep.get('id') == 99 and isinstance(rep.get('result'), list) and len(rep['result']) == 1\n"
+            "    send_msg({'jsonrpc':'2.0','id':m['id'],'result':{'capabilities':{}}} if ok else {'jsonrpc':'2.0','id':m['id'],'error':{'code':-1,'message':'bad reply'}})\n"
+            "while True:\n"
+            "    m2 = read_msg()\n"
+            "    if m2 is None: break\n"
+            "    if m2.get('method') == 'shutdown': send_msg({'jsonrpc':'2.0','id':m2['id'],'result':None})\n"
+            "    if m2.get('method') == 'exit': break\n";
+        ASSERT_TRUE(pi_write_file(mock_req, req_py, strlen(req_py)) && chmod(mock_req, 0755) == 0,
+                    "write mock_lsp_req.py");
+        setenv("PI_LSP_CMD", mock_req, 1);
+        derr = false;
+        dres = pi_agent_exec_tool(&ag, "lsp_diagnostics", dargs, &derr);
+        ASSERT_TRUE(!derr && dres && strstr(dres, "No diagnostics") != NULL,
+                    "P0-02 LSP initializes cleanly after answering workspace/configuration request");
+        free(dres);
+        pi_agent_free(&ag);
+        if (prev_lsp) { setenv("PI_LSP_CMD", prev_lsp, 1); free(prev_lsp); }
+        else { unsetenv("PI_LSP_CMD"); }
+    }
+
+    /* 3. P0-03: Compiler-error ownership parser, batch_verify schema, and cargo build lock */
+    {
+        const char *sample_errs =
+            "error[E0308]: mismatched types\n"
+            "  --> crates/nala/src/home.rs:42:9\n"
+            "warning: unused variable\n"
+            "see https://doc.rust-lang.org/error-index.html\n"
+            "apps/web/src/index.ts(10,4): error TS2322: Type 'number' is not assignable\n"
+            "src/foo.c:18:5: error: undeclared identifier\n"
+            "  --> ./crates/nala/src/home.rs:50:1\n";
+        char *efiles[16];
+        size_t efc = pi_subagent_parse_error_files(sample_errs, efiles, 16);
+        ASSERT_TRUE(efc == 3, "P0-03 parses exactly 3 unique compiler error files");
+        if (efc == 3) {
+            ASSERT_STREQ(efiles[0], "crates/nala/src/home.rs", "P0-03 rustc path parsed");
+            ASSERT_STREQ(efiles[1], "apps/web/src/index.ts", "P0-03 tsc path parsed");
+            ASSERT_STREQ(efiles[2], "src/foo.c", "P0-03 clang path parsed");
+        }
+        for (size_t i = 0; i < efc; i++) free(efiles[i]);
+
+        size_t tdef_n = 0;
+        PiToolDef *tdefs = pi_tools_build_defs(NULL, &tdef_n);
+        bool has_bv = false, has_bvr = false, has_crop = false, has_md = false;
+        for (size_t i = 0; i < tdef_n; i++) {
+            if (strcmp(tdefs[i].name, "subagent") == 0) {
+                if (strstr(tdefs[i].parameters_json_schema, "batch_verify_cmd")) has_bv = true;
+                if (strstr(tdefs[i].parameters_json_schema, "batch_verify_retries")) has_bvr = true;
+            }
+            if (strcmp(tdefs[i].name, "read") == 0) {
+                if (strstr(tdefs[i].parameters_json_schema, "\"crop\"")) has_crop = true;
+                if (strstr(tdefs[i].parameters_json_schema, "\"max_dim\"")) has_md = true;
+            }
+        }
+        pi_tools_free_defs(tdefs);
+        ASSERT_TRUE(has_bv && has_bvr, "P0-03 subagent schema exposes batch_verify_cmd and batch_verify_retries");
+        ASSERT_TRUE(has_crop && has_md, "P0-04 read schema exposes crop and max_dim");
+
+        StrBuf vout; sb_init(&vout);
+        bool v_ok = pi_subagent_run_verify_cmd(dir, "echo cargo-lock-ok", &vout);
+        ASSERT_TRUE(v_ok && vout.data && strstr(vout.data, "cargo-lock-ok") != NULL,
+                    "P0-03 cargo build-lock wrapper runs and releases cleanly");
+        sb_free(&vout);
+    }
+
+    /* 4. P0-04: Multimodal read crop & max_dim on real 16x16 PNG */
+    {
+        char img16[512];
+        snprintf(img16, sizeof(img16), "%s/grid16.png", dir);
+        char gen_cmd[768];
+        snprintf(gen_cmd, sizeof(gen_cmd),
+            "python3 -c \"import struct,zlib; W=H=16; "
+            "raw=bytearray(); "
+            "[raw.extend(b'\\x00'+b''.join(bytes((x*16,y*16,128,255)) for x in range(W))) for y in range(H)]; "
+            "c=lambda t,d: struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff); "
+            "open('%s','wb').write(b'\\x89PNG\\r\\n\\x1a\\n'+c(b'IHDR',struct.pack('>IIBBBBB',W,H,8,6,0,0,0))+c(b'IDAT',zlib.compress(bytes(raw)))+c(b'IEND',b''))\"",
+            img16);
+        ASSERT_TRUE(system(gen_cmd) == 0 && pi_file_exists(img16), "generate 16x16 test PNG");
+
+        bool rerr = false;
+        char *cres = pi_tool_read(dir, "{\"path\":\"grid16.png\",\"crop\":[2,2,8,8],\"max_dim\":4}", &rerr);
+        ASSERT_TRUE(!rerr && cres && strstr(cres, "4x4") != NULL &&
+                    strstr(cres, "[pi-image:image/png:/tmp/pi_img_crop_") != NULL,
+                    "P0-04 read crop+max_dim returns 4x4 transformed PNG marker");
+        if (cres) {
+            const char *m = strstr(cres, "[pi-image:image/png:");
+            if (m) {
+                const char *ps = m + strlen("[pi-image:image/png:");
+                const char *pe = strchr(ps, ']');
+                if (pe && pe > ps) {
+                    char *tpath = pi_strndup(ps, (size_t)(pe - ps));
+                    FILE *tf = fopen(tpath, "rb");
+                    unsigned char hdr[24] = {0};
+                    size_t hn = tf ? fread(hdr, 1, sizeof(hdr), tf) : 0;
+                    if (tf) fclose(tf);
+                    unsigned tw = 0, th = 0;
+                    if (hn >= 24) {
+                        tw = ((unsigned)hdr[16] << 24) | ((unsigned)hdr[17] << 16) | ((unsigned)hdr[18] << 8) | (unsigned)hdr[19];
+                        th = ((unsigned)hdr[20] << 24) | ((unsigned)hdr[21] << 16) | ((unsigned)hdr[22] << 8) | (unsigned)hdr[23];
+                    }
+                    ASSERT_TRUE(tw == 4 && th == 4, "P0-04 cropped+scaled PNG IHDR is literally 4x4");
+                    unlink(tpath);
+                    free(tpath);
+                }
+            }
+        }
+        free(cres);
+
+        /* Bad crop parameter rejected cleanly */
+        rerr = false;
+        char *bres = pi_tool_read(dir, "{\"path\":\"grid16.png\",\"crop\":[1,2]}", &rerr);
+        ASSERT_TRUE(rerr && bres && strstr(bres, "[x, y, w, h]") != NULL,
+                    "P0-04 malformed crop array returns clear error");
+        free(bres);
+    }
+
+    char rm_cmd[640];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\"", dir);
+    (void)system(rm_cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -6354,6 +6762,7 @@ int main(void) {
     test_v018_p0_foundations_and_subagent_wrapup();
     test_v019_salvage_worktree_coalesce_preload_and_modular();
     test_v020_multimodal_read_oauth_heredoc_verify_and_visual_eval();
+    test_v021_oauth_backoff_lsp_batch_verify_and_crop();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

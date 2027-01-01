@@ -762,7 +762,77 @@ bool pi_oauth_login(const char *provider, const PiOAuthCallbacks *cbs, StrBuf *e
 }
 
 /* ---------- Auto-Refresh (Single-Flight Across Threads & Processes) ---------- */
+#define PI_OAUTH_REFRESH_MARGIN_MS 120000LL
+
 static pthread_mutex_t g_oauth_refresh_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static char *oauth_backoff_path(const char *provider) {
+    char *adir = pi_settings_agent_dir();
+    if (!adir || !adir[0] || !provider || !provider[0]) {
+        free(adir);
+        return NULL;
+    }
+    (void)pi_mkdir_p(adir);
+    char fname[128];
+    size_t j = 0;
+    const char *prefix = "oauth_backoff_";
+    size_t plen = strlen(prefix);
+    memcpy(fname, prefix, plen);
+    j = plen;
+    for (size_t i = 0; provider[i] && j + 1 < sizeof(fname); i++) {
+        unsigned char c = (unsigned char)provider[i];
+        fname[j++] = (isalnum(c) || c == '-' || c == '_') ? (char)c : '_';
+    }
+    fname[j] = '\0';
+    char *bpath = pi_path_join(adir, fname);
+    free(adir);
+    return bpath;
+}
+
+static int64_t oauth_get_backoff_until(const char *provider) {
+    char *bpath = oauth_backoff_path(provider);
+    if (!bpath) return 0;
+    char *raw = pi_read_file(bpath, NULL);
+    free(bpath);
+    if (!raw) return 0;
+    int64_t val = strtoll(raw, NULL, 10);
+    free(raw);
+    return val > 0 ? val : 0;
+}
+
+static void oauth_set_backoff_until(const char *provider, int64_t until_ms) {
+    char *bpath = oauth_backoff_path(provider);
+    if (!bpath) return;
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%lld\n", (long long)until_ms);
+    if (n > 0) (void)pi_write_file_atomic(bpath, buf, (size_t)n, 0600);
+    free(bpath);
+}
+
+static void oauth_clear_backoff(const char *provider) {
+    char *bpath = oauth_backoff_path(provider);
+    if (!bpath) return;
+    (void)unlink(bpath);
+    free(bpath);
+}
+
+static int64_t oauth_429_backoff_ms(void) {
+    const char *env = getenv("PI_OAUTH_429_BACKOFF_MS");
+    if (env && env[0]) {
+        int64_t v = strtoll(env, NULL, 10);
+        if (v > 0) {
+            if (v < 100) v = 100;
+            if (v > 600000) v = 600000;
+            return v;
+        }
+    }
+    return 60000LL;
+}
+
+static bool oauth_token_still_usable(const PiCredential *cred, int64_t now_ms) {
+    if (!cred || !cred->token || !cred->token[0]) return false;
+    return (cred->expires_ms <= 0 || now_ms < cred->expires_ms);
+}
 
 static int oauth_lock_file(void) {
     char *adir = pi_settings_agent_dir();
@@ -805,6 +875,8 @@ static void oauth_unlock_file(int fd) {
 }
 
 static bool oauth_try_reload_fresh_from_disk(const char *provider, PiCredential *cred) {
+    /* Bypass mtime+size cache inside the cross-process lock so same-second writes are always seen. */
+    pi_auth_invalidate_cache();
     PiCredential disk_cred;
     memset(&disk_cred, 0, sizeof(disk_cred));
     if (!pi_auth_get_credential(provider, NULL, &disk_cred)) {
@@ -812,7 +884,7 @@ static bool oauth_try_reload_fresh_from_disk(const char *provider, PiCredential 
         return false;
     }
     if (disk_cred.type == PI_CRED_OAUTH && disk_cred.token && disk_cred.token[0] &&
-        disk_cred.expires_ms > 0 && pi_epoch_ms() < disk_cred.expires_ms - 60000) {
+        disk_cred.expires_ms > 0 && pi_epoch_ms() < disk_cred.expires_ms - PI_OAUTH_REFRESH_MARGIN_MS) {
         free(cred->token);
         cred->token = disk_cred.token;
         disk_cred.token = NULL;
@@ -849,7 +921,7 @@ static bool oauth_try_reload_fresh_from_disk(const char *provider, PiCredential 
 bool pi_oauth_ensure_fresh(const char *provider, PiCredential *cred, StrBuf *err_buf) {
     if (!provider || !cred || cred->type != PI_CRED_OAUTH) return true;
     if (!cred->refresh_token || !cred->refresh_token[0]) return true;
-    if (cred->expires_ms > 0 && pi_epoch_ms() < cred->expires_ms - 60000) return true;
+    if (cred->expires_ms > 0 && pi_epoch_ms() < cred->expires_ms - PI_OAUTH_REFRESH_MARGIN_MS) return true;
 
     pthread_mutex_lock(&g_oauth_refresh_mu);
     int lfd = oauth_lock_file();
@@ -859,6 +931,25 @@ bool pi_oauth_ensure_fresh(const char *provider, PiCredential *cred, StrBuf *err
         oauth_unlock_file(lfd);
         pthread_mutex_unlock(&g_oauth_refresh_mu);
         return true;
+    }
+
+    int64_t now_ms = pi_epoch_ms();
+    int64_t backoff_until = oauth_get_backoff_until(provider);
+    if (backoff_until > now_ms) {
+        if (oauth_token_still_usable(cred, now_ms)) {
+            oauth_unlock_file(lfd);
+            pthread_mutex_unlock(&g_oauth_refresh_mu);
+            return true;
+        }
+        if (err_buf) {
+            int64_t rem_s = (backoff_until - now_ms + 999) / 1000;
+            sb_printf(err_buf,
+                "OAuth refresh for '%s' is rate-limited (cooldown %llds remaining). Run 'pi-c auth status' or 'pi-c auth login %s'.",
+                provider, (long long)rem_s, provider);
+        }
+        oauth_unlock_file(lfd);
+        pthread_mutex_unlock(&g_oauth_refresh_mu);
+        return false;
     }
 
     bool result = true;
@@ -874,35 +965,47 @@ bool pi_oauth_ensure_fresh(const char *provider, PiCredential *cred, StrBuf *err
             cred->token = tok;
             cred->expires_ms = exp_ms;
             pi_auth_set_oauth("github-copilot", cred->token, cred->refresh_token, exp_ms, NULL, cred->enterprise_url);
+            oauth_clear_backoff(provider);
         }
     } else if (strcmp(provider, "openai-codex") == 0 || strcmp(provider, "kimi-coding") == 0) {
         const char *url = (override_url && override_url[0]) ? override_url
                         : (strcmp(provider, "openai-codex") == 0) ? kCodexTokenUrl
                         : "https://auth.kimi.com/api/oauth/token";
         const char *cid = (strcmp(provider, "openai-codex") == 0) ? kCodexClientId : kKimiClientId;
-        bool ok = false;
-        int st = 0;
+        StrBuf form; sb_init(&form);
+        sb_puts(&form, "grant_type=refresh_token&refresh_token=");
+        url_encode_append(&form, cred->refresh_token);
+        sb_puts(&form, "&client_id=");
+        url_encode_append(&form, cid);
+        const char *hdrs[] = { "Content-Type: application/x-www-form-urlencoded", NULL };
         StrBuf resp; sb_init(&resp);
-        for (int attempt = 0; attempt < 3; attempt++) {
-            StrBuf form; sb_init(&form);
-            sb_puts(&form, "grant_type=refresh_token&refresh_token=");
-            url_encode_append(&form, cred->refresh_token);
-            sb_puts(&form, "&client_id=");
-            url_encode_append(&form, cid);
-            const char *hdrs[] = { "Content-Type: application/x-www-form-urlencoded", NULL };
-            sb_reset(&resp);
-            st = 0;
-            if (err_buf) sb_reset(err_buf);
-            ok = http_post_form(url, hdrs, form.data, &resp, NULL, &st, err_buf);
-            sb_free(&form);
-            if (ok || st != 429 || attempt == 2) break;
-            if (oauth_try_reload_fresh_from_disk(provider, cred)) { ok = true; break; }
-            int jitter_ms = 300 + ((int)getpid() * 37 + attempt * 211) % 600;
-            (void)poll(NULL, 0, jitter_ms);
-        }
+        int st = 0;
+        if (err_buf) sb_reset(err_buf);
+        bool ok = http_post_form(url, hdrs, form.data, &resp, NULL, &st, err_buf);
+        sb_free(&form);
         if (!ok) {
-            result = false;
-        } else if (cred->expires_ms <= 0 || pi_epoch_ms() >= cred->expires_ms - 60000) {
+            if (st == 429) {
+                oauth_set_backoff_until(provider, pi_epoch_ms() + oauth_429_backoff_ms());
+                if (oauth_try_reload_fresh_from_disk(provider, cred)) {
+                    oauth_clear_backoff(provider);
+                    if (err_buf) sb_reset(err_buf);
+                    result = true;
+                } else if (oauth_token_still_usable(cred, pi_epoch_ms())) {
+                    if (err_buf) sb_reset(err_buf);
+                    result = true;
+                } else {
+                    if (err_buf) {
+                        sb_reset(err_buf);
+                        sb_printf(err_buf,
+                            "OAuth token refresh failed for '%s' (HTTP 429: rate limited; cooldown active). Run 'pi-c auth status' or 'pi-c auth login %s'.",
+                            provider, provider);
+                    }
+                    result = false;
+                }
+            } else {
+                result = false;
+            }
+        } else if (cred->expires_ms <= 0 || pi_epoch_ms() >= cred->expires_ms - PI_OAUTH_REFRESH_MARGIN_MS) {
             char jerr[128];
             JsonVal *root = json_parse(resp.data, jerr, sizeof(jerr));
             const char *acc = json_get_str(root, "access_token", NULL);
@@ -919,39 +1022,48 @@ bool pi_oauth_ensure_fresh(const char *provider, PiCredential *cred, StrBuf *err
                     cred->account_id = pi_oauth_extract_jwt_account_id(acc);
                 }
                 pi_auth_set_oauth(provider, cred->token, cred->refresh_token, cred->expires_ms, cred->account_id, NULL);
+                oauth_clear_backoff(provider);
             }
             json_free(root);
         }
         sb_free(&resp);
     } else if (strcmp(provider, "anthropic") == 0) {
         const char *url = (override_url && override_url[0]) ? override_url : kAnthropicTokenUrl;
-        bool ok = false;
-        int st = 0;
+        StrBuf body; sb_init(&body);
+        sb_puts(&body, "{\"grant_type\":\"refresh_token\",\"client_id\":");
+        json_write_escaped(&body, kAnthropicClientId);
+        sb_puts(&body, ",\"refresh_token\":");
+        json_write_escaped(&body, cred->refresh_token);
+        sb_putc(&body, '}');
+        const char *hdrs[] = { "Content-Type: application/json", NULL };
         StrBuf resp; sb_init(&resp);
-        for (int attempt = 0; attempt < 3; attempt++) {
-            StrBuf body; sb_init(&body);
-            sb_puts(&body, "{\"grant_type\":\"refresh_token\",\"client_id\":");
-            json_write_escaped(&body, kAnthropicClientId);
-            sb_puts(&body, ",\"refresh_token\":");
-            json_write_escaped(&body, cred->refresh_token);
-            sb_putc(&body, '}');
-            const char *hdrs[] = { "Content-Type: application/json", NULL };
-            sb_reset(&resp);
-            st = 0;
-            if (err_buf) sb_reset(err_buf);
-            ok = http_post_json(url, hdrs, body.data, &resp, NULL, &st, err_buf);
-            sb_free(&body);
-            if (ok || st != 429 || attempt == 2) break;
-            if (oauth_try_reload_fresh_from_disk(provider, cred)) { ok = true; break; }
-            int jitter_ms = 300 + ((int)getpid() * 37 + attempt * 211) % 600;
-            (void)poll(NULL, 0, jitter_ms);
-        }
+        int st = 0;
+        if (err_buf) sb_reset(err_buf);
+        bool ok = http_post_json(url, hdrs, body.data, &resp, NULL, &st, err_buf);
+        sb_free(&body);
         if (!ok) {
-            if (st == 429 && err_buf && err_buf->len == 0) {
-                sb_puts(err_buf, "HTTP 429: OAuth refresh rate limited across concurrent workers");
+            if (st == 429) {
+                oauth_set_backoff_until(provider, pi_epoch_ms() + oauth_429_backoff_ms());
+                if (oauth_try_reload_fresh_from_disk(provider, cred)) {
+                    oauth_clear_backoff(provider);
+                    if (err_buf) sb_reset(err_buf);
+                    result = true;
+                } else if (oauth_token_still_usable(cred, pi_epoch_ms())) {
+                    if (err_buf) sb_reset(err_buf);
+                    result = true;
+                } else {
+                    if (err_buf) {
+                        sb_reset(err_buf);
+                        sb_printf(err_buf,
+                            "OAuth token refresh failed for '%s' (HTTP 429: rate limited; cooldown active). Run 'pi-c auth status' or 'pi-c auth login %s'.",
+                            provider, provider);
+                    }
+                    result = false;
+                }
+            } else {
+                result = false;
             }
-            result = false;
-        } else if (cred->expires_ms <= 0 || pi_epoch_ms() >= cred->expires_ms - 60000) {
+        } else if (cred->expires_ms <= 0 || pi_epoch_ms() >= cred->expires_ms - PI_OAUTH_REFRESH_MARGIN_MS) {
             char jerr[128];
             JsonVal *root = json_parse(resp.data, jerr, sizeof(jerr));
             const char *acc = json_get_str(root, "access_token", NULL);
@@ -965,6 +1077,7 @@ bool pi_oauth_ensure_fresh(const char *provider, PiCredential *cred, StrBuf *err
                 free(cred->refresh_token); cred->refresh_token = new_ref;
                 cred->expires_ms = pi_epoch_ms() + (int64_t)exp_s * 1000;
                 pi_auth_set_oauth("anthropic", cred->token, cred->refresh_token, cred->expires_ms, NULL, NULL);
+                oauth_clear_backoff(provider);
             }
             json_free(root);
         }

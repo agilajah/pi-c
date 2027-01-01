@@ -78,6 +78,229 @@ static bool check_write_scope(const char *resolved_full, char **err_out) {
 }
 
 /* ---------- read ---------- */
+static unsigned g_img_crop_seq = 0;
+
+static bool pi_image_transform(
+    const char *src_path,
+    bool has_crop, int cx, int cy, int cw, int ch,
+    int max_dim,
+    char *out_tmp_path, size_t out_cap,
+    unsigned *out_w, unsigned *out_h,
+    char *err_buf, size_t err_cap
+) {
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (!src_path || !out_tmp_path || out_cap < 48) return false;
+
+    unsigned seq = ++g_img_crop_seq;
+    int fd = -1;
+    for (int attempt = 0; attempt < 32 && fd < 0; attempt++) {
+        snprintf(out_tmp_path, out_cap, "/tmp/pi_img_crop_%ld_%u.png", (long)getpid(), seq + (unsigned)attempt);
+        fd = open(out_tmp_path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    }
+    if (fd < 0) {
+        if (err_buf) snprintf(err_buf, err_cap, "cannot create temp image file");
+        return false;
+    }
+    close(fd);
+
+    static const char *kPyScript =
+        "import os, struct, subprocess, sys, zlib\n"
+        "src, dst = sys.argv[1], sys.argv[2]\n"
+        "has_crop = sys.argv[3] == '1'\n"
+        "cx, cy, cw, ch, max_dim = map(int, sys.argv[4:9])\n"
+        "def png_dims(p):\n"
+        "    with open(p, 'rb') as f: h = f.read(24)\n"
+        "    return struct.unpack('>II', h[16:24]) if len(h) >= 24 and h[:8] == b'\\x89PNG\\r\\n\\x1a\\n' else (0, 0)\n"
+        "def try_pil():\n"
+        "    from PIL import Image\n"
+        "    im = Image.open(src)\n"
+        "    if has_crop:\n"
+        "        W, H = im.size\n"
+        "        x1, y1 = min(cx, W), min(cy, H)\n"
+        "        x2, y2 = min(cx + cw, W), min(cy + ch, H)\n"
+        "        if x2 <= x1 or y2 <= y1: raise ValueError('crop box outside image')\n"
+        "        im = im.crop((x1, y1, x2, y2))\n"
+        "    if max_dim > 0 and max(im.size) > max_dim:\n"
+        "        im.thumbnail((max_dim, max_dim))\n"
+        "    im.save(dst, format='PNG')\n"
+        "    return im.size\n"
+        "def try_sips():\n"
+        "    if sys.platform != 'darwin' or not os.path.exists('/usr/bin/sips'): return None\n"
+        "    subprocess.run(['/usr/bin/sips', '-s', 'format', 'png', src, '--out', dst], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)\n"
+        "    if has_crop:\n"
+        "        subprocess.run(['/usr/bin/sips', '--cropOffset', str(cy), str(cx), '-c', str(ch), str(cw), dst], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)\n"
+        "    if max_dim > 0:\n"
+        "        w, h = png_dims(dst)\n"
+        "        if max(w, h) > max_dim:\n"
+        "            subprocess.run(['/usr/bin/sips', '-Z', str(max_dim), dst], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)\n"
+        "    return png_dims(dst)\n"
+        "def pure_png():\n"
+        "    raw = open(src, 'rb').read()\n"
+        "    if raw[:8] != b'\\x89PNG\\r\\n\\x1a\\n': raise ValueError('install Pillow (PIL) to crop/resize non-PNG images')\n"
+        "    pos, idat, plte, trns = 8, bytearray(), None, None\n"
+        "    W = H = bd = ct = il = 0\n"
+        "    while pos + 8 <= len(raw):\n"
+        "        ln, tp = struct.unpack('>I4s', raw[pos:pos+8]); pos += 8\n"
+        "        data = raw[pos:pos+ln]; pos += ln + 4\n"
+        "        if tp == b'IHDR': W, H, bd, ct, _, _, il = struct.unpack('>IIBBBBB', data)\n"
+        "        elif tp == b'PLTE': plte = data\n"
+        "        elif tp == b'tRNS': trns = data\n"
+        "        elif tp == b'IDAT': idat.extend(data)\n"
+        "        elif tp == b'IEND': break\n"
+        "    if bd != 8 or il != 0: raise ValueError('unsupported PNG bit depth/interlace without Pillow')\n"
+        "    ch_map = {0:1, 2:3, 3:1, 4:2, 6:4}\n"
+        "    bpp = ch_map[ct]; stride = W * bpp\n"
+        "    dec = zlib.decompress(bytes(idat))\n"
+        "    rows = bytearray(H * stride); prev = bytes(stride)\n"
+        "    for y in range(H):\n"
+        "        ft = dec[y * (stride + 1)]\n"
+        "        row = bytearray(dec[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])\n"
+        "        if ft == 1:\n"
+        "            for i in range(bpp, stride): row[i] = (row[i] + row[i - bpp]) & 255\n"
+        "        elif ft == 2:\n"
+        "            for i in range(stride): row[i] = (row[i] + prev[i]) & 255\n"
+        "        elif ft == 3:\n"
+        "            for i in range(stride):\n"
+        "                a = row[i - bpp] if i >= bpp else 0\n"
+        "                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 255\n"
+        "        elif ft == 4:\n"
+        "            for i in range(stride):\n"
+        "                a = row[i - bpp] if i >= bpp else 0; b = prev[i]; c = prev[i - bpp] if i >= bpp else 0\n"
+        "                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)\n"
+        "                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)\n"
+        "                row[i] = (row[i] + pr) & 255\n"
+        "        rows[y * stride : (y + 1) * stride] = row; prev = row\n"
+        "    rgba = bytearray(W * H * 4)\n"
+        "    if ct == 6: rgba[:] = rows\n"
+        "    elif ct == 2:\n"
+        "        for i in range(W * H):\n"
+        "            rgba[i*4:i*4+3] = rows[i*3:i*3+3]; rgba[i*4+3] = 255\n"
+        "    elif ct == 0:\n"
+        "        for i in range(W * H):\n"
+        "            v = rows[i]; rgba[i*4:i*4+4] = bytes((v, v, v, 255))\n"
+        "    elif ct == 4:\n"
+        "        for i in range(W * H):\n"
+        "            v, a = rows[i*2], rows[i*2+1]; rgba[i*4:i*4+4] = bytes((v, v, v, a))\n"
+        "    elif ct == 3 and plte is not None:\n"
+        "        for i in range(W * H):\n"
+        "            idx = rows[i]; r, g, b = plte[idx*3:idx*3+3]; a = trns[idx] if (trns and idx < len(trns)) else 255\n"
+        "            rgba[i*4:i*4+4] = bytes((r, g, b, a))\n"
+        "    x1, y1, x2, y2 = (min(cx, W), min(cy, H), min(cx + cw, W), min(cy + ch, H)) if has_crop else (0, 0, W, H)\n"
+        "    if x2 <= x1 or y2 <= y1: raise ValueError('crop box outside image')\n"
+        "    nw, nh = x2 - x1, y2 - y1\n"
+        "    crop = bytearray(nw * nh * 4)\n"
+        "    for y in range(nh):\n"
+        "        s0 = ((y1 + y) * W + x1) * 4\n"
+        "        crop[y*nw*4:(y+1)*nw*4] = rgba[s0:s0+nw*4]\n"
+        "    if max_dim > 0 and max(nw, nh) > max_dim:\n"
+        "        if nw >= nh: dw, dh = max_dim, max(1, round(nh * max_dim / nw))\n"
+        "        else: dh, dw = max_dim, max(1, round(nw * max_dim / nh))\n"
+        "        scaled = bytearray(dw * dh * 4)\n"
+        "        for y in range(dh):\n"
+        "            sy = min(nh - 1, (y * nh) // dh)\n"
+        "            for x in range(dw):\n"
+        "                sx = min(nw - 1, (x * nw) // dw)\n"
+        "                si, di = (sy * nw + sx) * 4, (y * dw + x) * 4\n"
+        "                scaled[di:di+4] = crop[si:si+4]\n"
+        "        crop, nw, nh = scaled, dw, dh\n"
+        "    def chunk(t, d):\n"
+        "        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)\n"
+        "    out_raw = bytearray()\n"
+        "    for y in range(nh):\n"
+        "        out_raw.append(0); out_raw.extend(crop[y*nw*4:(y+1)*nw*4])\n"
+        "    png = b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', nw, nh, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(bytes(out_raw), 6)) + chunk(b'IEND', b'')\n"
+        "    open(dst, 'wb').write(png)\n"
+        "    return (nw, nh)\n"
+        "res = None\n"
+        "try:\n"
+        "    res = try_pil()\n"
+        "except Exception:\n"
+        "    res = None\n"
+        "if res is None:\n"
+        "    try:\n"
+        "        res = try_sips()\n"
+        "    except Exception:\n"
+        "        res = None\n"
+        "if res is None:\n"
+        "    res = pure_png()\n"
+        "print(f'{res[0]} {res[1]}')\n";
+
+    char cx_s[16], cy_s[16], cw_s[16], ch_s[16], md_s[16];
+    snprintf(cx_s, sizeof(cx_s), "%d", cx);
+    snprintf(cy_s, sizeof(cy_s), "%d", cy);
+    snprintf(cw_s, sizeof(cw_s), "%d", cw);
+    snprintf(ch_s, sizeof(ch_s), "%d", ch);
+    snprintf(md_s, sizeof(md_s), "%d", max_dim);
+
+    int out_p[2], err_p[2];
+    if (pipe(out_p) != 0) {
+        unlink(out_tmp_path);
+        if (err_buf) snprintf(err_buf, err_cap, "pipe() failed");
+        return false;
+    }
+    if (pipe(err_p) != 0) {
+        close(out_p[0]); close(out_p[1]);
+        unlink(out_tmp_path);
+        if (err_buf) snprintf(err_buf, err_cap, "pipe() failed");
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        unlink(out_tmp_path);
+        if (err_buf) snprintf(err_buf, err_cap, "fork() failed");
+        return false;
+    }
+    if (pid == 0) {
+        dup2(out_p[1], STDOUT_FILENO);
+        dup2(err_p[1], STDERR_FILENO);
+        close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        char *argv[] = {
+            (char *)"python3", (char *)"-c", (char *)kPyScript,
+            (char *)src_path, (char *)out_tmp_path,
+            (char *)(has_crop ? "1" : "0"),
+            cx_s, cy_s, cw_s, ch_s, md_s,
+            NULL
+        };
+        execvp("python3", argv);
+        _exit(127);
+    }
+    close(out_p[1]);
+    close(err_p[1]);
+
+    char obuf[128] = {0}, ebuf[512] = {0};
+    ssize_t on = 0, en = 0, r;
+    while (on < (ssize_t)sizeof(obuf) - 1 && (r = read(out_p[0], obuf + on, sizeof(obuf) - 1 - (size_t)on)) > 0) on += r;
+    while (en < (ssize_t)sizeof(ebuf) - 1 && (r = read(err_p[0], ebuf + en, sizeof(ebuf) - 1 - (size_t)en)) > 0) en += r;
+    close(out_p[0]);
+    close(err_p[0]);
+
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        unlink(out_tmp_path);
+        while (en > 0 && (ebuf[en - 1] == '\n' || ebuf[en - 1] == '\r')) ebuf[--en] = '\0';
+        const char *last = strrchr(ebuf, '\n');
+        last = last ? last + 1 : ebuf;
+        if (err_buf) snprintf(err_buf, err_cap, "image crop/resize failed: %s", last[0] ? last : "python3 unavailable");
+        return false;
+    }
+
+    unsigned w = 0, h = 0;
+    if (sscanf(obuf, "%u %u", &w, &h) != 2 || w == 0 || h == 0) {
+        unlink(out_tmp_path);
+        if (err_buf) snprintf(err_buf, err_cap, "image crop/resize produced invalid dimensions");
+        return false;
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return true;
+}
+
 char *pi_tool_read(const char *cwd, const char *args_json, bool *is_error) {
     if (is_error) *is_error = false;
     char jerr[128];
@@ -94,6 +317,30 @@ char *pi_tool_read(const char *cwd, const char *args_json, bool *is_error) {
     int limit = (int)json_get_num(args, "limit", 2000);
     if (offset < 1) offset = 1;
     if (limit < 1) limit = 2000;
+
+    bool has_crop = false;
+    int crop_x = 0, crop_y = 0, crop_w = 0, crop_h = 0;
+    JsonVal *crop_val = json_obj_get(args, "crop");
+    if (crop_val) {
+        if (crop_val->type != JSON_ARR || json_arr_len(crop_val) != 4) {
+            json_free(args);
+            if (is_error) *is_error = true;
+            return pi_strdup("parameter 'crop' must be [x, y, w, h]");
+        }
+        crop_x = (int)json_arr_get(crop_val, 0)->num_val;
+        crop_y = (int)json_arr_get(crop_val, 1)->num_val;
+        crop_w = (int)json_arr_get(crop_val, 2)->num_val;
+        crop_h = (int)json_arr_get(crop_val, 3)->num_val;
+        if (crop_x < 0 || crop_y < 0 || crop_w <= 0 || crop_h <= 0) {
+            json_free(args);
+            if (is_error) *is_error = true;
+            return pi_strdup("parameter 'crop' requires x>=0, y>=0, w>0, h>0");
+        }
+        has_crop = true;
+    }
+    int max_dim = (int)json_get_num(args, "max_dim", 0);
+    if (max_dim < 0) max_dim = 0;
+    if (max_dim > 8192) max_dim = 8192;
 
     char *full = pi_path_resolve(cwd, raw_path);
     json_free(args);
@@ -141,9 +388,41 @@ char *pi_tool_read(const char *cwd, const char *args_json, bool *is_error) {
             struct stat st;
             long long fsz = (fstat(fileno(f), &st) == 0) ? (long long)st.st_size : 0;
             fclose(f);
+            if (has_crop || max_dim > 0) {
+                char tmp_path[128];
+                unsigned out_w = 0, out_h = 0;
+                char terr[256] = {0};
+                if (!pi_image_transform(full, has_crop, crop_x, crop_y, crop_w, crop_h, max_dim,
+                                        tmp_path, sizeof(tmp_path), &out_w, &out_h, terr, sizeof(terr))) {
+                    free(full);
+                    if (is_error) *is_error = true;
+                    return pi_strdup(terr[0] ? terr : "failed to crop/resize image");
+                }
+                struct stat ost;
+                long long osz = (stat(tmp_path, &ost) == 0) ? (long long)ost.st_size : 0;
+                if (osz > 5LL * 1024 * 1024) {
+                    unlink(tmp_path);
+                    StrBuf eb; sb_init(&eb);
+                    sb_printf(&eb, "transformed image '%s' is %.1f MB (exceeds 5 MB limit); lower max_dim or crop tighter",
+                        full, (double)osz / (1024.0 * 1024.0));
+                    free(full);
+                    if (is_error) *is_error = true;
+                    return sb_take(&eb);
+                }
+                StrBuf ib;
+                sb_init(&ib);
+                sb_printf(&ib, "[image: %s (image/png", full);
+                if (img_w > 0 && img_h > 0) sb_printf(&ib, ", orig %ux%u -> %ux%u", img_w, img_h, out_w, out_h);
+                else sb_printf(&ib, ", %ux%u", out_w, out_h);
+                if (has_crop) sb_printf(&ib, ", crop=[%d,%d,%d,%d]", crop_x, crop_y, crop_w, crop_h);
+                if (max_dim > 0) sb_printf(&ib, ", max_dim=%d", max_dim);
+                sb_printf(&ib, ", %lld bytes)]\n[pi-image:image/png:%s]", osz, tmp_path);
+                free(full);
+                return sb_take(&ib);
+            }
             if (fsz > 5LL * 1024 * 1024) {
                 StrBuf eb; sb_init(&eb);
-                sb_printf(&eb, "image '%s' is %.1f MB (exceeds 5 MB limit); resize or crop it before reading",
+                sb_printf(&eb, "image '%s' is %.1f MB (exceeds 5 MB limit); pass max_dim or crop to shrink it",
                     full, (double)fsz / (1024.0 * 1024.0));
                 free(full);
                 if (is_error) *is_error = true;
@@ -1723,8 +2002,8 @@ char *pi_tool_ls(const char *cwd, const char *args_json, bool *is_error) {
 static const PiToolDef kBuiltinTools[] = {
     {
         "read",
-        "Read a text file with 1-indexed line numbers, or an image file (PNG/JPEG/WebP/GIF <= 5 MB) for vision models.",
-        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to file\"},\"offset\":{\"type\":\"integer\",\"description\":\"1-indexed start line\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max lines to read\"},\"refresh\":{\"type\":\"boolean\",\"description\":\"Bypass duplicate-read cache\"}},\"required\":[\"path\"]}"
+        "Read a text file with 1-indexed line numbers, or an image file (PNG/JPEG/WebP/GIF <= 5 MB; supports optional crop/max_dim) for vision models.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to file\"},\"offset\":{\"type\":\"integer\",\"description\":\"1-indexed start line\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max lines to read\"},\"crop\":{\"type\":\"array\",\"description\":\"Optional [x, y, w, h] pixel crop rectangle for image files\",\"items\":{\"type\":\"integer\"}},\"max_dim\":{\"type\":\"integer\",\"description\":\"Optional max width/height in pixels to downscale image files\"},\"refresh\":{\"type\":\"boolean\",\"description\":\"Bypass duplicate-read cache\"}},\"required\":[\"path\"]}"
     },
     {
         "write",
@@ -1774,7 +2053,7 @@ static const PiToolDef kBuiltinTools[] = {
     {
         "subagent",
         "Delegate a task (or parallel 'tasks' array) to isolated child agent(s) with fresh context.",
-        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"provider\":{\"type\":\"string\",\"description\":\"Optional provider override (e.g. fireworks-ai)\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override (provider/model or alias, e.g. fireworks/fw-deepseek-ultrafast, nexus)\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level (off|minimal|low|medium|high|xhigh; defaults to off for ultrafast models)\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional tool scope: readonly (read,grep,find,ls), all, or comma list (default: core 7 tools; tasks with write_paths default to read,edit,write,grep,find,ls)\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Optional per-task list of paths this worker may write (enforced via PI_WRITE_SCOPE). Must be disjoint across tasks in a batch; defaults tools to read,edit,write,grep,find,ls (no bash)\",\"items\":{\"type\":\"string\"}},\"preload_files\":{\"type\":\"array\",\"description\":\"Optional files/line ranges pre-injected before turn 1 (string path or {path,offset,limit})\",\"items\":{}},\"context_symbols\":{\"type\":\"array\",\"description\":\"Optional symbol names resolved via LSP/local index and pre-injected before turn 1\",\"items\":{\"type\":\"string\"}},\"verify_cmd\":{\"type\":\"string\",\"description\":\"Optional compile/test command run after worker finishes; failures feed back to worker for up to verify_retries internal fixes (0 coordinator turns)\"},\"verify_retries\":{\"type\":\"integer\",\"description\":\"Max internal compile/verify retries (0..3, default 2)\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Optional total worker timeout in ms (reserves grace window for wrap-up and writes salvage report)\"},\"concurrency\":{\"type\":\"integer\",\"description\":\"Max concurrent workers (1..128, default 8 or PI_SUBAGENT_CONCURRENCY; auto-throttles on 429)\"},\"topology\":{\"type\":\"string\",\"description\":\"Batch topology: flat (default; every task runs independently) or map_reduce (run the tasks as map workers, then fold their outputs into one final answer with reduce_prompt)\"},\"squad_size\":{\"type\":\"integer\",\"description\":\"Size of the worker squad for map_reduce (2..64, default 16)\"},\"reduce_prompt\":{\"type\":\"string\",\"description\":\"Instruction for the map_reduce reducer that folds worker outputs into the final answer (default: a concise synthesis)\"},\"reduce_model\":{\"type\":\"string\",\"description\":\"Optional model override for the reducer (provider/model or alias); defaults to the batch model\"},\"reduce_provider\":{\"type\":\"string\",\"description\":\"Optional provider override for the reducer (e.g. fireworks-ai); defaults to the batch provider\"},\"max_output_chars\":{\"type\":\"integer\",\"description\":\"Per-worker inline output cap (default: auto-scaled 65536/n clamped 512..4096 when >8 tasks; full output is spilled to a private /tmp dir)\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 512 subagents via adaptive sliding pool\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"thinking\":{\"type\":\"string\"},\"tools\":{\"type\":\"string\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Paths this task may write; must not overlap other tasks' write_paths\",\"items\":{\"type\":\"string\"}},\"preload_files\":{\"type\":\"array\",\"items\":{}},\"context_symbols\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"verify_cmd\":{\"type\":\"string\"},\"verify_retries\":{\"type\":\"integer\"},\"timeout_ms\":{\"type\":\"integer\"},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
+        "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task for a single subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Optional label\"},\"provider\":{\"type\":\"string\",\"description\":\"Optional provider override (e.g. fireworks-ai)\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override (provider/model or alias, e.g. fireworks/fw-deepseek-ultrafast, nexus)\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level (off|minimal|low|medium|high|xhigh; defaults to off for ultrafast models)\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional tool scope: readonly (read,grep,find,ls), all, or comma list (default: core 7 tools; tasks with write_paths default to read,edit,write,grep,find,ls)\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Optional per-task list of paths this worker may write (enforced via PI_WRITE_SCOPE). Must be disjoint across tasks in a batch; defaults tools to read,edit,write,grep,find,ls (no bash)\",\"items\":{\"type\":\"string\"}},\"preload_files\":{\"type\":\"array\",\"description\":\"Optional files/line ranges pre-injected before turn 1 (string path or {path,offset,limit})\",\"items\":{}},\"context_symbols\":{\"type\":\"array\",\"description\":\"Optional symbol names resolved via LSP/local index and pre-injected before turn 1\",\"items\":{\"type\":\"string\"}},\"verify_cmd\":{\"type\":\"string\",\"description\":\"Optional compile/test command run after worker finishes; failures feed back to worker for up to verify_retries internal fixes (0 coordinator turns)\"},\"verify_retries\":{\"type\":\"integer\",\"description\":\"Max internal compile/verify retries (0..3, default 2)\"},\"batch_verify_cmd\":{\"type\":\"string\",\"description\":\"Optional compile/test command run ONCE after all parallel batch workers finish; parses compiler errors, routes failing files back only to owning write_paths workers, and retries up to batch_verify_retries times (0 coordinator turns)\"},\"batch_verify_retries\":{\"type\":\"integer\",\"description\":\"Max batch_verify_cmd auto-fix rounds (0..2, default 1)\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Optional total worker timeout in ms (reserves grace window for wrap-up and writes salvage report)\"},\"concurrency\":{\"type\":\"integer\",\"description\":\"Max concurrent workers (1..128, default 8 or PI_SUBAGENT_CONCURRENCY; auto-throttles on 429)\"},\"topology\":{\"type\":\"string\",\"description\":\"Batch topology: flat (default; every task runs independently) or map_reduce (run the tasks as map workers, then fold their outputs into one final answer with reduce_prompt)\"},\"squad_size\":{\"type\":\"integer\",\"description\":\"Size of the worker squad for map_reduce (2..64, default 16)\"},\"reduce_prompt\":{\"type\":\"string\",\"description\":\"Instruction for the map_reduce reducer that folds worker outputs into the final answer (default: a concise synthesis)\"},\"reduce_model\":{\"type\":\"string\",\"description\":\"Optional model override for the reducer (provider/model or alias); defaults to the batch model\"},\"reduce_provider\":{\"type\":\"string\",\"description\":\"Optional provider override for the reducer (e.g. fireworks-ai); defaults to the batch provider\"},\"max_output_chars\":{\"type\":\"integer\",\"description\":\"Per-worker inline output cap (default: auto-scaled 65536/n clamped 512..4096 when >8 tasks; full output is spilled to a private /tmp dir)\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Max turns (default 15, max 30)\"},\"tasks\":{\"type\":\"array\",\"description\":\"Run up to 512 subagents via adaptive sliding pool\",\"items\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"thinking\":{\"type\":\"string\"},\"tools\":{\"type\":\"string\"},\"write_paths\":{\"type\":\"array\",\"description\":\"Paths this task may write; must not overlap other tasks' write_paths\",\"items\":{\"type\":\"string\"}},\"preload_files\":{\"type\":\"array\",\"items\":{}},\"context_symbols\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"verify_cmd\":{\"type\":\"string\"},\"verify_retries\":{\"type\":\"integer\"},\"timeout_ms\":{\"type\":\"integer\"},\"max_turns\":{\"type\":\"integer\"}},\"required\":[\"task\"]}}}}"
     }
 };
 

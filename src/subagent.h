@@ -40,5 +40,6 @@ char *pi_subagent_format_log(const PiSubagentLog *log);
 char *pi_subagent_exec(struct PiAgent *parent, const char *args_json, bool *is_error);
 char *pi_subagent_build_preflight_context(struct PiAgent *parent, const char *eff_cwd, const char *args_json);
 bool pi_subagent_run_verify_cmd(const char *cwd, const char *verify_cmd, StrBuf *out_buf);
+size_t pi_subagent_parse_error_files(const char *output, char **out_paths, size_t max_paths);
 
 #endif /* PI_SUBAGENT_H */

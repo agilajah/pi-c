@@ -359,6 +359,10 @@ static void auth_cache_invalidate(void) {
     }
 }
 
+void pi_auth_invalidate_cache(void) {
+    auth_cache_invalidate();
+}
+
 static JsonVal *load_auth_file_cached(int slot, const char *path) {
     if (!path || slot < 0 || slot > 1) return NULL;
     AuthCacheSlot *c = &g_auth_cache[slot];
@@ -497,7 +501,9 @@ static bool parse_cred_entry(const JsonVal *entry, PiCredential *out) {
         out->type = PI_CRED_OAUTH;
         out->token = acc && acc[0] ? pi_strdup(acc) : NULL;
         out->refresh_token = ref && ref[0] ? pi_strdup(ref) : NULL;
-        out->expires_ms = (int64_t)json_get_num(entry, "expires", 0.0);
+        int64_t exp = (int64_t)json_get_num(entry, "expires", 0.0);
+        if (exp > 0 && exp < 100000000000LL) exp *= 1000;
+        out->expires_ms = exp;
         const char *aid = json_get_str(entry, "accountId", NULL);
         const char *eu = json_get_str(entry, "enterpriseUrl", NULL);
         if (aid && aid[0]) out->account_id = pi_strdup(aid);

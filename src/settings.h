@@ -61,6 +61,7 @@ void pi_settings_set_offline(bool offline);
 bool pi_settings_is_offline(void);
 
 void pi_cred_free(PiCredential *c);
+void pi_auth_invalidate_cache(void);
 bool pi_auth_get_credential(const char *provider, const char *override_key, PiCredential *out);
 bool pi_auth_set_key(const char *provider, const char *api_key);
 bool pi_auth_set_oauth(
