@@ -445,6 +445,22 @@ char *pi_subagent_build_preflight_context(struct PiAgent *parent, const char *ef
     return out;
 }
 
+bool pi_subagent_run_verify_cmd(const char *cwd, const char *verify_cmd, StrBuf *out_buf) {
+    if (!verify_cmd || !verify_cmd[0]) return true;
+    StrBuf vargs; sb_init(&vargs);
+    sb_puts(&vargs, "{\"command\":");
+    json_write_escaped(&vargs, verify_cmd);
+    sb_puts(&vargs, ",\"timeout_ms\":60000}");
+    bool verr = false;
+    char *vres = pi_tool_bash(cwd ? cwd : ".", vargs.data, NULL, &verr);
+    sb_free(&vargs);
+    if (out_buf && vres && vres[0]) {
+        sb_puts(out_buf, vres);
+    }
+    free(vres);
+    return !verr;
+}
+
 static char *run_single_subagent_ex(
     PiAgent *parent,
     const char *task,
@@ -456,6 +472,8 @@ static char *run_single_subagent_ex(
     int max_turns,
     int timeout_ms,
     const char *salvage_path,
+    const char *verify_cmd,
+    int verify_retries,
     PiSubagentStats *stats_out,
     bool *is_error
 ) {
@@ -623,6 +641,60 @@ static char *run_single_subagent_ex(
         }
     }
 
+    /* P1-01: Optional internal verify_cmd auto-compile-retry loop (0 coordinator turns). */
+    if (ok && verify_cmd && verify_cmd[0] && !parent_aborted(parent)) {
+        int max_vr = verify_retries;
+        if (max_vr < 0) max_vr = 0;
+        if (max_vr > 3) max_vr = 3;
+        for (int vr = 0; vr <= max_vr; vr++) {
+            StrBuf vout; sb_init(&vout);
+            bool vpass = pi_subagent_run_verify_cmd(eff_cwd, verify_cmd, &vout);
+            if (vpass) {
+                if (vr > 0) sb_printf(&out, "\n[verify PASS: %s (fixed in %d internal retries)]", verify_cmd, vr);
+                else sb_printf(&out, "\n[verify PASS: %s]", verify_cmd);
+                sb_free(&vout);
+                break;
+            }
+            size_t vlen = vout.len;
+            const char *vclip = vout.data ? vout.data : "";
+            if (vlen > 2000) {
+                vclip += (vlen - 2000);
+                vlen = 2000;
+            }
+            if (vr == max_vr || parent_aborted(parent)) {
+                sb_printf(&out, "\n[verify FAIL after %d retries: %s]\n", max_vr, verify_cmd);
+                if (vlen > 0) sb_putn(&out, vclip, vlen);
+                ok = false;
+                sb_reset(&err);
+                sb_printf(&err, "verify_cmd failed after %d retries: %s", max_vr, verify_cmd);
+                sb_free(&vout);
+                break;
+            }
+            /* Feed failure directly back to the worker for a targeted fix. */
+            child.no_tools = false;
+            child.max_turns = 4;
+            child.hit_max_turns = false;
+            child.hit_timeout = false;
+            child.deadline_ms = 0;
+            StrBuf fix_prompt; sb_init(&fix_prompt);
+            sb_printf(&fix_prompt, "Verification command `%s` failed:\n", verify_cmd);
+            if (vlen > 0) sb_putn(&fix_prompt, vclip, vlen);
+            sb_puts(&fix_prompt, "\nFix the errors minimally now, then summarize briefly.");
+            sb_free(&vout);
+            StrBuf fix_out, fix_err;
+            sb_init(&fix_out);
+            sb_init(&fix_err);
+            bool fok = pi_agent_prompt(&child, fix_prompt.data, NULL, &fix_out, &fix_err);
+            sb_free(&fix_prompt);
+            if (fok && str_has_nonspace(fix_out.data)) {
+                sb_reset(&out);
+                sb_puts(&out, fix_out.data);
+            }
+            sb_free(&fix_out);
+            sb_free(&fix_err);
+        }
+    }
+
     int64_t elapsed = pi_now_ms() - t0;
     PiSubagentStats st;
     memset(&st, 0, sizeof(st));
@@ -678,7 +750,7 @@ static char *run_single_subagent(
     bool *is_error
 ) {
     return run_single_subagent_ex(parent, task, role, provider_opt, model_opt, thinking_opt,
-        tools_opt, max_turns, 0, NULL, stats_out, is_error);
+        tools_opt, max_turns, 0, NULL, NULL, 0, stats_out, is_error);
 }
 
 typedef struct SubProc {
@@ -1186,6 +1258,12 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         bool *oks = (bool *)calloc(n, sizeof(bool));
         int64_t *elapsed_arr = (int64_t *)calloc(n, sizeof(int64_t));
         PiSubagentStats *stats_arr = (PiSubagentStats *)calloc(n, sizeof(PiSubagentStats));
+        char **verify_cmds = (char **)calloc(n, sizeof(char *));
+        int *verify_retries_arr = (int *)calloc(n, sizeof(int));
+        const char *shared_vcmd = json_get_str(args, "verify_cmd", NULL);
+        int shared_vret = (int)json_get_num(args, "verify_retries", 2);
+        if (shared_vret < 0) shared_vret = 0;
+        if (shared_vret > 3) shared_vret = 3;
 
         const char *eff_cwd = pi_agent_effective_cwd(parent);
         char *shared_preflight = build_preflight_from_json(parent, eff_cwd,
@@ -1223,6 +1301,12 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             tools_arr[i] = tl_opt ? pi_strdup(tl_opt) : NULL;
             turns[i] = (int)json_get_num(it, "max_turns", 15);
             timeouts[i] = tm;
+            const char *ivc = json_get_str(it, "verify_cmd", shared_vcmd);
+            verify_cmds[i] = (ivc && ivc[0]) ? pi_strdup(ivc) : NULL;
+            int ivr = (int)json_get_num(it, "verify_retries", shared_vret);
+            if (ivr < 0) ivr = 0;
+            if (ivr > 3) ivr = 3;
+            verify_retries_arr[i] = ivr;
 
             /* Optional per-task write_paths: resolved absolute paths this worker may write. */
             JsonVal *wpv = json_obj_get(it, "write_paths");
@@ -1277,8 +1361,10 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                         free(models[k]);
                         free(thinkings[k]);
                         free(tools_arr[k]);
+                        free(verify_cmds[k]);
                         free_write_paths(write_paths[k], write_path_counts[k]);
                     }
+                    free(verify_cmds); free(verify_retries_arr);
                     free(task_strs); free(roles); free(providers); free(models); free(thinkings);
                     free(tools_arr); free(write_paths); free(write_path_counts);
                     free(turns); free(timeouts); free(results); free(oks);
@@ -1329,7 +1415,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     sb_puts(&scoped_task, task_strs[i] ? task_strs[i] : "");
                     task_for_child = scoped_task.data ? scoped_task.data : task_strs[i];
                 }
-                results[i] = run_single_subagent_ex(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], timeouts[i], NULL, &stats_arr[i], &serr);
+                results[i] = run_single_subagent_ex(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], timeouts[i], NULL, verify_cmds[i], verify_retries_arr[i], &stats_arr[i], &serr);
                 sb_free(&scoped_task);
                 if (scope_env || write_paths[i]) {
                     if (prev_scope) setenv("PI_WRITE_SCOPE", prev_scope, 1);
@@ -1435,7 +1521,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                             bool serr = false;
                             PiSubagentStats cst;
                             memset(&cst, 0, sizeof(cst));
-                            char *sr = run_single_subagent_ex(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], timeouts[i], salv_path, &cst, &serr);
+                            char *sr = run_single_subagent_ex(parent, task_for_child, roles[i], providers[i], models[i], thinkings[i], tools_for_task, turns[i], timeouts[i], salv_path, verify_cmds[i], verify_retries_arr[i], &cst, &serr);
                             sb_free(&scoped_task);
                             free(scope_env);
                             unsigned char status_byte = serr ? 1 : 0;
@@ -1722,6 +1808,8 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
             }
         }
 
+        for (size_t i = 0; i < n; i++) free(verify_cmds[i]);
+        free(verify_cmds); free(verify_retries_arr);
         free(task_strs); free(roles); free(providers); free(models); free(thinkings); free(tools_arr);
         free(write_paths); free(write_path_counts);
         free(turns); free(timeouts);
@@ -1738,6 +1826,10 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
     const char *model_opt = json_get_str(args, "model", NULL);
     const char *thinking_opt = json_get_str(args, "thinking", NULL);
     const char *tools_opt = json_get_str(args, "tools", NULL);
+    const char *vcmd_opt = json_get_str(args, "verify_cmd", NULL);
+    int vret_opt = (int)json_get_num(args, "verify_retries", 2);
+    if (vret_opt < 0) vret_opt = 0;
+    if (vret_opt > 3) vret_opt = 3;
     int max_turns = (int)json_get_num(args, "max_turns", 15);
     int single_timeout = (int)json_get_num(args, "timeout_ms", default_timeout);
     if (single_timeout < 1000) single_timeout = 1000;
@@ -1766,9 +1858,11 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
     char *model_copy = model_opt ? pi_strdup(model_opt) : NULL;
     char *thinking_copy = thinking_opt ? pi_strdup(thinking_opt) : NULL;
     char *tools_copy = tools_opt ? pi_strdup(tools_opt) : NULL;
+    char *vcmd_copy = (vcmd_opt && vcmd_opt[0]) ? pi_strdup(vcmd_opt) : NULL;
     json_free(args);
 
-    char *res = run_single_subagent_ex(parent, task_copy, role_copy, provider_copy, model_copy, thinking_copy, tools_copy, max_turns, single_timeout, NULL, NULL, is_error);
+    char *res = run_single_subagent_ex(parent, task_copy, role_copy, provider_copy, model_copy, thinking_copy, tools_copy, max_turns, single_timeout, NULL, vcmd_copy, vret_opt, NULL, is_error);
+    free(vcmd_copy);
     free(task_copy);
     free(role_copy);
     free(provider_copy);

@@ -1,6 +1,7 @@
 #include "oauth.h"
 #include "http.h"
 #include "json.h"
+#include "settings.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -8,6 +9,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -759,84 +761,217 @@ bool pi_oauth_login(const char *provider, const PiOAuthCallbacks *cbs, StrBuf *e
     return false;
 }
 
-/* ---------- Auto-Refresh ---------- */
+/* ---------- Auto-Refresh (Single-Flight Across Threads & Processes) ---------- */
+static pthread_mutex_t g_oauth_refresh_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int oauth_lock_file(void) {
+    char *adir = pi_settings_agent_dir();
+    if (!adir || !adir[0]) {
+        free(adir);
+        return -1;
+    }
+    (void)pi_mkdir_p(adir);
+    char *lpath = pi_path_join(adir, "oauth_refresh.lock");
+    free(adir);
+    if (!lpath) return -1;
+    int fd = open(lpath, O_CREAT | O_RDWR, 0600);
+    free(lpath);
+    if (fd < 0) return -1;
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    while (fcntl(fd, F_SETLKW, &fl) != 0) {
+        if (errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static void oauth_unlock_file(int fd) {
+    if (fd < 0) return;
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_UNLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    (void)fcntl(fd, F_SETLK, &fl);
+    close(fd);
+}
+
+static bool oauth_try_reload_fresh_from_disk(const char *provider, PiCredential *cred) {
+    PiCredential disk_cred;
+    memset(&disk_cred, 0, sizeof(disk_cred));
+    if (!pi_auth_get_credential(provider, NULL, &disk_cred)) {
+        pi_cred_free(&disk_cred);
+        return false;
+    }
+    if (disk_cred.type == PI_CRED_OAUTH && disk_cred.token && disk_cred.token[0] &&
+        disk_cred.expires_ms > 0 && pi_epoch_ms() < disk_cred.expires_ms - 60000) {
+        free(cred->token);
+        cred->token = disk_cred.token;
+        disk_cred.token = NULL;
+        if (disk_cred.refresh_token && disk_cred.refresh_token[0]) {
+            free(cred->refresh_token);
+            cred->refresh_token = disk_cred.refresh_token;
+            disk_cred.refresh_token = NULL;
+        }
+        cred->expires_ms = disk_cred.expires_ms;
+        if (disk_cred.account_id) {
+            free(cred->account_id);
+            cred->account_id = disk_cred.account_id;
+            disk_cred.account_id = NULL;
+        }
+        if (disk_cred.enterprise_url) {
+            free(cred->enterprise_url);
+            cred->enterprise_url = disk_cred.enterprise_url;
+            disk_cred.enterprise_url = NULL;
+        }
+        pi_cred_free(&disk_cred);
+        return true;
+    }
+    /* Adopt newer refresh_token from disk if another process rotated it. */
+    if (disk_cred.type == PI_CRED_OAUTH && disk_cred.refresh_token && disk_cred.refresh_token[0] &&
+        (!cred->refresh_token || strcmp(disk_cred.refresh_token, cred->refresh_token) != 0)) {
+        free(cred->refresh_token);
+        cred->refresh_token = disk_cred.refresh_token;
+        disk_cred.refresh_token = NULL;
+    }
+    pi_cred_free(&disk_cred);
+    return false;
+}
+
 bool pi_oauth_ensure_fresh(const char *provider, PiCredential *cred, StrBuf *err_buf) {
     if (!provider || !cred || cred->type != PI_CRED_OAUTH) return true;
     if (!cred->refresh_token || !cred->refresh_token[0]) return true;
     if (cred->expires_ms > 0 && pi_epoch_ms() < cred->expires_ms - 60000) return true;
 
+    pthread_mutex_lock(&g_oauth_refresh_mu);
+    int lfd = oauth_lock_file();
+
+    /* Double-checked locking: another thread/process may already have refreshed! */
+    if (oauth_try_reload_fresh_from_disk(provider, cred)) {
+        oauth_unlock_file(lfd);
+        pthread_mutex_unlock(&g_oauth_refresh_mu);
+        return true;
+    }
+
+    bool result = true;
+    const char *override_url = getenv("PI_OAUTH_TOKEN_URL");
+
     if (strcmp(provider, "github-copilot") == 0) {
         char *tok = NULL;
         int64_t exp_ms = 0;
-        if (!exchange_copilot_token(cred->refresh_token, &tok, &exp_ms, err_buf)) return false;
-        free(cred->token);
-        cred->token = tok;
-        cred->expires_ms = exp_ms;
-        pi_auth_set_oauth("github-copilot", cred->token, cred->refresh_token, exp_ms, NULL, cred->enterprise_url);
-        return true;
-    }
-
-    if (strcmp(provider, "openai-codex") == 0 || strcmp(provider, "kimi-coding") == 0) {
-        const char *url = (strcmp(provider, "openai-codex") == 0) ? kCodexTokenUrl : "https://auth.kimi.com/api/oauth/token";
-        const char *cid = (strcmp(provider, "openai-codex") == 0) ? kCodexClientId : kKimiClientId;
-        StrBuf form; sb_init(&form);
-        sb_puts(&form, "grant_type=refresh_token&refresh_token=");
-        url_encode_append(&form, cred->refresh_token);
-        sb_puts(&form, "&client_id=");
-        url_encode_append(&form, cid);
-        const char *hdrs[] = { "Content-Type: application/x-www-form-urlencoded", NULL };
-        StrBuf resp; sb_init(&resp);
-        int st = 0;
-        bool ok = http_post_form(url, hdrs, form.data, &resp, NULL, &st, err_buf);
-        sb_free(&form);
-        if (!ok) { sb_free(&resp); return false; }
-        char jerr[128];
-        JsonVal *root = json_parse(resp.data, jerr, sizeof(jerr));
-        sb_free(&resp);
-        const char *acc = json_get_str(root, "access_token", NULL);
-        const char *ref = json_get_str(root, "refresh_token", cred->refresh_token);
-        int exp_s = (int)json_get_num(root, "expires_in", 3600);
-        if (!acc || !acc[0]) { json_free(root); return false; }
-        free(cred->token); cred->token = pi_strdup(acc);
-        char *new_ref = pi_strdup(ref);
-        free(cred->refresh_token); cred->refresh_token = new_ref;
-        cred->expires_ms = pi_epoch_ms() + (int64_t)exp_s * 1000;
-        if (strcmp(provider, "openai-codex") == 0 && !cred->account_id) {
-            cred->account_id = pi_oauth_extract_jwt_account_id(acc);
+        if (!exchange_copilot_token(cred->refresh_token, &tok, &exp_ms, err_buf)) {
+            result = false;
+        } else {
+            free(cred->token);
+            cred->token = tok;
+            cred->expires_ms = exp_ms;
+            pi_auth_set_oauth("github-copilot", cred->token, cred->refresh_token, exp_ms, NULL, cred->enterprise_url);
         }
-        pi_auth_set_oauth(provider, cred->token, cred->refresh_token, cred->expires_ms, cred->account_id, NULL);
-        json_free(root);
-        return true;
-    }
-
-    if (strcmp(provider, "anthropic") == 0) {
-        StrBuf body; sb_init(&body);
-        sb_puts(&body, "{\"grant_type\":\"refresh_token\",\"client_id\":");
-        json_write_escaped(&body, kAnthropicClientId);
-        sb_puts(&body, ",\"refresh_token\":");
-        json_write_escaped(&body, cred->refresh_token);
-        sb_putc(&body, '}');
-        const char *hdrs[] = { "Content-Type: application/json", NULL };
-        StrBuf resp; sb_init(&resp);
+    } else if (strcmp(provider, "openai-codex") == 0 || strcmp(provider, "kimi-coding") == 0) {
+        const char *url = (override_url && override_url[0]) ? override_url
+                        : (strcmp(provider, "openai-codex") == 0) ? kCodexTokenUrl
+                        : "https://auth.kimi.com/api/oauth/token";
+        const char *cid = (strcmp(provider, "openai-codex") == 0) ? kCodexClientId : kKimiClientId;
+        bool ok = false;
         int st = 0;
-        bool ok = http_post_json(kAnthropicTokenUrl, hdrs, body.data, &resp, NULL, &st, err_buf);
-        sb_free(&body);
-        if (!ok) { sb_free(&resp); return false; }
-        char jerr[128];
-        JsonVal *root = json_parse(resp.data, jerr, sizeof(jerr));
+        StrBuf resp; sb_init(&resp);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            StrBuf form; sb_init(&form);
+            sb_puts(&form, "grant_type=refresh_token&refresh_token=");
+            url_encode_append(&form, cred->refresh_token);
+            sb_puts(&form, "&client_id=");
+            url_encode_append(&form, cid);
+            const char *hdrs[] = { "Content-Type: application/x-www-form-urlencoded", NULL };
+            sb_reset(&resp);
+            st = 0;
+            if (err_buf) sb_reset(err_buf);
+            ok = http_post_form(url, hdrs, form.data, &resp, NULL, &st, err_buf);
+            sb_free(&form);
+            if (ok || st != 429 || attempt == 2) break;
+            if (oauth_try_reload_fresh_from_disk(provider, cred)) { ok = true; break; }
+            int jitter_ms = 300 + ((int)getpid() * 37 + attempt * 211) % 600;
+            (void)poll(NULL, 0, jitter_ms);
+        }
+        if (!ok) {
+            result = false;
+        } else if (cred->expires_ms <= 0 || pi_epoch_ms() >= cred->expires_ms - 60000) {
+            char jerr[128];
+            JsonVal *root = json_parse(resp.data, jerr, sizeof(jerr));
+            const char *acc = json_get_str(root, "access_token", NULL);
+            const char *ref = json_get_str(root, "refresh_token", cred->refresh_token);
+            int exp_s = (int)json_get_num(root, "expires_in", 3600);
+            if (!acc || !acc[0]) {
+                result = false;
+            } else {
+                free(cred->token); cred->token = pi_strdup(acc);
+                char *new_ref = pi_strdup(ref);
+                free(cred->refresh_token); cred->refresh_token = new_ref;
+                cred->expires_ms = pi_epoch_ms() + (int64_t)exp_s * 1000;
+                if (strcmp(provider, "openai-codex") == 0 && !cred->account_id) {
+                    cred->account_id = pi_oauth_extract_jwt_account_id(acc);
+                }
+                pi_auth_set_oauth(provider, cred->token, cred->refresh_token, cred->expires_ms, cred->account_id, NULL);
+            }
+            json_free(root);
+        }
         sb_free(&resp);
-        const char *acc = json_get_str(root, "access_token", NULL);
-        const char *ref = json_get_str(root, "refresh_token", cred->refresh_token);
-        int exp_s = (int)json_get_num(root, "expires_in", 3600);
-        if (!acc || !acc[0]) { json_free(root); return false; }
-        free(cred->token); cred->token = pi_strdup(acc);
-        char *new_ref = pi_strdup(ref);
-        free(cred->refresh_token); cred->refresh_token = new_ref;
-        cred->expires_ms = pi_epoch_ms() + (int64_t)exp_s * 1000;
-        pi_auth_set_oauth("anthropic", cred->token, cred->refresh_token, cred->expires_ms, NULL, NULL);
-        json_free(root);
-        return true;
+    } else if (strcmp(provider, "anthropic") == 0) {
+        const char *url = (override_url && override_url[0]) ? override_url : kAnthropicTokenUrl;
+        bool ok = false;
+        int st = 0;
+        StrBuf resp; sb_init(&resp);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            StrBuf body; sb_init(&body);
+            sb_puts(&body, "{\"grant_type\":\"refresh_token\",\"client_id\":");
+            json_write_escaped(&body, kAnthropicClientId);
+            sb_puts(&body, ",\"refresh_token\":");
+            json_write_escaped(&body, cred->refresh_token);
+            sb_putc(&body, '}');
+            const char *hdrs[] = { "Content-Type: application/json", NULL };
+            sb_reset(&resp);
+            st = 0;
+            if (err_buf) sb_reset(err_buf);
+            ok = http_post_json(url, hdrs, body.data, &resp, NULL, &st, err_buf);
+            sb_free(&body);
+            if (ok || st != 429 || attempt == 2) break;
+            if (oauth_try_reload_fresh_from_disk(provider, cred)) { ok = true; break; }
+            int jitter_ms = 300 + ((int)getpid() * 37 + attempt * 211) % 600;
+            (void)poll(NULL, 0, jitter_ms);
+        }
+        if (!ok) {
+            if (st == 429 && err_buf && err_buf->len == 0) {
+                sb_puts(err_buf, "HTTP 429: OAuth refresh rate limited across concurrent workers");
+            }
+            result = false;
+        } else if (cred->expires_ms <= 0 || pi_epoch_ms() >= cred->expires_ms - 60000) {
+            char jerr[128];
+            JsonVal *root = json_parse(resp.data, jerr, sizeof(jerr));
+            const char *acc = json_get_str(root, "access_token", NULL);
+            const char *ref = json_get_str(root, "refresh_token", cred->refresh_token);
+            int exp_s = (int)json_get_num(root, "expires_in", 3600);
+            if (!acc || !acc[0]) {
+                result = false;
+            } else {
+                free(cred->token); cred->token = pi_strdup(acc);
+                char *new_ref = pi_strdup(ref);
+                free(cred->refresh_token); cred->refresh_token = new_ref;
+                cred->expires_ms = pi_epoch_ms() + (int64_t)exp_s * 1000;
+                pi_auth_set_oauth("anthropic", cred->token, cred->refresh_token, cred->expires_ms, NULL, NULL);
+            }
+            json_free(root);
+        }
+        sb_free(&resp);
     }
 
-    return true;
+    oauth_unlock_file(lfd);
+    pthread_mutex_unlock(&g_oauth_refresh_mu);
+    return result;
 }

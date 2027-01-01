@@ -17,7 +17,10 @@
 #include "theme.h"
 #include "tools.h"
 
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -5937,7 +5940,7 @@ static void test_v018_p0_foundations_and_subagent_wrapup(void) {
 }
 
 static void test_v019_salvage_worktree_coalesce_preload_and_modular(void) {
-    ASSERT_STREQ(PI_VERSION, "0.1.9", "PI_VERSION bumped to 0.1.9");
+    ASSERT_TRUE(PI_VERSION != NULL && PI_VERSION[0] != '\0', "PI_VERSION is set");
 
     char dir_a[] = "/tmp/pi_v019_a_XXXXXX";
     char dir_b[] = "/tmp/pi_v019_b_XXXXXX";
@@ -6071,6 +6074,233 @@ static void test_v019_salvage_worktree_coalesce_preload_and_modular(void) {
     (void)system(rm_cmd);
 }
 
+static void test_v020_multimodal_read_oauth_heredoc_verify_and_visual_eval(void) {
+    ASSERT_STREQ(PI_VERSION, "0.2.0", "PI_VERSION bumped to 0.2.0");
+
+    char dir[] = "/tmp/pi_v020_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp for v0.2.0");
+
+    /* 1. P0-01: read supports PNG/JPEG/WebP/GIF multimodal images and still rejects non-image binaries */
+    const char *kTinyPngB64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    size_t png_len = 0;
+    uint8_t *png_raw = pi_base64_decode(kTinyPngB64, &png_len);
+    char png_path[512];
+    snprintf(png_path, sizeof(png_path), "%s/shot.png", dir);
+    ASSERT_TRUE(png_raw != NULL && pi_write_file(png_path, (const char *)png_raw, png_len), "write shot.png");
+    free(png_raw);
+
+    char bin_path[512];
+    snprintf(bin_path, sizeof(bin_path), "%s/blob.bin", dir);
+    const char elf_hdr[8] = { 0x7f, 'E', 'L', 'F', 0, 0, 0, 0 };
+    ASSERT_TRUE(pi_write_file(bin_path, elf_hdr, sizeof(elf_hdr)), "write blob.bin");
+
+    bool err = false;
+    char *rimg = pi_tool_read(dir, "{\"path\":\"shot.png\"}", &err);
+    ASSERT_TRUE(!err && rimg && strstr(rimg, "image/png") != NULL &&
+                strstr(rimg, "1x1") != NULL &&
+                strstr(rimg, "[pi-image:image/png:") != NULL,
+                "P0-01 read returns multimodal image marker and dimensions for PNG");
+    PiMessage imsg;
+    pi_msg_init(&imsg, PI_ROLE_TOOL);
+    size_t n_att = pi_tool_attach_result_images(dir, rimg, &imsg, 4);
+    ASSERT_TRUE(n_att == 1 && imsg.block_count == 1 && imsg.blocks[0].type == PI_BLOCK_IMAGE,
+                "P0-01 read PNG marker attaches cleanly as PI_BLOCK_IMAGE");
+    pi_msg_free(&imsg);
+    free(rimg);
+
+    err = false;
+    char *rbin = pi_tool_read(dir, "{\"path\":\"blob.bin\"}", &err);
+    ASSERT_TRUE(err && rbin && strstr(rbin, "binary file detected") != NULL,
+                "P0-01 read still rejects non-image ELF binary");
+    free(rbin);
+
+    /* 2. P0-02: Single-flight OAuth refresh across 4 concurrent forked processes */
+    {
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_TRUE(srv >= 0, "create mock OAuth socket");
+        int one = 1;
+        (void)setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        ASSERT_TRUE(bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(srv, 16) == 0,
+                    "bind/listen mock OAuth server");
+        socklen_t alen = sizeof(addr);
+        ASSERT_TRUE(getsockname(srv, (struct sockaddr *)&addr, &alen) == 0, "getsockname mock OAuth server");
+        int port = (int)ntohs(addr.sin_port);
+        int fl = fcntl(srv, F_GETFL, 0);
+        (void)fcntl(srv, F_SETFL, fl | O_NONBLOCK);
+
+        char adir[512];
+        snprintf(adir, sizeof(adir), "%s/agent", dir);
+        ASSERT_TRUE(pi_mkdir_p(adir), "mkdir temp agent dir");
+        char *prev_adir = getenv("PI_CODING_AGENT_DIR") ? pi_strdup(getenv("PI_CODING_AGENT_DIR")) : NULL;
+        char *prev_url = getenv("PI_OAUTH_TOKEN_URL") ? pi_strdup(getenv("PI_OAUTH_TOKEN_URL")) : NULL;
+        char *prev_base = getenv("PI_BASE_URL") ? pi_strdup(getenv("PI_BASE_URL")) : NULL;
+        pi_settings_set_agent_dir(adir);
+        char url_buf[128];
+        snprintf(url_buf, sizeof(url_buf), "http://127.0.0.1:%d/oauth/token", port);
+        setenv("PI_OAUTH_TOKEN_URL", url_buf, 1);
+
+        ASSERT_TRUE(pi_auth_set_oauth("anthropic", "expired_tok", "ref_v1", 1000, NULL, NULL),
+                    "seed expired anthropic OAuth token");
+
+        pid_t kids[4];
+        for (int k = 0; k < 4; k++) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                PiCredential c;
+                memset(&c, 0, sizeof(c));
+                c.type = PI_CRED_OAUTH;
+                c.token = pi_strdup("expired_tok");
+                c.refresh_token = pi_strdup("ref_v1");
+                c.expires_ms = 1000;
+                StrBuf ebuf; sb_init(&ebuf);
+                bool ok = pi_oauth_ensure_fresh("anthropic", &c, &ebuf);
+                bool good = ok && c.token && strcmp(c.token, "fresh_tok_v2") == 0;
+                sb_free(&ebuf);
+                pi_cred_free(&c);
+                _exit(good ? 0 : 1);
+            }
+            kids[k] = pid;
+        }
+
+        int hit_count = 0;
+        int reaped = 0;
+        int all_ok = 1;
+        int64_t end_ms = pi_now_ms() + 8000;
+        while (reaped < 4 && pi_now_ms() < end_ms) {
+            struct pollfd pfd = { .fd = srv, .events = POLLIN, .revents = 0 };
+            (void)poll(&pfd, 1, 20);
+            if (pfd.revents & POLLIN) {
+                int cfd = accept(srv, NULL, NULL);
+                if (cfd >= 0) {
+                    char req[2048];
+                    ssize_t rn = read(cfd, req, sizeof(req) - 1);
+                    (void)rn;
+                    hit_count++;
+                    /* Small delay so sibling processes contend on the single-flight lock. */
+                    (void)poll(NULL, 0, 80);
+                    const char *body = "{\"access_token\":\"fresh_tok_v2\",\"refresh_token\":\"ref_v2\",\"expires_in\":3600}";
+                    char resp[512];
+                    snprintf(resp, sizeof(resp),
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                        strlen(body), body);
+                    ssize_t wn = write(cfd, resp, strlen(resp));
+                    (void)wn;
+                    close(cfd);
+                }
+            }
+            for (int k = 0; k < 4; k++) {
+                if (kids[k] > 0) {
+                    int wst = 0;
+                    if (waitpid(kids[k], &wst, WNOHANG) == kids[k]) {
+                        if (!(WIFEXITED(wst) && WEXITSTATUS(wst) == 0)) all_ok = 0;
+                        kids[k] = -1;
+                        reaped++;
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            if (kids[k] > 0) {
+                kill(kids[k], SIGKILL);
+                waitpid(kids[k], NULL, 0);
+                all_ok = 0;
+            }
+        }
+        close(srv);
+        if (prev_url) { setenv("PI_OAUTH_TOKEN_URL", prev_url, 1); free(prev_url); }
+        else unsetenv("PI_OAUTH_TOKEN_URL");
+        if (prev_base) { setenv("PI_BASE_URL", prev_base, 1); free(prev_base); }
+        else unsetenv("PI_BASE_URL");
+        pi_settings_set_agent_dir(prev_adir);
+        free(prev_adir);
+
+        ASSERT_TRUE(reaped == 4 && all_ok == 1, "P0-02 all 4 concurrent OAuth workers succeeded");
+        ASSERT_TRUE(hit_count == 1, "P0-02 single-flight OAuth lock issued exactly 1 refresh request");
+    }
+
+    /* 3. P0-03: Heredoc without trailing newline in wrapped bash */
+    err = false;
+    char *hd1 = pi_tool_bash_ex(dir, "{\"command\":\"cat <<'EOF'\\nhello_heredoc\\nEOF\",\"keep_alive_on_timeout\":true}", NULL, NULL, &err);
+    ASSERT_TRUE(!err && hd1 && strstr(hd1, "hello_heredoc") != NULL,
+                "P0-03 bash heredoc without trailing newline succeeds");
+    free(hd1);
+
+    /* 4. P0-04: Synchronous foreground heavy bash emits zero job events */
+    uint64_t seq0 = pi_bg_jobs_latest_seq();
+    err = false;
+    char *sync_heavy = pi_tool_bash_ex(dir, "{\"command\":\"echo cargo test ok\"}", NULL, NULL, &err);
+    ASSERT_TRUE(!err && sync_heavy && strstr(sync_heavy, "cargo test ok") != NULL,
+                "P0-04 sync heavy-looking bash finishes inline");
+    free(sync_heavy);
+    PiBgJobEvent evs[8];
+    uint64_t seq1 = seq0;
+    ASSERT_TRUE(pi_bg_jobs_poll_events(seq0, evs, 8, &seq1) == 0,
+                "P0-04 sync foreground bash emits 0 synthetic job events");
+
+    /* 5. P1-01: pi_subagent_run_verify_cmd + edit/subagent schemas expose auto_diagnostics & verify_cmd */
+    StrBuf vb; sb_init(&vb);
+    ASSERT_TRUE(pi_subagent_run_verify_cmd(dir, "echo verify_pass", &vb) && strstr(vb.data, "verify_pass") != NULL,
+                "P1-01 verify_cmd returns true on exit 0");
+    sb_reset(&vb);
+    ASSERT_TRUE(!pi_subagent_run_verify_cmd(dir, "echo verify_fail && exit 1", &vb),
+                "P1-01 verify_cmd returns false on non-zero exit");
+    sb_free(&vb);
+
+    size_t tdef_n = 0;
+    PiToolDef *tdefs = pi_tools_build_defs(NULL, &tdef_n);
+    bool edit_has_diag = false, sub_has_verify = false;
+    for (size_t i = 0; i < tdef_n; i++) {
+        if (strcmp(tdefs[i].name, "edit") == 0 && strstr(tdefs[i].parameters_json_schema, "auto_diagnostics") != NULL) edit_has_diag = true;
+        if (strcmp(tdefs[i].name, "subagent") == 0 && strstr(tdefs[i].parameters_json_schema, "verify_cmd") != NULL) sub_has_verify = true;
+    }
+    pi_tools_free_defs(tdefs);
+    ASSERT_TRUE(edit_has_diag && sub_has_verify, "P1-01 edit/subagent schemas expose auto_diagnostics and verify_cmd");
+
+    /* 6. P1-02: visual_eval compares before/after images + assertions in one multimodal call */
+    char after_path[512];
+    snprintf(after_path, sizeof(after_path), "%s/after.png", dir);
+    png_raw = pi_base64_decode(kTinyPngB64, &png_len);
+    ASSERT_TRUE(png_raw != NULL && pi_write_file(after_path, (const char *)png_raw, png_len), "write after.png");
+    free(png_raw);
+
+    char *repo_cwd = pi_get_cwd();
+    char *vc_path = pi_path_join(repo_cwd ? repo_cwd : ".", "examples/extensions/visual_check.js");
+    PiJsExtRuntime vc_rt;
+    pi_js_ext_init(&vc_rt);
+    PiJsExtHost h = { .userdata = dir, .get_cwd = test_v017_get_cwd };
+    pi_js_ext_set_host(&vc_rt, &h);
+    const char *ex[1] = { vc_path };
+    pi_js_ext_load_dirs_ex(&vc_rt, dir, ex, 1, true);
+    ASSERT_TRUE(pi_js_ext_has_tool(&vc_rt, "visual_eval"), "P1-02 visual_eval registered");
+    err = false;
+    char *ve = pi_js_ext_exec_tool(&vc_rt, "visual_eval",
+        "{\"before\":\"shot.png\",\"after\":\"after.png\",\"assertions\":[\"zero overflow\",\"dark mode contrast\"]}",
+        &err);
+    ASSERT_TRUE(!err && ve && strstr(ve, "2 image(s) attached") != NULL &&
+                strstr(ve, "zero overflow") != NULL,
+                "P1-02 visual_eval returns structured summary and checklist");
+    PiMessage vmsg;
+    pi_msg_init(&vmsg, PI_ROLE_TOOL);
+    size_t v_att = pi_tool_attach_result_images(dir, ve, &vmsg, 4);
+    ASSERT_TRUE(v_att == 2 && vmsg.block_count == 2,
+                "P1-02 visual_eval attaches both before and after PI_BLOCK_IMAGE blocks");
+    pi_msg_free(&vmsg);
+    free(ve);
+    pi_js_ext_free(&vc_rt);
+    free(vc_path);
+    free(repo_cwd);
+
+    char rm_cmd[640];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\"", dir);
+    (void)system(rm_cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -6123,6 +6353,7 @@ int main(void) {
     test_v017_multimodal_tools_and_extensions();
     test_v018_p0_foundations_and_subagent_wrapup();
     test_v019_salvage_worktree_coalesce_preload_and_modular();
+    test_v020_multimodal_read_oauth_heredoc_verify_and_visual_eval();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

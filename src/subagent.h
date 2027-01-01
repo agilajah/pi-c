@@ -1,6 +1,7 @@
 #ifndef PI_SUBAGENT_H
 #define PI_SUBAGENT_H
 
+#include "str.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -38,5 +39,6 @@ char *pi_subagent_format_log(const PiSubagentLog *log);
 
 char *pi_subagent_exec(struct PiAgent *parent, const char *args_json, bool *is_error);
 char *pi_subagent_build_preflight_context(struct PiAgent *parent, const char *eff_cwd, const char *args_json);
+bool pi_subagent_run_verify_cmd(const char *cwd, const char *verify_cmd, StrBuf *out_buf);
 
 #endif /* PI_SUBAGENT_H */

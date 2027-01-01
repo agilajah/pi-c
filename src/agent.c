@@ -3260,6 +3260,30 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                         }
                     }
                     sb_free(&wnote);
+                    if (strcmp(b->name, "edit") == 0) {
+                        const char *ed_env = getenv("PI_EDIT_AUTO_DIAGNOSTICS");
+                        bool wants_diag = (pv && (json_get_bool(pv, "auto_diagnostics", false) ||
+                                                  json_get_bool(pv, "check", false))) ||
+                                          (ed_env && (strcmp(ed_env, "1") == 0 || strcmp(ed_env, "true") == 0));
+                        if (wants_diag) {
+                            StrBuf da; sb_init(&da);
+                            sb_puts(&da, "{\"path\":");
+                            json_write_escaped(&da, fpath);
+                            sb_putc(&da, '}');
+                            bool derr = false;
+                            char *dout = pi_agent_exec_tool(ag, "lsp_diagnostics", da.data, &derr);
+                            sb_free(&da);
+                            if (dout && dout[0]) {
+                                StrBuf dm; sb_init(&dm);
+                                sb_puts(&dm, res ? res : "");
+                                sb_puts(&dm, "\n[auto_diagnostics]\n");
+                                sb_puts(&dm, dout);
+                                free(res);
+                                res = sb_take(&dm);
+                            }
+                            free(dout);
+                        }
+                    }
                     checkpoint_dirty = true;
                 }
                 json_free(pv);

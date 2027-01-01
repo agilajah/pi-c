@@ -1,7 +1,7 @@
-// Visual capture and inspection extension for pi-c (uses multimodal tool_result images).
+// Visual capture, inspection, and multi-frame evaluation extension for pi-c.
 // Usage:    pi-c -e examples/extensions/visual_check.js
-// Commands: /visual [status | inspect <path> | capture <url>]
-// Tools:    visual_capture, visual_inspect (readonly)
+// Commands: /visual [status | inspect <path> | eval <p1> [p2 ...] | capture <url>]
+// Tools:    visual_capture, visual_inspect (readonly), visual_eval (readonly)
 
 export default function (pi) {
   function envStr(key) {
@@ -25,6 +25,13 @@ export default function (pi) {
     if (raw.startsWith("/")) return raw;
     const cwd = (ctx && ctx.cwd) ? String(ctx.cwd) : "";
     return cwd ? `${cwd}/${raw}` : raw;
+  }
+
+  function fileSizeBytes(full) {
+    const r = pi.exec("sh", ["-c", 'wc -c < "$1" 2>/dev/null || echo 0', "_", full], { timeout: 2000 });
+    if (!r || r.code !== 0) return 0;
+    const n = parseInt(String(r.stdout || "").trim(), 10);
+    return isNaN(n) ? 0 : n;
   }
 
   function hasIris() {
@@ -63,6 +70,58 @@ export default function (pi) {
         { type: "image", path: full, mimeType: mime }
       ]
     };
+  }
+
+  function evalImages(params, ctx) {
+    const entries = [];
+    const seen = Object.create(null);
+
+    function addEntry(rawPath, label) {
+      if (entries.length >= 4) return;
+      const full = absPath(rawPath, ctx);
+      if (!full || seen[full]) return;
+      const mime = mimeForPath(full);
+      if (!mime) return;
+      const exists = pi.exec("test", ["-f", full], { timeout: 2000 });
+      if (!exists || exists.code !== 0) return;
+      seen[full] = true;
+      entries.push({ path: full, mime, label: label || "frame", bytes: fileSizeBytes(full) });
+    }
+
+    if (params && params.before) addEntry(params.before, "before");
+    if (params && params.after) addEntry(params.after, "after");
+    if (params && Array.isArray(params.images)) {
+      for (let i = 0; i < params.images.length; i++) {
+        const it = params.images[i];
+        if (typeof it === "string") addEntry(it, `image_${i + 1}`);
+        else if (it && typeof it === "object" && it.path) addEntry(it.path, it.label || `image_${i + 1}`);
+      }
+    }
+
+    if (entries.length === 0) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "visual_eval found no valid existing image files (.png/.jpg/.jpeg/.webp/.gif)." }]
+      };
+    }
+
+    const lines = [`visual_eval: ${entries.length} image(s) attached`];
+    if (params && params.note) lines.push(`note: ${String(params.note).trim()}`);
+    for (let i = 0; i < entries.length; i++) {
+      lines.push(`- [${entries[i].label}] ${entries[i].path} (${entries[i].bytes} bytes)`);
+    }
+    if (params && Array.isArray(params.assertions) && params.assertions.length > 0) {
+      lines.push("assertions:");
+      for (let i = 0; i < params.assertions.length; i++) {
+        lines.push(`${i + 1}. [ ] ${String(params.assertions[i]).trim()}`);
+      }
+    }
+
+    const content = [{ type: "text", text: lines.join("\n") }];
+    for (let i = 0; i < entries.length; i++) {
+      content.push({ type: "image", path: entries[i].path, mimeType: entries[i].mime });
+    }
+    return { content };
   }
 
   function viewportDims(vp) {
@@ -123,7 +182,7 @@ export default function (pi) {
       const note = [
         "No local `iris` binary found; Noosfera Cloud `athena-qa` is available via:",
         `bun "${ncPath}" run --template athena-qa --no-vault -- ...`,
-        "After saving a PNG screenshot, call `visual_inspect` with its path to view it directly.",
+        "After saving a PNG screenshot, call `visual_inspect` or `visual_eval` with its path to view it directly.",
         "Alternatively, install `iris` or add `cua-driver mcp` (`pi-c mcp add cua-driver -- cua-driver mcp`)."
       ].join("\n");
       return { isError: true, content: [{ type: "text", text: note }] };
@@ -156,6 +215,25 @@ export default function (pi) {
   });
 
   pi.registerTool({
+    name: "visual_eval",
+    description: "Compare up to 4 images (before/after/images[]) with an optional assertions checklist in one multimodal vision call.",
+    readonly: true,
+    parameters: {
+      type: "object",
+      properties: {
+        before: { type: "string", description: "Optional before-state screenshot path" },
+        after: { type: "string", description: "Optional after-state screenshot path" },
+        images: { type: "array", description: "Optional array of paths or {path, label} items", items: {} },
+        assertions: { type: "array", description: "Optional checklist items to evaluate", items: { type: "string" } },
+        note: { type: "string", description: "Optional evaluation note" }
+      }
+    },
+    execute(_id, params, _signal, _onUpdate, ctx) {
+      return evalImages(params, ctx);
+    }
+  });
+
+  pi.registerTool({
     name: "visual_capture",
     description: "Capture a screenshot of a URL via iris (or suggest Noosfera athena-qa / cua-driver mcp) and return it inline.",
     parameters: {
@@ -176,7 +254,7 @@ export default function (pi) {
   });
 
   pi.registerCommand("visual", {
-    description: "Visual check helpers: /visual [status | inspect <path> | capture <url>]",
+    description: "Visual check helpers: /visual [status | inspect <path> | eval <p1> [p2 ...] | capture <url>]",
     handler(args, ctx) {
       const trimmed = String(args || "").trim();
       if (!trimmed || trimmed === "status") {
@@ -184,7 +262,7 @@ export default function (pi) {
         const nc = noosferaScriptPath();
         return [
           `visual_check: iris=${irisOk ? "available" : "missing"}, noosfera_nc=${nc ? "available" : "missing"}`,
-          "Tools: visual_capture, visual_inspect (returns multimodal image blocks).",
+          "Tools: visual_capture, visual_inspect, visual_eval (returns multimodal image blocks).",
           "Desktop/GUI capture option: pi-c mcp add cua-driver -- cua-driver mcp"
         ].join("\n");
       }
@@ -192,11 +270,16 @@ export default function (pi) {
         const res = inspectImage(trimmed.slice(8), "command", ctx);
         return res.content.map((c) => c.type === "image" ? `[pi-image:${c.mimeType}:${c.path}]` : c.text).join("\n");
       }
+      if (trimmed.startsWith("eval ")) {
+        const paths = trimmed.slice(5).trim().split(/\s+/).filter(Boolean);
+        const res = evalImages({ images: paths }, ctx);
+        return res.content.map((c) => c.type === "image" ? `[pi-image:${c.mimeType}:${c.path}]` : c.text).join("\n");
+      }
       if (trimmed.startsWith("capture ")) {
         const res = captureUrl({ url: trimmed.slice(8) }, ctx);
         return res.content.map((c) => c.type === "image" ? `[pi-image:${c.mimeType}:${c.path}]` : c.text).join("\n");
       }
-      return "Usage: /visual [status | inspect <path> | capture <url>]";
+      return "Usage: /visual [status | inspect <path> | eval <p1> [p2 ...] | capture <url>]";
     }
   });
 }
