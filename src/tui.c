@@ -3419,8 +3419,12 @@ static void handle_modal_key(TuiState *ts, KeyEvent ev) {
         } else if (ev.kind == KEY_ENTER && fn > 0 && ts->modal_sel >= 0 && (size_t)ts->modal_sel < fn) {
             const PiSessionMeta *pick = &ts->resume_items[idxs[ts->modal_sel]];
             if (pi_session_load(&ts->ag->session, pick->path)) {
+                StrBuf wwarn; sb_init(&wwarn);
+                (void)pi_agent_apply_session_workspace(ts->ag, &wwarn);
                 ts->ag->last_turn_ctx_tokens = (int64_t)pi_agent_estimate_tokens(ts->ag);
                 populate_items_from_session(ts);
+                if (wwarn.len > 0) add_item(ts, ITEM_ERROR, wwarn.data);
+                sb_free(&wwarn);
                 char msg[128];
                 snprintf(msg, sizeof(msg), "Resumed: %s", (pick->name && pick->name[0]) ? pick->name : "session");
                 set_toast(ts, msg);

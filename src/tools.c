@@ -722,21 +722,69 @@ void pi_tool_bash_batch(
 
 typedef struct PiBgJob {
     bool used;
-    char id[24];
+    char id[32];
     pid_t pid;
+    char cwd[512];
     char *cmd;
     char log_path[128];
+    char git_rev[32];
     int64_t started_ms;
     int64_t finished_ms;
     bool running;
     int exit_code;
+    bool restored;
+    bool detached_on_timeout;
 } PiBgJob;
 
 static PiBgJob g_bg_jobs[PI_MAX_BG_JOBS];
 static unsigned g_bg_seq = 0;
 
+static void bg_git_short_rev(const char *cwd, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!cwd || !cwd[0] || cap < 2) return;
+    StrBuf esc; sb_init(&esc);
+    for (const char *s = cwd; *s; s++) {
+        if (*s == '\'') sb_puts(&esc, "'\\''");
+        else sb_putc(&esc, *s);
+    }
+    StrBuf cmd; sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' rev-parse --short HEAD </dev/null 2>/dev/null", esc.data);
+    FILE *fp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    sb_free(&esc);
+    if (fp) {
+        if (fgets(out, (int)cap, fp)) pi_trim_inplace(out);
+        (void)pclose(fp);
+    }
+}
+
+static bool bg_read_exit_sidecar(const char *log_path, int *exit_out) {
+    if (!log_path || !log_path[0]) return false;
+    char epath[160];
+    snprintf(epath, sizeof(epath), "%s.exit", log_path);
+    FILE *fp = fopen(epath, "r");
+    if (!fp) return false;
+    char buf[32] = {0};
+    bool ok = (fgets(buf, sizeof(buf), fp) != NULL);
+    fclose(fp);
+    if (!ok) return false;
+    pi_trim_inplace(buf);
+    if (!buf[0]) return false;
+    if (exit_out) *exit_out = atoi(buf);
+    return true;
+}
+
 static void bg_refresh_job(PiBgJob *j) {
     if (!j || !j->used || !j->running || j->pid <= 0) return;
+    if (j->restored) {
+        if (kill(j->pid, 0) == 0 || errno == EPERM) return;
+        j->running = false;
+        j->finished_ms = pi_now_ms();
+        int ec = -1;
+        if (bg_read_exit_sidecar(j->log_path, &ec)) j->exit_code = ec;
+        else j->exit_code = pi_file_exists(j->log_path) ? 0 : -1;
+        return;
+    }
     int st = 0;
     pid_t wr = waitpid(j->pid, &st, WNOHANG);
     if (wr == j->pid) {
@@ -746,7 +794,9 @@ static void bg_refresh_job(PiBgJob *j) {
     } else if (wr < 0 && errno == ECHILD) {
         j->running = false;
         j->finished_ms = pi_now_ms();
-        j->exit_code = -1;
+        int ec = -1;
+        if (bg_read_exit_sidecar(j->log_path, &ec)) j->exit_code = ec;
+        else j->exit_code = -1;
     }
 }
 
@@ -754,7 +804,7 @@ void pi_bg_jobs_cleanup(void) {
     for (int i = 0; i < PI_MAX_BG_JOBS; i++) {
         PiBgJob *j = &g_bg_jobs[i];
         if (!j->used) continue;
-        if (j->running && j->pid > 0) {
+        if (!j->restored && j->running && j->pid > 0) {
             if (kill(-j->pid, SIGTERM) != 0 && errno == ESRCH) (void)kill(j->pid, SIGTERM);
             int64_t end = pi_now_ms() + 300;
             while (pi_now_ms() < end) {
@@ -772,7 +822,77 @@ void pi_bg_jobs_cleanup(void) {
     }
 }
 
-static char *bg_spawn_job(const char *cwd, const char *cmd, bool *is_error) {
+size_t pi_bg_jobs_snapshot(PiBgJobSnapshot *out, size_t max_out) {
+    if (!out || max_out == 0) return 0;
+    size_t n = 0;
+    for (int i = 0; i < PI_MAX_BG_JOBS && n < max_out; i++) {
+        PiBgJob *j = &g_bg_jobs[i];
+        if (!j->used) continue;
+        bg_refresh_job(j);
+        PiBgJobSnapshot *sn = &out[n++];
+        memset(sn, 0, sizeof(*sn));
+        snprintf(sn->id, sizeof(sn->id), "%s", j->id);
+        sn->pid = (long)j->pid;
+        snprintf(sn->cwd, sizeof(sn->cwd), "%s", j->cwd);
+        snprintf(sn->cmd, sizeof(sn->cmd), "%s", j->cmd ? j->cmd : "");
+        snprintf(sn->log_path, sizeof(sn->log_path), "%s", j->log_path);
+        snprintf(sn->git_rev, sizeof(sn->git_rev), "%s", j->git_rev);
+        sn->started_ms = j->started_ms;
+        sn->exit_code = j->exit_code;
+        sn->running = j->running;
+    }
+    return n;
+}
+
+void pi_bg_jobs_restore_one(
+    const char *id,
+    long pid,
+    const char *cwd,
+    const char *cmd,
+    const char *log_path,
+    const char *git_rev,
+    int64_t started_ms,
+    bool running,
+    int exit_code
+) {
+    if (!id || !id[0]) return;
+    int slot = -1;
+    for (int i = 0; i < PI_MAX_BG_JOBS; i++) {
+        if (g_bg_jobs[i].used && strcmp(g_bg_jobs[i].id, id) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < PI_MAX_BG_JOBS; i++) {
+            if (!g_bg_jobs[i].used) { slot = i; break; }
+        }
+    }
+    if (slot < 0) return;
+    PiBgJob *j = &g_bg_jobs[slot];
+    free(j->cmd);
+    memset(j, 0, sizeof(*j));
+    j->used = true;
+    j->restored = true;
+    snprintf(j->id, sizeof(j->id), "%s", id);
+    j->pid = (pid_t)pid;
+    snprintf(j->cwd, sizeof(j->cwd), "%s", cwd ? cwd : "");
+    j->cmd = cmd ? pi_strdup(cmd) : NULL;
+    snprintf(j->log_path, sizeof(j->log_path), "%s", log_path ? log_path : "");
+    snprintf(j->git_rev, sizeof(j->git_rev), "%s", git_rev ? git_rev : "");
+    j->started_ms = started_ms;
+    j->running = running;
+    j->exit_code = exit_code;
+    bg_refresh_job(j);
+}
+
+static int bg_spawn_job_internal(
+    const char *cwd,
+    const char *cmd,
+    bool detached_on_timeout,
+    char *err_out,
+    size_t err_cap
+) {
     int slot = -1;
     for (int i = 0; i < PI_MAX_BG_JOBS; i++) {
         if (g_bg_jobs[i].used) bg_refresh_job(&g_bg_jobs[i]);
@@ -789,8 +909,8 @@ static char *bg_spawn_job(const char *cwd, const char *cmd, bool *is_error) {
         }
     }
     if (slot < 0) {
-        if (is_error) *is_error = true;
-        return pi_strdup("background job table full (16 max); kill or wait for existing jobs");
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "background job table full (16 max); kill or wait for existing jobs");
+        return -1;
     }
 
     unsigned seq = ++g_bg_seq;
@@ -798,17 +918,21 @@ static char *bg_spawn_job(const char *cwd, const char *cmd, bool *is_error) {
     snprintf(log_path, sizeof(log_path), "/tmp/pi_bg_%ld_%u.log", (long)getpid(), seq);
     int lfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (lfd < 0) {
-        if (is_error) *is_error = true;
-        return err_str("failed to create background log %s", log_path);
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "failed to create background log %s", log_path);
+        return -1;
     }
     fcntl(lfd, F_SETFD, FD_CLOEXEC);
+
+    StrBuf wrapped; sb_init(&wrapped);
+    sb_printf(&wrapped, "( %s ); rc=$?; printf '%%d\\n' \"$rc\" > '%s.exit'; exit \"$rc\"", cmd, log_path);
 
     pid_t pid = fork();
     if (pid < 0) {
         close(lfd);
         unlink(log_path);
-        if (is_error) *is_error = true;
-        return pi_strdup("fork() failed for background bash job");
+        sb_free(&wrapped);
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "fork() failed for background bash job");
+        return -1;
     }
     if (pid == 0) {
         if (setsid() < 0) (void)setpgid(0, 0);
@@ -818,25 +942,45 @@ static char *bg_spawn_job(const char *cwd, const char *cmd, bool *is_error) {
         dup2(lfd, STDOUT_FILENO);
         dup2(lfd, STDERR_FILENO);
         close(lfd);
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        execl("/bin/sh", "sh", "-c", wrapped.data, (char *)NULL);
         _exit(127);
     }
     close(lfd);
+    sb_free(&wrapped);
 
     PiBgJob *j = &g_bg_jobs[slot];
     memset(j, 0, sizeof(*j));
     j->used = true;
     snprintf(j->id, sizeof(j->id), "bg_%u", seq);
     j->pid = pid;
+    snprintf(j->cwd, sizeof(j->cwd), "%s", cwd ? cwd : "");
     j->cmd = pi_strdup(cmd);
     snprintf(j->log_path, sizeof(j->log_path), "%s", log_path);
+    bg_git_short_rev(cwd, j->git_rev, sizeof(j->git_rev));
     j->started_ms = pi_now_ms();
     j->running = true;
+    j->detached_on_timeout = detached_on_timeout;
+    return slot;
+}
 
+static char *bg_spawn_job(const char *cwd, const char *cmd, bool *is_error) {
+    char err[256] = {0};
+    int slot = bg_spawn_job_internal(cwd, cmd, false, err, sizeof(err));
+    if (slot < 0) {
+        if (is_error) *is_error = true;
+        return pi_strdup(err[0] ? err : "failed to spawn background job");
+    }
+    PiBgJob *j = &g_bg_jobs[slot];
     StrBuf out;
     sb_init(&out);
-    sb_printf(&out, "{\"job_id\":\"%s\",\"pid\":%ld,\"status\":\"running\",\"log_path\":",
+    sb_printf(&out, "{\"job_id\":\"%s\",\"pid\":%ld,\"status\":\"running\",\"cwd\":",
         j->id, (long)j->pid);
+    json_write_escaped(&out, j->cwd);
+    if (j->git_rev[0]) {
+        sb_puts(&out, ",\"rev\":");
+        json_write_escaped(&out, j->git_rev);
+    }
+    sb_puts(&out, ",\"log_path\":");
     json_write_escaped(&out, j->log_path);
     sb_putc(&out, '}');
     return sb_take(&out);
@@ -894,6 +1038,8 @@ char *pi_tool_bash_status(const char *args_json, bool *is_error) {
                 j->id, j->running ? "running" : "exited", (long)j->pid,
                 (double)(end - j->started_ms) / 1000.0);
             if (!j->running) sb_printf(&sb, "  exit=%d", j->exit_code);
+            if (j->cwd[0]) sb_printf(&sb, "  cwd=%s", j->cwd);
+            if (j->git_rev[0]) sb_printf(&sb, "  rev=%s", j->git_rev);
             sb_printf(&sb, "  log=%s  cmd=%s\n", j->log_path, j->cmd ? j->cmd : "");
             found++;
         }
@@ -913,6 +1059,8 @@ char *pi_tool_bash_status(const char *args_json, bool *is_error) {
             j->id, j->running ? "running" : "exited", (long)j->pid,
             (double)(end - j->started_ms) / 1000.0);
         if (!j->running) sb_printf(&sb, " exit=%d", j->exit_code);
+        if (j->cwd[0]) sb_printf(&sb, " cwd=%s", j->cwd);
+        if (j->git_rev[0]) sb_printf(&sb, " rev=%s", j->git_rev);
         sb_printf(&sb, " log=%s\n%s", j->log_path, tail_txt ? tail_txt : "");
         free(tail_txt);
         return sb_take(&sb);
@@ -1038,6 +1186,7 @@ char *pi_tool_bash_ex(const char *cwd, const char *args_json, const char *offloa
     char jerr[64];
     JsonVal *av = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
     bool bg = av ? json_get_bool(av, "background", false) : false;
+    bool keep_alive = av ? json_get_bool(av, "keep_alive_on_timeout", false) : false;
     json_free(av);
 
     if (bg) {
@@ -1060,6 +1209,86 @@ char *pi_tool_bash_ex(const char *cwd, const char *args_json, const char *offloa
         StrBuf out; sb_init(&out);
         sb_printf(&out, "[offloaded -> Noosfera Cloud (%s)]\n%s", tpl, job.result ? job.result : "(no output)");
         free(job.result);
+        return sb_take(&out);
+    }
+
+    if (keep_alive || pi_tool_should_offload_cmd(cmd)) {
+        char err[256] = {0};
+        int slot = bg_spawn_job_internal(cwd, cmd, true, err, sizeof(err));
+        free(cmd);
+        if (slot < 0) {
+            if (is_error) *is_error = true;
+            return pi_strdup(err[0] ? err : "failed to spawn background job");
+        }
+        PiBgJob *j = &g_bg_jobs[slot];
+        int64_t deadline = pi_now_ms() + timeout_ms;
+        while (pi_now_ms() < deadline) {
+            if (abort_flag && *abort_flag) {
+                if (kill(-j->pid, SIGTERM) != 0 && errno == ESRCH) (void)kill(j->pid, SIGTERM);
+                int64_t ke = pi_now_ms() + 300;
+                while (pi_now_ms() < ke) {
+                    bg_refresh_job(j);
+                    if (!j->running) break;
+                    struct pollfd pf = { .fd = -1, .events = 0, .revents = 0 };
+                    (void)poll(&pf, 0, 20);
+                }
+                if (j->running) {
+                    if (kill(-j->pid, SIGKILL) != 0 && errno == ESRCH) (void)kill(j->pid, SIGKILL);
+                    int st = 0; (void)waitpid(j->pid, &st, WNOHANG);
+                }
+                char epath[160];
+                snprintf(epath, sizeof(epath), "%s.exit", j->log_path);
+                unlink(epath);
+                unlink(j->log_path);
+                free(j->cmd);
+                memset(j, 0, sizeof(*j));
+                if (is_error) *is_error = true;
+                return pi_strdup("[aborted]");
+            }
+            bg_refresh_job(j);
+            if (!j->running) break;
+            struct pollfd pf = { .fd = -1, .events = 0, .revents = 0 };
+            (void)poll(&pf, 0, 25);
+        }
+        bg_refresh_job(j);
+        if (!j->running) {
+            char *txt = pi_read_file(j->log_path, NULL);
+            int ec = j->exit_code;
+            char epath[160];
+            snprintf(epath, sizeof(epath), "%s.exit", j->log_path);
+            unlink(epath);
+            unlink(j->log_path);
+            free(j->cmd);
+            memset(j, 0, sizeof(*j));
+            if (is_error) *is_error = (ec != 0);
+            if (!txt || !txt[0]) {
+                free(txt);
+                StrBuf eb; sb_init(&eb);
+                sb_printf(&eb, "(no output, exit=%d)", ec);
+                return sb_take(&eb);
+            }
+            if (ec != 0) {
+                StrBuf ob; sb_init(&ob);
+                sb_puts(&ob, txt);
+                sb_printf(&ob, "\n[exit %d]", ec);
+                free(txt);
+                return sb_take(&ob);
+            }
+            return txt;
+        }
+        /* Still running after timeout_ms: detach without killing */
+        if (is_error) *is_error = false;
+        char *tail = read_file_tail_lines(j->log_path, 40);
+        StrBuf out; sb_init(&out);
+        sb_printf(&out,
+            "[still running — detached after %d ms (NOT killed, NOT a crash)]\n"
+            "job_id=%s pid=%ld cwd=%s%s%s log=%s\n"
+            "Use bash_status {\"job_id\":\"%s\"} to poll progress or bash_kill {\"job_id\":\"%s\"} to stop. Do NOT start a duplicate build/test.\n"
+            "--- recent output ---\n%s",
+            timeout_ms, j->id, (long)j->pid, j->cwd,
+            j->git_rev[0] ? " rev=" : "", j->git_rev[0] ? j->git_rev : "",
+            j->log_path, j->id, j->id, tail ? tail : "");
+        free(tail);
         return sb_take(&out);
     }
 
@@ -1377,7 +1606,7 @@ static const PiToolDef kBuiltinTools[] = {
     {
         "read",
         "Read a text file with 1-indexed line numbers.",
-        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to file\"},\"offset\":{\"type\":\"integer\",\"description\":\"1-indexed start line\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max lines to read\"}},\"required\":[\"path\"]}"
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to file\"},\"offset\":{\"type\":\"integer\",\"description\":\"1-indexed start line\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max lines to read\"},\"refresh\":{\"type\":\"boolean\",\"description\":\"Bypass duplicate-read cache\"}},\"required\":[\"path\"]}"
     },
     {
         "write",
@@ -1392,7 +1621,7 @@ static const PiToolDef kBuiltinTools[] = {
     {
         "bash",
         "Execute a shell command in the working directory and capture stdout/stderr. Pass background:true for long builds/tests, then poll with bash_status or stop with bash_kill.",
-        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in ms (default 30000)\"},\"background\":{\"type\":\"boolean\",\"description\":\"Run detached in background and return job_id immediately\"}},\"required\":[\"command\"]}"
+        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in ms (default 30000)\"},\"background\":{\"type\":\"boolean\",\"description\":\"Run detached in background and return job_id immediately\"},\"keep_alive_on_timeout\":{\"type\":\"boolean\",\"description\":\"Detach instead of killing if timeout_ms is reached\"},\"refresh\":{\"type\":\"boolean\",\"description\":\"Bypass duplicate inspection cache\"}},\"required\":[\"command\"]}"
     },
     {
         "bash_status",
@@ -1407,17 +1636,17 @@ static const PiToolDef kBuiltinTools[] = {
     {
         "grep",
         "Search files recursively for a case-insensitive substring.",
-        "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Substring to search for\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search\"},\"glob\":{\"type\":\"string\",\"description\":\"Optional filename glob filter\"}},\"required\":[\"pattern\"]}"
+        "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Substring to search for\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search\"},\"glob\":{\"type\":\"string\",\"description\":\"Optional filename glob filter\"},\"refresh\":{\"type\":\"boolean\",\"description\":\"Bypass duplicate-read cache\"}},\"required\":[\"pattern\"]}"
     },
     {
         "find",
         "Find files recursively by glob or substring.",
-        "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Glob or substring\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search\"}}}"
+        "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Glob or substring\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search\"},\"refresh\":{\"type\":\"boolean\",\"description\":\"Bypass duplicate-read cache\"}}}"
     },
     {
         "ls",
         "List directory contents sorted alphabetically.",
-        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory to list\"}}}"
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory to list\"},\"refresh\":{\"type\":\"boolean\",\"description\":\"Bypass duplicate-read cache\"}}}"
     },
     {
         "codemode",

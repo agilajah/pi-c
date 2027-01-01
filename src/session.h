@@ -5,13 +5,35 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+typedef struct PiSessionBgJob {
+    char id[32];
+    long pid;
+    char *cwd;
+    char *cmd;
+    char *log_path;
+    char *git_rev;
+    int64_t started_ms;
+    int exit_code;
+    bool running;
+} PiSessionBgJob;
+
 typedef struct PiTaskCheckpoint {
+    char *launch_cwd;
     char *active_worktree;
+    char *active_branch;
+    char *last_build_cwd;
+    char *last_test_cwd;
     char *recent_files[8];
     size_t recent_file_count;
     char *last_test_cmd;
     char *last_test_status;   /* "pass" or "fail" */
     char *last_test_summary;  /* short 1-line summary */
+    char *last_test_log;      /* disk path to raw output log */
+    char *artifact_status;    /* "built"|"signed"|"installed"|"verified" */
+    char *unresolved_failure;
+    char *next_step;
+    PiSessionBgJob bg_jobs[16];
+    size_t bg_job_count;
 } PiTaskCheckpoint;
 
 typedef struct PiSession {
@@ -71,8 +93,14 @@ bool pi_session_remove_pin(PiSession *s, size_t idx_1based);
 void pi_session_clear_pins(PiSession *s);
 
 void pi_session_checkpoint_set_cwd(PiSession *s, const char *cwd);
+void pi_session_checkpoint_set_launch_cwd(PiSession *s, const char *cwd);
+void pi_session_checkpoint_set_workspace(PiSession *s, const char *worktree, const char *branch);
+void pi_session_checkpoint_set_build_cwd(PiSession *s, const char *cwd, const char *artifact_status);
 void pi_session_checkpoint_record_file(PiSession *s, const char *path);
 void pi_session_checkpoint_record_test(PiSession *s, const char *cmd, bool passed, const char *summary);
+void pi_session_checkpoint_set_test_ex(PiSession *s, const char *cwd, const char *short_cmd, bool passed, const char *summary, const char *log_path, const char *unresolved);
+void pi_session_checkpoint_set_next_step(PiSession *s, const char *next_step);
+void pi_session_checkpoint_upsert_job(PiSession *s, const char *id, long pid, const char *cwd, const char *cmd, const char *log_path, const char *git_rev, int64_t started_ms, bool running, int exit_code);
 bool pi_session_checkpoint_save(PiSession *s);
 bool pi_session_checkpoint_format(const PiSession *s, StrBuf *out);
 bool pi_session_set_name(PiSession *s, const char *name);

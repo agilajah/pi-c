@@ -87,9 +87,33 @@ char *pi_tool_bash_ex(
     volatile sig_atomic_t *abort_flag,
     bool *is_error
 );
+typedef struct PiBgJobSnapshot {
+    char id[32];
+    long pid;
+    char cwd[512];
+    char cmd[256];
+    char log_path[128];
+    char git_rev[32];
+    int64_t started_ms;
+    int exit_code;
+    bool running;
+} PiBgJobSnapshot;
+
 char *pi_tool_bash_status(const char *args_json, bool *is_error);
 char *pi_tool_bash_kill(const char *args_json, bool *is_error);
 void pi_bg_jobs_cleanup(void);
+size_t pi_bg_jobs_snapshot(PiBgJobSnapshot *out, size_t max_out);
+void pi_bg_jobs_restore_one(
+    const char *id,
+    long pid,
+    const char *cwd,
+    const char *cmd,
+    const char *log_path,
+    const char *git_rev,
+    int64_t started_ms,
+    bool running,
+    int exit_code
+);
 bool pi_tool_should_offload_cmd(const char *cmd);
 
 /* Parallel execution of independent read-only tool calls (read/grep/find/ls).

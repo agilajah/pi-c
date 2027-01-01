@@ -82,6 +82,8 @@ typedef struct PiAgent {
     char session_affinity[48];
     char *(*drain_steer)(void *userdata);
     void *steer_userdata;
+    bool workspace_missing;
+    char *missing_worktree_path;
     void (*on_ui_change)(const char *kind, const char *key, const char *payload_json, void *userdata);
     void *ui_change_userdata;
     const char *pending_approval_tool;
@@ -139,6 +141,10 @@ bool pi_agent_is_readonly_bash(const char *cmd);
 
 /* Normalized fuzzy tool signature used by the loop detector. */
 char *pi_agent_fuzzy_tool_sig(const char *name, const char *args_json);
+char *pi_agent_fuzzy_tool_sig_ex(const char *cwd, const char *name, const char *args_json);
+
+/* Re-bind agent cwd and restore persisted background jobs after loading a session. */
+bool pi_agent_apply_session_workspace(PiAgent *ag, StrBuf *warn_out);
 
 /* Digest a 1-sentence human-readable session title (AI when available, else local). */
 char *pi_agent_digest_session_title(PiAgent *ag);

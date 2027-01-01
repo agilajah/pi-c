@@ -1594,7 +1594,13 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         if (resolved) {
             if (pi_js_ext_fire_session_before(&ag->js_ext, "session_before_switch", resolved)) {
                 ok = pi_session_load(&ag->session, resolved);
-                if (ok) pi_js_ext_fire_session_event(&ag->js_ext, "session_tree", resolved);
+                if (ok) {
+                    StrBuf wwarn; sb_init(&wwarn);
+                    (void)pi_agent_apply_session_workspace(ag, &wwarn);
+                    if (wwarn.len > 0) fprintf(stderr, "%s\n", wwarn.data);
+                    sb_free(&wwarn);
+                    pi_js_ext_fire_session_event(&ag->js_ext, "session_tree", resolved);
+                }
             }
         }
         StrBuf sb; sb_init(&sb);

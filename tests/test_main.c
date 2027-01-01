@@ -5014,7 +5014,7 @@ static void test_interactive_turns_worktree_container_and_ro_bash(void) {
 
 static void test_v013_loop_detector_checkpoint_and_test_guard(void) {
     /* 1. Version bump check */
-    ASSERT_STREQ(PI_VERSION, "0.1.3", "PI_VERSION bumped to 0.1.3");
+    ASSERT_TRUE(PI_VERSION[0] != '\0', "PI_VERSION is non-empty");
 
     /* 2. Fuzzy loop signature normalization */
     char *s1 = pi_agent_fuzzy_tool_sig("bash", "{\"command\":\"pwd; git worktree list | head -8\"}");
@@ -5112,6 +5112,193 @@ static void test_v013_loop_detector_checkpoint_and_test_guard(void) {
     (void)system(rm_cmd);
 }
 
+static void test_v014_workspace_binding_cache_checkpoint_and_jobs(void) {
+    /* 1. Version bump */
+    ASSERT_STREQ(PI_VERSION, "0.1.4", "PI_VERSION bumped to 0.1.4");
+
+    /* 2. Worktree binding on resume + block writes when saved target disappears */
+    char dir_a[] = "/tmp/pi_ws_a_XXXXXX";
+    char dir_b[] = "/tmp/pi_ws_b_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir_a) != NULL && mkdtemp(dir_b) != NULL, "mkdtemp for workspace binding");
+    char cmd[768];
+    snprintf(cmd, sizeof(cmd),
+        "git -C \"%s\" init -b feat-b >/dev/null 2>&1", dir_b);
+    ASSERT_TRUE(system(cmd) == 0, "init git repo B on feat-b");
+
+    const char *orig_home = getenv("HOME");
+    char *saved_home = orig_home ? pi_strdup(orig_home) : NULL;
+    setenv("HOME", dir_a, 1);
+
+    PiModelInfo custom_m;
+    char merr[128];
+    const PiModelInfo *m = pi_resolve_model("openai", "gpt-4o-mini", "test-key", NULL, &custom_m, merr, sizeof(merr));
+    ASSERT_TRUE(m != NULL, "resolved model for v0.1.4 workspace test");
+    char *spath = NULL;
+    if (m) {
+        PiAgent ag;
+        pi_agent_init(&ag, dir_a, m, "test-key", PI_THINK_OFF, true, false);
+        ASSERT_TRUE(pi_session_create(&ag.session, "test-model"), "create persistent session in A");
+        spath = pi_strdup(ag.session.path);
+        ASSERT_TRUE(pi_agent_set_cwd(&ag, dir_b, NULL, 0), "switch agent cwd to B");
+        pi_session_checkpoint_set_build_cwd(&ag.session, dir_b, "built");
+        pi_session_checkpoint_set_test_ex(&ag.session, dir_b, "cargo test", false,
+            "1 failed", "/tmp/fake.log", "test phase17_foo ... FAILED");
+        pi_session_checkpoint_set_next_step(&ag.session, "Fix phase17_foo in B");
+        ASSERT_TRUE(pi_session_checkpoint_save(&ag.session), "save structured v0.1.4 checkpoint");
+        pi_agent_free(&ag);
+
+        /* Reload in A -> binds back to B */
+        PiAgent ag2;
+        pi_agent_init(&ag2, dir_a, m, "test-key", PI_THINK_OFF, true, false);
+        ASSERT_TRUE(pi_session_load(&ag2.session, spath), "reload session in A");
+        StrBuf warn; sb_init(&warn);
+        ASSERT_TRUE(pi_agent_apply_session_workspace(&ag2, &warn), "apply_session_workspace rebinds to B");
+        ASSERT_STREQ(ag2.cwd, dir_b, "resumed agent cwd is B");
+        ASSERT_STREQ(ag2.session.checkpoint.active_branch, "feat-b", "resumed checkpoint keeps branch feat-b");
+        StrBuf cfmt; sb_init(&cfmt);
+        ASSERT_TRUE(pi_session_checkpoint_format(&ag2.session, &cfmt), "format structured v0.1.4 checkpoint");
+        ASSERT_TRUE(cfmt.data && strstr(cfmt.data, "workspace:") != NULL &&
+                    strstr(cfmt.data, "last_build_cwd:") != NULL &&
+                    strstr(cfmt.data, "last_test_cwd:") != NULL &&
+                    strstr(cfmt.data, "verification:") != NULL &&
+                    strstr(cfmt.data, "artifact: built") != NULL &&
+                    strstr(cfmt.data, "unresolved:") != NULL &&
+                    strstr(cfmt.data, "next: Fix phase17_foo in B") != NULL,
+                    "structured checkpoint includes all key fields");
+        sb_free(&cfmt);
+        sb_free(&warn);
+        pi_agent_free(&ag2);
+
+        /* Delete B, reload in A -> workspace_missing=true, write blocked */
+        snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", dir_b);
+        (void)system(cmd);
+
+        PiAgent ag3;
+        pi_agent_init(&ag3, dir_a, m, "test-key", PI_THINK_OFF, true, false);
+        ASSERT_TRUE(pi_session_load(&ag3.session, spath), "reload session after B deleted");
+        sb_init(&warn);
+        ASSERT_TRUE(!pi_agent_apply_session_workspace(&ag3, &warn), "missing B returns false");
+        ASSERT_TRUE(ag3.workspace_missing, "workspace_missing flag set");
+        ASSERT_TRUE(warn.len > 0, "missing worktree emits warning");
+        sb_free(&warn);
+
+        bool werr = false;
+        char wargs[512];
+        snprintf(wargs, sizeof(wargs), "{\"path\":\"%s/should_not_exist.txt\",\"content\":\"x\"}", dir_a);
+        char *wres = pi_agent_exec_tool(&ag3, "write", wargs, &werr);
+        ASSERT_TRUE(werr && wres && strstr(wres, "missing") != NULL, "write blocked when active_worktree is missing");
+        free(wres);
+        pi_agent_free(&ag3);
+    }
+    free(spath);
+
+    if (saved_home) {
+        setenv("HOME", saved_home, 1);
+        free(saved_home);
+    } else {
+        unsetenv("HOME");
+    }
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" \"%s\"", dir_a, dir_b);
+    (void)system(cmd);
+
+    /* 3. CWD-aware fuzzy signature + wrapper unwrapping */
+    char *u1 = pi_agent_fuzzy_tool_sig_ex("/tmp", "bash", "{\"command\":\"bash -lc 'cd /tmp && git status | head -6'\"}");
+    char *u2 = pi_agent_fuzzy_tool_sig_ex("/tmp", "bash", "{\"command\":\"git status\"}");
+    char *u3 = pi_agent_fuzzy_tool_sig_ex("/var", "bash", "{\"command\":\"git status\"}");
+    ASSERT_STREQ(u1, u2, "fuzzy sig unwraps bash -lc and matching cd");
+    ASSERT_TRUE(u2 && u3 && strcmp(u2, u3) != 0, "fuzzy sig distinguishes different cwd");
+    free(u1); free(u2); free(u3);
+
+    /* 4. Detach-on-timeout preserves running job without killing */
+    bool is_err = false;
+    char *dres = pi_tool_bash_ex("/tmp",
+        "{\"command\":\"sleep 1 && echo DETACHED_OK\",\"timeout_ms\":400,\"keep_alive_on_timeout\":true}",
+        NULL, NULL, &is_err);
+    ASSERT_TRUE(!is_err && dres && strstr(dres, "still running") != NULL && strstr(dres, "job_id=") != NULL,
+                "detach-on-timeout returns still running + job_id without error");
+    char jid[32] = {0};
+    if (dres) {
+        char *jp = strstr(dres, "job_id=");
+        if (jp) {
+            jp += 7;
+            size_t ji = 0;
+            while (jp[ji] && jp[ji] != ' ' && jp[ji] != '\n' && ji + 1 < sizeof(jid)) {
+                jid[ji] = jp[ji];
+                ji++;
+            }
+        }
+        free(dres);
+    }
+    ASSERT_TRUE(jid[0] != '\0', "extracted detached job_id");
+    if (jid[0]) {
+        char sargs[128];
+        snprintf(sargs, sizeof(sargs), "{\"job_id\":\"%s\"}", jid);
+        bool done = false;
+        for (int i = 0; i < 40; i++) {
+            struct timespec ts = {0, 100000000};
+            nanosleep(&ts, NULL);
+            char *st = pi_tool_bash_status(sargs, &is_err);
+            if (st && strstr(st, "status=exited") != NULL && strstr(st, "exit=0") != NULL && strstr(st, "DETACHED_OK") != NULL) {
+                done = true;
+                free(st);
+                break;
+            }
+            free(st);
+        }
+        ASSERT_TRUE(done, "detached job finishes cleanly with exit=0 and captured output");
+    }
+
+    /* Restore simulated job from .exit sidecar */
+    const char *sim_log = "/tmp/pi_sim_restore_014.log";
+    const char *sim_exit = "/tmp/pi_sim_restore_014.log.exit";
+    FILE *fl = fopen(sim_log, "w");
+    if (fl) { fputs("RESTORED_LOG_LINE\n", fl); fclose(fl); }
+    FILE *fe = fopen(sim_exit, "w");
+    if (fe) { fputs("42\n", fe); fclose(fe); }
+    pi_bg_jobs_restore_one("bg_sim", 999999, "/tmp", "cargo test", sim_log, "abc1234", pi_now_ms(), true, -1);
+    char *rst = pi_tool_bash_status("{\"job_id\":\"bg_sim\"}", &is_err);
+    ASSERT_TRUE(!is_err && rst && strstr(rst, "status=exited") != NULL && strstr(rst, "exit=42") != NULL &&
+                strstr(rst, "RESTORED_LOG_LINE") != NULL, "restored job reads exit sidecar and log");
+    free(rst);
+    unlink(sim_log);
+    unlink(sim_exit);
+    pi_bg_jobs_cleanup();
+
+    /* 5. Upgraded test_guard.js failure classification */
+    char tg_dir[] = "/tmp/pi_tg014_XXXXXX";
+    ASSERT_TRUE(mkdtemp(tg_dir) != NULL, "mkdtemp for v0.1.4 test_guard.js");
+    char *repo_cwd = pi_get_cwd();
+    char *tg_path = pi_path_join(repo_cwd ? repo_cwd : ".", "examples/extensions/test_guard.js");
+    PiJsExtRuntime jrt;
+    pi_js_ext_init(&jrt);
+    const char *ex[1] = { tg_path };
+    pi_js_ext_load_dirs_ex(&jrt, tg_dir, ex, 1, true);
+    free(tg_path);
+    free(repo_cwd);
+
+    char *blk = NULL; StrBuf inj; sb_init(&inj);
+    (void)pi_js_ext_fire_tool_call(&jrt, "bash", "{\"command\":\"bun test\"}", &blk, &inj);
+    free(blk); sb_free(&inj);
+    bool terr = true;
+    char *dr = pi_strdup("Error: Cannot find module '@nala/shared'\n");
+    pi_js_ext_fire_tool_result(&jrt, "bash", &dr, &terr);
+    ASSERT_TRUE(dr && strstr(dr, "[dependency]") != NULL, "test_guard classifies dependency error");
+    free(dr);
+
+    sb_init(&inj);
+    (void)pi_js_ext_fire_tool_call(&jrt, "bash", "{\"command\":\"cargo test\"}", &blk, &inj);
+    free(blk); sb_free(&inj);
+    terr = true;
+    char *cr = pi_strdup("error[E0433]: failed to resolve\ntest foo ... FAILED\n");
+    pi_js_ext_fire_tool_result(&jrt, "bash", &cr, &terr);
+    ASSERT_TRUE(cr && strstr(cr, "[compile]") != NULL, "test_guard classifies compile error");
+    free(cr);
+
+    pi_js_ext_free(&jrt);
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", tg_dir);
+    (void)system(cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -5158,6 +5345,7 @@ int main(void) {
     test_wave2_bg_jobs_offload_and_rollback();
     test_interactive_turns_worktree_container_and_ro_bash();
     test_v013_loop_detector_checkpoint_and_test_guard();
+    test_v014_workspace_binding_cache_checkpoint_and_jobs();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

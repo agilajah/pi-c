@@ -1,4 +1,4 @@
-// Failure isolator & flaky test detector for pi-c.
+// Failure isolator, failure classifier, and flaky test detector for pi-c.
 // Usage:    pi-c -e examples/extensions/test_guard.js
 // Commands: /test-guard [status|reset]
 // Tool:     test_guard_status
@@ -36,27 +36,57 @@ export default function (pi) {
     return "";
   }
 
-  function recordOutcome(name, outcome) {
+  function classifyFailure(raw, hasFlaky) {
+    if (hasFlaky) return "flaky";
+    const text = String(raw || "");
+    if (/(Cannot find module|ModuleNotFoundError|ERR_MODULE_NOT_FOUND|failed to resolve import|No such package|could not find crate|unresolved import)/i.test(text)) {
+      return "dependency";
+    }
+    if (/(error\[E\d+\]|could not compile|SyntaxError:|TypeError:.*not assignable|TS\d{4}:|undefined reference|undeclared identifier)/i.test(text)) {
+      return "compile";
+    }
+    if (/(timed out|timeout exceeded|still running|DEADLINE_EXCEEDED|ETIMEDOUT)/i.test(text)) {
+      return "timeout";
+    }
+    return "assertion";
+  }
+
+  function recordOutcome(name, outcome, category) {
     const key = String(name || "").trim();
     if (!key) return null;
     if (!tests[key]) {
       tests[key] = {
         lastGen: editGen,
         outcomes: { pass: false, fail: false },
+        firstOutcome: outcome,
+        lastOutcome: outcome,
+        retryOutcome: null,
+        category: category || (outcome === "fail" ? "assertion" : "ok"),
         flaky: false,
         failStreak: 0
       };
+    } else {
+      const prev = tests[key];
+      prev.retryOutcome = outcome;
+      prev.lastOutcome = outcome;
     }
     const rec = tests[key];
     if (rec.lastGen !== editGen) {
       rec.lastGen = editGen;
       rec.outcomes = { pass: false, fail: false };
+      rec.firstOutcome = outcome;
+      rec.retryOutcome = null;
     }
     rec.outcomes[outcome] = true;
-    if (outcome === "fail") rec.failStreak++;
-    else rec.failStreak = 0;
+    if (outcome === "fail") {
+      rec.failStreak++;
+      rec.category = category || rec.category || "assertion";
+    } else {
+      rec.failStreak = 0;
+    }
     if (rec.outcomes.pass && rec.outcomes.fail) {
       rec.flaky = true;
+      rec.category = "flaky";
     }
     return rec;
   }
@@ -80,16 +110,12 @@ export default function (pi) {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       let m;
-      // Rust cargo test
       if ((m = line.match(/^test\s+(\S+)\s+\.\.\.\s+FAILED\b/))) { addFail(m[1]); continue; }
       if ((m = line.match(/^test\s+(\S+)\s+\.\.\.\s+ok\b/))) { addPass(m[1]); continue; }
-      // Pytest
       if ((m = line.match(/^FAILED\s+(\S+)/))) { addFail(m[1]); continue; }
       if ((m = line.match(/^PASSED\s+(\S+)/))) { addPass(m[1]); continue; }
-      // Go test
       if ((m = line.match(/^---\s+FAIL:\s+(\S+)/))) { addFail(m[1]); continue; }
       if ((m = line.match(/^---\s+PASS:\s+(\S+)/))) { addPass(m[1]); continue; }
-      // JS / Bun / Vitest / Jest
       if ((m = line.match(/^FAIL\s+(\S+)/))) { addFail(m[1]); continue; }
       if ((m = line.match(/^\(fail\)\s+(.+)$/))) { addFail(m[1]); continue; }
       if ((m = line.match(/^[✗×]\s+(.+)$/))) { addFail(m[1]); continue; }
@@ -110,7 +136,10 @@ export default function (pi) {
       `test_guard: editGen=${editGen}, tracked=${names.length}, failing=${failingNames.length}, flaky=${flakyNames.length}`
     ];
     if (flakyNames.length > 0) lines.push(`flaky: ${flakyNames.join(", ")}`);
-    if (failingNames.length > 0) lines.push(`failing: ${failingNames.join(", ")}`);
+    if (failingNames.length > 0) {
+      const details = failingNames.map((n) => `${n}[${tests[n].category}, first=${tests[n].firstOutcome}, last=${tests[n].lastOutcome}]`);
+      lines.push(`failing: ${details.join(", ")}`);
+    }
     return lines.join("\n");
   }
 
@@ -137,16 +166,23 @@ export default function (pi) {
       : (Array.isArray(ev.content) && ev.content[0] && ev.content[0].text ? String(ev.content[0].text) : "");
 
     const { failed, passed } = extractOutcomes(raw);
-    for (let i = 0; i < passed.length; i++) recordOutcome(passed[i], "pass");
+    for (let i = 0; i < passed.length; i++) recordOutcome(passed[i], "pass", "ok");
+
+    const baseCategory = classifyFailure(raw, false);
     const flakyFails = [];
     const steadyFails = [];
     for (let i = 0; i < failed.length; i++) {
-      const rec = recordOutcome(failed[i], "fail");
+      const rec = recordOutcome(failed[i], "fail", baseCategory);
       if (rec && rec.flaky) flakyFails.push(failed[i]);
       else steadyFails.push(failed[i]);
     }
 
-    if (failed.length === 0) return;
+    if (failed.length === 0) {
+      if (ev.isError && (baseCategory === "dependency" || baseCategory === "compile" || baseCategory === "timeout")) {
+        return { result: `${raw}\n\n[test_guard] [${baseCategory}] Fix the ${baseCategory} issue before re-running tests.` };
+      }
+      return;
+    }
 
     const runner = detectRunner(cmd);
     const notes = [];
@@ -160,11 +196,11 @@ export default function (pi) {
       const iso = isolationCmd(runner, target);
       if (iso) {
         notes.push(
-          `Isolate & fix the first failing test before re-running the full suite: \`${iso}\``
+          `[${baseCategory}] Isolate & fix the first failing test before re-running the full suite: \`${iso}\``
         );
       } else {
         notes.push(
-          `Isolate & fix '${target}' first before re-running the full suite.`
+          `[${baseCategory}] Isolate & fix '${target}' first before re-running the full suite.`
         );
       }
     }
@@ -174,7 +210,7 @@ export default function (pi) {
 
   pi.registerTool({
     name: "test_guard_status",
-    description: "Show tracked test outcomes, failing streaks, and flaky tests detected in this session.",
+    description: "Show tracked test outcomes, failure categories, initial/retry results, and flaky tests detected in this session.",
     parameters: { type: "object", properties: {} },
     execute() {
       return { content: [{ type: "text", text: formatStatus() }] };

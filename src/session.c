@@ -36,13 +36,31 @@ void pi_session_clear_messages(PiSession *s) {
     s->msg_cap = 0;
 }
 
+static void checkpoint_clear_job(PiSessionBgJob *jb) {
+    if (!jb) return;
+    free(jb->cwd);
+    free(jb->cmd);
+    free(jb->log_path);
+    free(jb->git_rev);
+    memset(jb, 0, sizeof(*jb));
+}
+
 static void checkpoint_clear(PiTaskCheckpoint *cp) {
     if (!cp) return;
+    free(cp->launch_cwd);
     free(cp->active_worktree);
+    free(cp->active_branch);
+    free(cp->last_build_cwd);
+    free(cp->last_test_cwd);
     for (size_t i = 0; i < cp->recent_file_count; i++) free(cp->recent_files[i]);
     free(cp->last_test_cmd);
     free(cp->last_test_status);
     free(cp->last_test_summary);
+    free(cp->last_test_log);
+    free(cp->artifact_status);
+    free(cp->unresolved_failure);
+    free(cp->next_step);
+    for (size_t i = 0; i < cp->bg_job_count; i++) checkpoint_clear_job(&cp->bg_jobs[i]);
     memset(cp, 0, sizeof(*cp));
 }
 
@@ -316,6 +334,86 @@ void pi_session_checkpoint_set_cwd(PiSession *s, const char *cwd) {
     s->checkpoint.active_worktree = pi_strdup(cwd);
 }
 
+void pi_session_checkpoint_set_launch_cwd(PiSession *s, const char *cwd) {
+    if (!s || !cwd || !cwd[0]) return;
+    free(s->checkpoint.launch_cwd);
+    s->checkpoint.launch_cwd = pi_strdup(cwd);
+}
+
+void pi_session_checkpoint_set_workspace(PiSession *s, const char *worktree, const char *branch) {
+    if (!s) return;
+    if (worktree && worktree[0]) {
+        free(s->checkpoint.active_worktree);
+        s->checkpoint.active_worktree = pi_strdup(worktree);
+    }
+    if (branch) {
+        free(s->checkpoint.active_branch);
+        s->checkpoint.active_branch = branch[0] ? pi_strdup(branch) : NULL;
+    }
+}
+
+void pi_session_checkpoint_set_build_cwd(PiSession *s, const char *cwd, const char *artifact_status) {
+    if (!s) return;
+    if (cwd && cwd[0]) {
+        free(s->checkpoint.last_build_cwd);
+        s->checkpoint.last_build_cwd = pi_strdup(cwd);
+    }
+    if (artifact_status && artifact_status[0]) {
+        free(s->checkpoint.artifact_status);
+        s->checkpoint.artifact_status = pi_strdup(artifact_status);
+    }
+}
+
+void pi_session_checkpoint_set_next_step(PiSession *s, const char *next_step) {
+    if (!s) return;
+    free(s->checkpoint.next_step);
+    s->checkpoint.next_step = (next_step && next_step[0]) ? pi_strdup(next_step) : NULL;
+}
+
+void pi_session_checkpoint_upsert_job(
+    PiSession *s,
+    const char *id,
+    long pid,
+    const char *cwd,
+    const char *cmd,
+    const char *log_path,
+    const char *git_rev,
+    int64_t started_ms,
+    bool running,
+    int exit_code
+) {
+    if (!s || !id || !id[0]) return;
+    PiTaskCheckpoint *cp = &s->checkpoint;
+    size_t idx = cp->bg_job_count;
+    for (size_t i = 0; i < cp->bg_job_count; i++) {
+        if (strcmp(cp->bg_jobs[i].id, id) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == cp->bg_job_count) {
+        if (cp->bg_job_count < 16) {
+            cp->bg_job_count++;
+        } else {
+            checkpoint_clear_job(&cp->bg_jobs[0]);
+            for (size_t i = 0; i < 15; i++) cp->bg_jobs[i] = cp->bg_jobs[i + 1];
+            idx = 15;
+            memset(&cp->bg_jobs[idx], 0, sizeof(cp->bg_jobs[idx]));
+        }
+    }
+    PiSessionBgJob *jb = &cp->bg_jobs[idx];
+    checkpoint_clear_job(jb);
+    snprintf(jb->id, sizeof(jb->id), "%s", id);
+    jb->pid = pid;
+    jb->cwd = (cwd && cwd[0]) ? pi_strdup(cwd) : NULL;
+    jb->cmd = (cmd && cmd[0]) ? pi_strdup(cmd) : NULL;
+    jb->log_path = (log_path && log_path[0]) ? pi_strdup(log_path) : NULL;
+    jb->git_rev = (git_rev && git_rev[0]) ? pi_strdup(git_rev) : NULL;
+    jb->started_ms = started_ms;
+    jb->running = running;
+    jb->exit_code = exit_code;
+}
+
 void pi_session_checkpoint_record_file(PiSession *s, const char *path) {
     if (!s || !path || !path[0]) return;
     PiTaskCheckpoint *cp = &s->checkpoint;
@@ -338,11 +436,28 @@ void pi_session_checkpoint_record_file(PiSession *s, const char *path) {
     }
 }
 
-void pi_session_checkpoint_record_test(PiSession *s, const char *cmd, bool passed, const char *summary) {
-    if (!s || !cmd || !cmd[0]) return;
+void pi_session_checkpoint_set_test_ex(
+    PiSession *s,
+    const char *cwd,
+    const char *short_cmd,
+    bool passed,
+    const char *summary,
+    const char *log_path,
+    const char *unresolved
+) {
+    if (!s) return;
     PiTaskCheckpoint *cp = &s->checkpoint;
-    free(cp->last_test_cmd);
-    cp->last_test_cmd = pi_strdup(cmd);
+    if (cwd && cwd[0]) {
+        free(cp->last_test_cwd);
+        cp->last_test_cwd = pi_strdup(cwd);
+    }
+    if (short_cmd && short_cmd[0]) {
+        free(cp->last_test_cmd);
+        char cbuf[96];
+        snprintf(cbuf, sizeof(cbuf), "%.80s", short_cmd);
+        pi_trim_inplace(cbuf);
+        cp->last_test_cmd = pi_strdup(cbuf);
+    }
     free(cp->last_test_status);
     cp->last_test_status = pi_strdup(passed ? "pass" : "fail");
     free(cp->last_test_summary);
@@ -354,25 +469,56 @@ void pi_session_checkpoint_record_test(PiSession *s, const char *cmd, bool passe
     } else {
         cp->last_test_summary = NULL;
     }
+    free(cp->last_test_log);
+    cp->last_test_log = (log_path && log_path[0]) ? pi_strdup(log_path) : NULL;
+    free(cp->unresolved_failure);
+    if (!passed && unresolved && unresolved[0]) {
+        char ubuf[180];
+        snprintf(ubuf, sizeof(ubuf), "%s", unresolved);
+        pi_trim_inplace(ubuf);
+        cp->unresolved_failure = pi_strdup(ubuf);
+    } else {
+        cp->unresolved_failure = NULL;
+    }
+}
+
+void pi_session_checkpoint_record_test(PiSession *s, const char *cmd, bool passed, const char *summary) {
+    pi_session_checkpoint_set_test_ex(s, NULL, cmd, passed, summary, NULL, passed ? NULL : summary);
+}
+
+static void ckpt_write_kv_str(StrBuf *d, bool *need_comma, const char *k, const char *v) {
+    if (!v || !v[0]) return;
+    if (*need_comma) sb_putc(d, ',');
+    sb_putc(d, '"');
+    sb_puts(d, k);
+    sb_puts(d, "\":");
+    json_write_escaped(d, v);
+    *need_comma = true;
 }
 
 bool pi_session_checkpoint_save(PiSession *s) {
     if (!s) return false;
     const PiTaskCheckpoint *cp = &s->checkpoint;
-    if ((!cp->active_worktree || !cp->active_worktree[0]) &&
+    if ((!cp->launch_cwd || !cp->launch_cwd[0]) &&
+        (!cp->active_worktree || !cp->active_worktree[0]) &&
+        (!cp->last_build_cwd || !cp->last_build_cwd[0]) &&
+        (!cp->last_test_cwd || !cp->last_test_cwd[0]) &&
         cp->recent_file_count == 0 &&
-        (!cp->last_test_cmd || !cp->last_test_cmd[0])) {
+        (!cp->last_test_cmd || !cp->last_test_cmd[0]) &&
+        (!cp->artifact_status || !cp->artifact_status[0]) &&
+        (!cp->next_step || !cp->next_step[0]) &&
+        cp->bg_job_count == 0) {
         return true;
     }
     StrBuf d;
     sb_init(&d);
     sb_putc(&d, '{');
     bool need_comma = false;
-    if (cp->active_worktree && cp->active_worktree[0]) {
-        sb_puts(&d, "\"worktree\":");
-        json_write_escaped(&d, cp->active_worktree);
-        need_comma = true;
-    }
+    ckpt_write_kv_str(&d, &need_comma, "launch_cwd", cp->launch_cwd);
+    ckpt_write_kv_str(&d, &need_comma, "worktree", cp->active_worktree);
+    ckpt_write_kv_str(&d, &need_comma, "branch", cp->active_branch);
+    ckpt_write_kv_str(&d, &need_comma, "last_build_cwd", cp->last_build_cwd);
+    ckpt_write_kv_str(&d, &need_comma, "last_test_cwd", cp->last_test_cwd);
     if (cp->recent_file_count > 0) {
         if (need_comma) sb_putc(&d, ',');
         sb_puts(&d, "\"files\":[");
@@ -383,16 +529,30 @@ bool pi_session_checkpoint_save(PiSession *s) {
         sb_putc(&d, ']');
         need_comma = true;
     }
-    if (cp->last_test_cmd && cp->last_test_cmd[0]) {
+    ckpt_write_kv_str(&d, &need_comma, "last_test_cmd", cp->last_test_cmd);
+    ckpt_write_kv_str(&d, &need_comma, "last_test_status", cp->last_test_status);
+    ckpt_write_kv_str(&d, &need_comma, "last_test_summary", cp->last_test_summary);
+    ckpt_write_kv_str(&d, &need_comma, "last_test_log", cp->last_test_log);
+    ckpt_write_kv_str(&d, &need_comma, "artifact_status", cp->artifact_status);
+    ckpt_write_kv_str(&d, &need_comma, "unresolved_failure", cp->unresolved_failure);
+    ckpt_write_kv_str(&d, &need_comma, "next_step", cp->next_step);
+    if (cp->bg_job_count > 0) {
         if (need_comma) sb_putc(&d, ',');
-        sb_puts(&d, "\"last_test_cmd\":");
-        json_write_escaped(&d, cp->last_test_cmd);
-        sb_puts(&d, ",\"last_test_status\":");
-        json_write_escaped(&d, cp->last_test_status ? cp->last_test_status : "unknown");
-        if (cp->last_test_summary && cp->last_test_summary[0]) {
-            sb_puts(&d, ",\"last_test_summary\":");
-            json_write_escaped(&d, cp->last_test_summary);
+        sb_puts(&d, "\"bg_jobs\":[");
+        for (size_t i = 0; i < cp->bg_job_count; i++) {
+            const PiSessionBgJob *jb = &cp->bg_jobs[i];
+            if (i > 0) sb_putc(&d, ',');
+            sb_puts(&d, "{\"id\":");
+            json_write_escaped(&d, jb->id);
+            sb_printf(&d, ",\"pid\":%ld,\"started_ms\":%lld,\"running\":%s,\"exit_code\":%d",
+                jb->pid, (long long)jb->started_ms, jb->running ? "true" : "false", jb->exit_code);
+            if (jb->cwd && jb->cwd[0]) { sb_puts(&d, ",\"cwd\":"); json_write_escaped(&d, jb->cwd); }
+            if (jb->cmd && jb->cmd[0]) { sb_puts(&d, ",\"cmd\":"); json_write_escaped(&d, jb->cmd); }
+            if (jb->log_path && jb->log_path[0]) { sb_puts(&d, ",\"log_path\":"); json_write_escaped(&d, jb->log_path); }
+            if (jb->git_rev && jb->git_rev[0]) { sb_puts(&d, ",\"git_rev\":"); json_write_escaped(&d, jb->git_rev); }
+            sb_putc(&d, '}');
         }
+        sb_putc(&d, ']');
     }
     sb_putc(&d, '}');
     bool ok = pi_session_append_custom(s, "task_checkpoint", d.data);
@@ -404,16 +564,41 @@ bool pi_session_checkpoint_format(const PiSession *s, StrBuf *out) {
     if (!s || !out) return false;
     const PiTaskCheckpoint *cp = &s->checkpoint;
     bool has_wt = cp->active_worktree && cp->active_worktree[0];
+    bool has_branch = cp->active_branch && cp->active_branch[0];
+    bool has_launch = cp->launch_cwd && cp->launch_cwd[0];
+    bool has_build = cp->last_build_cwd && cp->last_build_cwd[0];
+    bool has_tcwd = cp->last_test_cwd && cp->last_test_cwd[0];
     bool has_files = cp->recent_file_count > 0;
     bool has_test = cp->last_test_cmd && cp->last_test_cmd[0];
-    if (!has_wt && !has_files && !has_test) return false;
+    bool has_unres = cp->unresolved_failure && cp->unresolved_failure[0];
+    bool has_art = cp->artifact_status && cp->artifact_status[0];
+    bool has_jobs = cp->bg_job_count > 0;
+    bool has_next = cp->next_step && cp->next_step[0];
+    if (!has_wt && !has_files && !has_test && !has_build && !has_tcwd &&
+        !has_unres && !has_art && !has_jobs && !has_next) {
+        return false;
+    }
 
     sb_puts(out, "# Task Checkpoint (Auto-Saved Across Compaction & Resume)\n");
     if (has_wt) {
-        sb_printf(out, "- Active worktree: %s\n", cp->active_worktree);
+        sb_printf(out, "- workspace: %s", cp->active_worktree);
+        if (has_branch) sb_printf(out, " (branch: %s)", cp->active_branch);
+        if (has_launch && strcmp(cp->launch_cwd, cp->active_worktree) != 0) {
+            sb_printf(out, " [launch_cwd: %s]", cp->launch_cwd);
+        }
+        sb_putc(out, '\n');
+    } else if (has_launch) {
+        sb_printf(out, "- launch_cwd: %s\n", cp->launch_cwd);
+    }
+    if (has_build || has_tcwd) {
+        sb_puts(out, "- ");
+        if (has_build) sb_printf(out, "last_build_cwd: %s", cp->last_build_cwd);
+        if (has_build && has_tcwd) sb_puts(out, " | ");
+        if (has_tcwd) sb_printf(out, "last_test_cwd: %s", cp->last_test_cwd);
+        sb_putc(out, '\n');
     }
     if (has_files) {
-        sb_puts(out, "- Recently edited files: ");
+        sb_puts(out, "- recent_files: ");
         for (size_t i = 0; i < cp->recent_file_count; i++) {
             if (i > 0) sb_puts(out, ", ");
             sb_puts(out, cp->recent_files[i]);
@@ -421,13 +606,36 @@ bool pi_session_checkpoint_format(const PiSession *s, StrBuf *out) {
         sb_putc(out, '\n');
     }
     if (has_test) {
-        sb_printf(out, "- Last test (%s): `%s`",
+        sb_printf(out, "- verification: %s (`%s`)",
             cp->last_test_status ? cp->last_test_status : "unknown",
             cp->last_test_cmd);
         if (cp->last_test_summary && cp->last_test_summary[0]) {
             sb_printf(out, " — %s", cp->last_test_summary);
         }
+        if (cp->last_test_log && cp->last_test_log[0]) {
+            sb_printf(out, " (log: %s)", cp->last_test_log);
+        }
         sb_putc(out, '\n');
+    }
+    if (has_unres) {
+        sb_printf(out, "- unresolved: %s\n", cp->unresolved_failure);
+    }
+    if (has_art) {
+        sb_printf(out, "- artifact: %s\n", cp->artifact_status);
+    }
+    if (has_jobs) {
+        sb_puts(out, "- active_jobs: ");
+        for (size_t i = 0; i < cp->bg_job_count; i++) {
+            const PiSessionBgJob *jb = &cp->bg_jobs[i];
+            if (i > 0) sb_puts(out, "; ");
+            sb_printf(out, "%s (%s, pid=%ld", jb->id, jb->running ? "running" : "exited", jb->pid);
+            if (jb->log_path && jb->log_path[0]) sb_printf(out, ", log=%s", jb->log_path);
+            sb_putc(out, ')');
+        }
+        sb_putc(out, '\n');
+    }
+    if (has_next) {
+        sb_printf(out, "- next: %s\n", cp->next_step);
     }
     return true;
 }
@@ -843,8 +1051,14 @@ bool pi_session_load(PiSession *s, const char *path) {
                         if (pt[0]) (void)pin_add_mem(&tmp, pt);
                     } else if (strcmp(ct, "task_checkpoint") == 0 && data) {
                         checkpoint_clear(&tmp.checkpoint);
+                        const char *lc = json_get_str(data, "launch_cwd", "");
+                        if (lc[0]) pi_session_checkpoint_set_launch_cwd(&tmp, lc);
                         const char *wt = json_get_str(data, "worktree", "");
-                        if (wt[0]) pi_session_checkpoint_set_cwd(&tmp, wt);
+                        const char *br = json_get_str(data, "branch", "");
+                        if (wt[0] || br[0]) pi_session_checkpoint_set_workspace(&tmp, wt, br[0] ? br : NULL);
+                        const char *bc = json_get_str(data, "last_build_cwd", "");
+                        const char *as = json_get_str(data, "artifact_status", "");
+                        if (bc[0] || as[0]) pi_session_checkpoint_set_build_cwd(&tmp, bc, as);
                         JsonVal *files = json_obj_get(data, "files");
                         size_t fn = json_arr_len(files);
                         for (size_t k = 0; k < fn && k < 8; k++) {
@@ -854,10 +1068,33 @@ bool pi_session_load(PiSession *s, const char *path) {
                             }
                         }
                         const char *tc = json_get_str(data, "last_test_cmd", "");
-                        if (tc[0]) {
+                        const char *tcwd = json_get_str(data, "last_test_cwd", "");
+                        if (tc[0] || tcwd[0]) {
                             const char *ts = json_get_str(data, "last_test_status", "fail");
                             const char *tsum = json_get_str(data, "last_test_summary", "");
-                            pi_session_checkpoint_record_test(&tmp, tc, strcmp(ts, "pass") == 0, tsum);
+                            const char *tlog = json_get_str(data, "last_test_log", "");
+                            const char *tunr = json_get_str(data, "unresolved_failure", "");
+                            pi_session_checkpoint_set_test_ex(&tmp, tcwd, tc, strcmp(ts, "pass") == 0, tsum, tlog, tunr);
+                        }
+                        const char *ns = json_get_str(data, "next_step", "");
+                        if (ns[0]) pi_session_checkpoint_set_next_step(&tmp, ns);
+                        JsonVal *jobs = json_obj_get(data, "bg_jobs");
+                        size_t jn = json_arr_len(jobs);
+                        for (size_t k = 0; k < jn && k < 16; k++) {
+                            JsonVal *jb = json_arr_get(jobs, k);
+                            const char *jid = json_get_str(jb, "id", "");
+                            if (!jid[0]) continue;
+                            pi_session_checkpoint_upsert_job(
+                                &tmp, jid,
+                                (long)json_get_num(jb, "pid", 0),
+                                json_get_str(jb, "cwd", ""),
+                                json_get_str(jb, "cmd", ""),
+                                json_get_str(jb, "log_path", ""),
+                                json_get_str(jb, "git_rev", ""),
+                                (int64_t)json_get_num(jb, "started_ms", 0),
+                                json_get_bool(jb, "running", false),
+                                (int)json_get_num(jb, "exit_code", -1)
+                            );
                         }
                     } else if (strcmp(ct, "unpin") == 0 && data) {
                         if (json_get_bool(data, "all", false)) {

@@ -4,6 +4,7 @@
 #include "packages.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -253,13 +254,16 @@ static bool is_readonly_inspection_bash_args(const char *args_json) {
 
 typedef struct RoCallEntry {
     char *sig;
+    char *preview;
     int hits;
 } RoCallEntry;
 
 static void ro_cache_clear(RoCallEntry *cache, size_t *count) {
     for (size_t i = 0; i < *count; i++) {
         free(cache[i].sig);
+        free(cache[i].preview);
         cache[i].sig = NULL;
+        cache[i].preview = NULL;
         cache[i].hits = 0;
     }
     *count = 0;
@@ -313,11 +317,92 @@ static void strip_trailing_slice_pipes(char *cmd) {
     while (len > 0 && isspace((unsigned char)cmd[len - 1])) cmd[--len] = '\0';
 }
 
-char *pi_agent_fuzzy_tool_sig(const char *name, const char *args_json) {
+static char *unwrap_shell_wrapper(const char *cmd, const char *cwd) {
+    if (!cmd) return pi_strdup("");
+    const char *p = cmd;
+    while (*p && isspace((unsigned char)*p)) p++;
+
+    /* Unwrap leading bash -lc "..." / bash -c '...' / sh -c "..." */
+    char *inner = NULL;
+    if (pi_starts_with(p, "bash -lc ") || pi_starts_with(p, "bash -c ") ||
+        pi_starts_with(p, "sh -lc ") || pi_starts_with(p, "sh -c ")) {
+        const char *q = strchr(p, ' ');
+        if (q) {
+            q++;
+            while (*q && *q != ' ') q++;
+            while (*q && isspace((unsigned char)*q)) q++;
+            if (*q == '\'' || *q == '"') {
+                char quote = *q++;
+                size_t len = strlen(q);
+                while (len > 0 && isspace((unsigned char)q[len - 1])) len--;
+                if (len > 0 && q[len - 1] == quote) {
+                    inner = pi_strndup(q, len - 1);
+                }
+            }
+        }
+    }
+    char *work = inner ? inner : pi_strdup(p);
+
+    /* Unwrap leading cd <dir> && / cd <dir>; when <dir> matches cwd */
+    if (pi_starts_with(work, "cd ")) {
+        const char *d = work + 3;
+        while (*d && isspace((unsigned char)*d)) d++;
+        char dir_buf[PATH_MAX] = {0};
+        size_t di = 0;
+        if (*d == '\'' || *d == '"') {
+            char quote = *d++;
+            while (*d && *d != quote && di + 1 < sizeof(dir_buf)) dir_buf[di++] = *d++;
+            if (*d == quote) d++;
+        } else {
+            while (*d && !isspace((unsigned char)*d) && *d != ';' && *d != '&' && di + 1 < sizeof(dir_buf)) {
+                dir_buf[di++] = *d++;
+            }
+        }
+        while (*d && isspace((unsigned char)*d)) d++;
+        const char *rest = NULL;
+        if (d[0] == '&' && d[1] == '&') rest = d + 2;
+        else if (d[0] == ';') rest = d + 1;
+        if (rest) {
+            while (*rest && isspace((unsigned char)*rest)) rest++;
+            bool match_cwd = false;
+            if (cwd && cwd[0] && dir_buf[0]) {
+                char cr[PATH_MAX] = {0}, dr[PATH_MAX] = {0};
+                const char *cp = realpath(cwd, cr) ? cr : cwd;
+                const char *dp = realpath(dir_buf, dr) ? dr : dir_buf;
+                if (strcmp(cp, dp) == 0) match_cwd = true;
+            }
+            if (match_cwd && rest[0]) {
+                char *next = pi_strdup(rest);
+                free(work);
+                work = next;
+            }
+        }
+    }
+    return work;
+}
+
+static bool args_has_refresh(const char *args_json) {
+    if (!args_json || !args_json[0]) return false;
+    char jerr[64];
+    JsonVal *v = json_parse(args_json, jerr, sizeof(jerr));
+    bool r = v ? json_get_bool(v, "refresh", false) : false;
+    json_free(v);
+    return r;
+}
+
+char *pi_agent_fuzzy_tool_sig_ex(const char *cwd, const char *name, const char *args_json) {
     const char *nm = (name && name[0]) ? name : "";
     const char *aj = (args_json && args_json[0]) ? args_json : "{}";
     StrBuf sb;
     sb_init(&sb);
+
+    if (cwd && cwd[0]) {
+        char cr[PATH_MAX] = {0};
+        const char *cp = realpath(cwd, cr) ? cr : cwd;
+        sb_puts(&sb, "cwd:");
+        sb_puts(&sb, cp);
+        sb_putc(&sb, '|');
+    }
 
     if (strcmp(nm, "read") == 0) {
         sb_puts(&sb, "read:");
@@ -330,10 +415,10 @@ char *pi_agent_fuzzy_tool_sig(const char *name, const char *args_json) {
         const char *cmd = v ? json_get_str(v, "command", NULL) : NULL;
         sb_puts(&sb, "bash:");
         if (cmd && cmd[0]) {
-            char *norm_cmd = pi_strdup(cmd);
-            strip_trailing_slice_pipes(norm_cmd);
-            normalize_fuzzy_text(norm_cmd, &sb);
-            free(norm_cmd);
+            char *unwrapped = unwrap_shell_wrapper(cmd, cwd);
+            strip_trailing_slice_pipes(unwrapped);
+            normalize_fuzzy_text(unwrapped, &sb);
+            free(unwrapped);
         } else {
             normalize_fuzzy_text(aj, &sb);
         }
@@ -351,6 +436,84 @@ char *pi_agent_fuzzy_tool_sig(const char *name, const char *args_json) {
     sb_putc(&sb, ':');
     sb_puts(&sb, aj);
     return sb_take(&sb);
+}
+
+char *pi_agent_fuzzy_tool_sig(const char *name, const char *args_json) {
+    return pi_agent_fuzzy_tool_sig_ex(NULL, name, args_json);
+}
+
+static void shorten_test_cmd_label(const char *cmd, const char *cwd, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!cmd || !cmd[0] || cap < 2) return;
+    char *unw = unwrap_shell_wrapper(cmd, cwd);
+    strip_trailing_slice_pipes(unw);
+    snprintf(out, cap, "%.80s", unw);
+    pi_trim_inplace(out);
+    free(unw);
+}
+
+static bool is_test_runner_bash_cmd(const char *cmd);
+
+static bool is_build_bash_cmd(const char *cmd) {
+    if (!cmd || !cmd[0]) return false;
+    if (is_test_runner_bash_cmd(cmd)) return false;
+    if (pi_icontains(cmd, "make install") || pi_icontains(cmd, "brew install")) return false;
+    return pi_icontains(cmd, "cargo build") || pi_icontains(cmd, "cargo check") ||
+           pi_icontains(cmd, "bun run build") || pi_icontains(cmd, "vite build") ||
+           pi_icontains(cmd, "npm run build") || strcmp(cmd, "make") == 0 ||
+           pi_starts_with(cmd, "make ");
+}
+
+static bool is_install_bash_cmd(const char *cmd) {
+    if (!cmd || !cmd[0]) return false;
+    return pi_icontains(cmd, "make install") || pi_icontains(cmd, "brew install");
+}
+
+static unsigned g_test_log_seq = 0;
+
+static bool write_test_log_file(const PiAgent *ag, const char *content, char *path_out, size_t cap) {
+    path_out[0] = '\0';
+    if (!content || !content[0] || cap < 32) return false;
+    const char *sid = (ag && ag->session.session_id && ag->session.session_id[0]) ? ag->session.session_id : "ses";
+    snprintf(path_out, cap, "/tmp/pi_log_%.12s_%u.log", sid, ++g_test_log_seq);
+    FILE *fp = fopen(path_out, "wb");
+    if (!fp) { path_out[0] = '\0'; return false; }
+    (void)fwrite(content, 1, strlen(content), fp);
+    fclose(fp);
+    return true;
+}
+
+static void detect_git_branch(const char *dir, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!dir || !dir[0] || cap < 2) return;
+    StrBuf esc; sb_init(&esc);
+    for (const char *s = dir; *s; s++) {
+        if (*s == '\'') sb_puts(&esc, "'\\''");
+        else sb_putc(&esc, *s);
+    }
+    StrBuf cmd; sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' symbolic-ref --short HEAD </dev/null 2>/dev/null || git -C '%s' rev-parse --short HEAD </dev/null 2>/dev/null", esc.data, esc.data);
+    FILE *fp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    sb_free(&esc);
+    if (fp) {
+        if (fgets(out, (int)cap, fp)) pi_trim_inplace(out);
+        (void)pclose(fp);
+    }
+}
+
+static void sync_bg_jobs_to_checkpoint(PiAgent *ag) {
+    if (!ag) return;
+    PiBgJobSnapshot snaps[16];
+    size_t n = pi_bg_jobs_snapshot(snaps, 16);
+    for (size_t i = 0; i < n; i++) {
+        pi_session_checkpoint_upsert_job(
+            &ag->session, snaps[i].id, snaps[i].pid,
+            snaps[i].cwd, snaps[i].cmd, snaps[i].log_path,
+            snaps[i].git_rev, snaps[i].started_ms,
+            snaps[i].running, snaps[i].exit_code
+        );
+    }
 }
 
 static bool is_test_runner_bash_cmd(const char *cmd) {
@@ -401,40 +564,57 @@ static void extract_test_summary_line(const char *output, bool passed, char *out
     }
 }
 
-static int ro_cache_record(RoCallEntry *cache, size_t *count, const char *name, const char *args_json) {
-    char *sig = (name && strcmp(name, "bash") == 0)
-        ? pi_agent_fuzzy_tool_sig(name, args_json)
-        : NULL;
-    if (!sig) {
-        StrBuf sb;
-        sb_init(&sb);
-        sb_puts(&sb, name ? name : "");
-        sb_putc(&sb, '\x1f');
-        sb_puts(&sb, args_json ? args_json : "{}");
-        sig = sb_take(&sb);
-    }
+static char *make_ro_preview(const char *res) {
+    if (!res || !res[0]) return pi_strdup("(empty)");
+    size_t l = strlen(res);
+    size_t cap = l > 360 ? 360 : l;
+    StrBuf sb; sb_init(&sb);
+    sb_putn(&sb, res, cap);
+    if (l > 360) sb_puts(&sb, "\n... (truncated)");
+    return sb_take(&sb);
+}
+
+static int ro_cache_record(RoCallEntry *cache, size_t *count, const char *cwd, const char *name, const char *args_json, const char **preview_out) {
+    if (preview_out) *preview_out = NULL;
+    char *sig = pi_agent_fuzzy_tool_sig_ex(cwd, name, args_json);
     for (size_t i = 0; i < *count; i++) {
         if (cache[i].sig && strcmp(cache[i].sig, sig) == 0) {
             cache[i].hits++;
+            if (preview_out) *preview_out = cache[i].preview;
             free(sig);
             return cache[i].hits;
         }
     }
     if (*count < 16) {
         cache[*count].sig = sig;
+        cache[*count].preview = NULL;
         cache[*count].hits = 1;
         (*count)++;
     } else {
         free(cache[0].sig);
+        free(cache[0].preview);
         for (size_t i = 0; i < 15; i++) cache[i] = cache[i + 1];
         cache[15].sig = sig;
+        cache[15].preview = NULL;
         cache[15].hits = 1;
     }
     return 1;
 }
 
-static int loop_cache_record(RoCallEntry *cache, size_t *count, const char *name, const char *args_json) {
-    char *sig = pi_agent_fuzzy_tool_sig(name, args_json);
+static void ro_cache_set_preview(RoCallEntry *cache, size_t count, const char *cwd, const char *name, const char *args_json, const char *res) {
+    char *sig = pi_agent_fuzzy_tool_sig_ex(cwd, name, args_json);
+    for (size_t i = 0; i < count; i++) {
+        if (cache[i].sig && strcmp(cache[i].sig, sig) == 0) {
+            free(cache[i].preview);
+            cache[i].preview = make_ro_preview(res);
+            break;
+        }
+    }
+    free(sig);
+}
+
+static int loop_cache_record(RoCallEntry *cache, size_t *count, const char *cwd, const char *name, const char *args_json) {
+    char *sig = pi_agent_fuzzy_tool_sig_ex(cwd, name, args_json);
     for (size_t i = 0; i < *count; i++) {
         if (cache[i].sig && strcmp(cache[i].sig, sig) == 0) {
             cache[i].hits++;
@@ -444,12 +624,15 @@ static int loop_cache_record(RoCallEntry *cache, size_t *count, const char *name
     }
     if (*count < 16) {
         cache[*count].sig = sig;
+        cache[*count].preview = NULL;
         cache[*count].hits = 1;
         (*count)++;
     } else {
         free(cache[0].sig);
+        free(cache[0].preview);
         for (size_t i = 0; i < 15; i++) cache[i] = cache[i + 1];
         cache[15].sig = sig;
+        cache[15].preview = NULL;
         cache[15].hits = 1;
     }
     return 1;
@@ -979,11 +1162,45 @@ bool pi_agent_set_cwd(PiAgent *ag, const char *new_cwd, char *err_buf, size_t er
     free(ag->session.cwd);
     ag->session.cwd = pi_strdup(new_cwd);
     ag->ext.ctx.cwd = ag->cwd;
-    pi_session_checkpoint_set_cwd(&ag->session, new_cwd);
+    ag->workspace_missing = false;
+    free(ag->missing_worktree_path);
+    ag->missing_worktree_path = NULL;
+    char branch[128] = {0};
+    detect_git_branch(new_cwd, branch, sizeof(branch));
+    pi_session_checkpoint_set_workspace(&ag->session, new_cwd, branch);
     (void)pi_session_checkpoint_save(&ag->session);
     pi_acp_close(&ag->acp);
     pi_agent_refresh_system(ag);
     return true;
+}
+
+bool pi_agent_apply_session_workspace(PiAgent *ag, StrBuf *warn_out) {
+    if (!ag) return false;
+    const PiTaskCheckpoint *cp = &ag->session.checkpoint;
+    for (size_t i = 0; i < cp->bg_job_count; i++) {
+        const PiSessionBgJob *jb = &cp->bg_jobs[i];
+        pi_bg_jobs_restore_one(jb->id, jb->pid, jb->cwd, jb->cmd, jb->log_path,
+            jb->git_rev, jb->started_ms, jb->running, jb->exit_code);
+    }
+    if (!cp->active_worktree || !cp->active_worktree[0]) {
+        return true;
+    }
+    if (pi_is_dir(cp->active_worktree)) {
+        char *target = pi_strdup(cp->active_worktree);
+        bool ok = pi_agent_set_cwd(ag, target, NULL, 0);
+        free(target);
+        return ok;
+    }
+    ag->workspace_missing = true;
+    free(ag->missing_worktree_path);
+    ag->missing_worktree_path = pi_strdup(cp->active_worktree);
+    if (warn_out) {
+        sb_printf(warn_out,
+            "warning: saved active_worktree '%s' no longer exists. Refusing to silently switch writes to '%s'. Ask the user or run /cwd <dir>.",
+            cp->active_worktree, ag->cwd ? ag->cwd : ".");
+    }
+    pi_agent_refresh_system(ag);
+    return false;
 }
 
 static bool agent_confirm_tool(PiAgent *ag, const char *name, const char *args_json) {
@@ -1029,6 +1246,14 @@ char *pi_agent_exec_tool(PiAgent *ag, const char *name, const char *args_json, b
         if (is_error) *is_error = true;
         return pi_strdup("tool call denied by user");
     }
+    if (ag->workspace_missing && (strcmp(name, "write") == 0 || strcmp(name, "edit") == 0)) {
+        if (is_error) *is_error = true;
+        StrBuf em; sb_init(&em);
+        sb_printf(&em,
+            "error: saved active_worktree '%s' is missing. Ask the user for confirmation or switch workspace via /cwd <dir> before writing files.",
+            ag->missing_worktree_path ? ag->missing_worktree_path : "(unknown)");
+        return sb_take(&em);
+    }
     if (strcmp(name, "codemode") == 0) {
         size_t tcount = 0;
         PiToolDef *tdefs = pi_agent_build_tools(ag, &tcount);
@@ -1048,8 +1273,8 @@ char *pi_agent_exec_tool(PiAgent *ag, const char *name, const char *args_json, b
     if (strcmp(name, "subagent") == 0) {
         return pi_subagent_exec(ag, args_json, is_error);
     }
-    if (strcmp(name, "bash") == 0 && ag->offload_mode[0]) {
-        return pi_tool_bash_ex(ag->cwd, args_json, ag->offload_mode, agent_abort_ptr(ag), is_error);
+    if (strcmp(name, "bash") == 0) {
+        return pi_tool_bash_ex(ag->cwd, args_json, ag->offload_mode[0] ? ag->offload_mode : NULL, agent_abort_ptr(ag), is_error);
     }
     if (pi_goal_is_tool(&ag->goal, name)) {
         char *res = pi_goal_exec_tool(&ag->goal, name, args_json, is_error);
@@ -1073,7 +1298,48 @@ char *pi_agent_exec_tool(PiAgent *ag, const char *name, const char *args_json, b
     if (pi_js_ext_has_tool(&ag->js_ext, name)) {
         return pi_js_ext_exec_tool(&ag->js_ext, name, args_json, is_error);
     }
-    return pi_tools_execute(ag->cwd, &ag->ext, name, args_json, agent_abort_ptr(ag), is_error);
+    {
+        char *res = pi_tools_execute(ag->cwd, &ag->ext, name, args_json, agent_abort_ptr(ag), is_error);
+        if ((!is_error || !*is_error) &&
+            (strcmp(name, "write") == 0 || strcmp(name, "edit") == 0) &&
+            ag->session.checkpoint.active_worktree && ag->session.checkpoint.active_worktree[0]) {
+            char jerr[64];
+            JsonVal *pv = json_parse(args_json ? args_json : "{}", jerr, sizeof(jerr));
+            const char *tpath = pv ? json_get_str(pv, "path", NULL) : NULL;
+            if (tpath && tpath[0]) {
+                char *full = pi_path_resolve(ag->cwd, tpath);
+                char wtr[PATH_MAX] = {0};
+                char fpr[PATH_MAX] = {0};
+                const char *wt_c = realpath(ag->session.checkpoint.active_worktree, wtr) ? wtr : ag->session.checkpoint.active_worktree;
+                char *fp_c = NULL;
+                if (full && realpath(full, fpr)) {
+                    fp_c = pi_strdup(fpr);
+                } else if (full) {
+                    char *sl = strrchr(full, '/');
+                    if (sl && sl > full) {
+                        *sl = '\0';
+                        if (realpath(full, fpr)) fp_c = pi_path_join(fpr, sl + 1);
+                        *sl = '/';
+                    }
+                    if (!fp_c) fp_c = pi_strdup(full);
+                }
+                size_t wl = strlen(wt_c);
+                bool inside = fp_c && pi_starts_with(fp_c, wt_c) && (fp_c[wl] == '\0' || fp_c[wl] == '/');
+                if (!inside && res) {
+                    StrBuf wb; sb_init(&wb);
+                    sb_puts(&wb, res);
+                    sb_printf(&wb, "\n[pi-c workspace warning] Edited path is outside active_worktree '%s'. Confirm checkout target.",
+                        ag->session.checkpoint.active_worktree);
+                    free(res);
+                    res = sb_take(&wb);
+                }
+                free(fp_c);
+                free(full);
+            }
+            json_free(pv);
+        }
+        return res;
+    }
 }
 
 void pi_agent_init(
@@ -1121,6 +1387,7 @@ void pi_agent_init(
         ag->ext.ctx.provider = model->provider;
     }
     pi_session_init(&ag->session, ag->cwd, persistent);
+    pi_session_checkpoint_set_launch_cwd(&ag->session, ag->cwd);
     pi_cm_store_init(&ag->cm_store);
     pi_js_ext_init(&ag->js_ext);
     pi_mcp_init(&ag->mcp);
@@ -1145,6 +1412,7 @@ void pi_agent_free(PiAgent *ag) {
     pi_ext_fire_session_shutdown(&ag->ext);
     pi_js_ext_fire_session_shutdown(&ag->js_ext);
     free(ag->cwd);
+    free(ag->missing_worktree_path);
     free(ag->api_key);
     free(ag->api_key_override);
     free(ag->base_url);
@@ -1624,11 +1892,17 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         bool has_ckpt = pi_session_checkpoint_format(&ag->session, &ckpt_sb);
         char *turn_sys = NULL;
         const char *use_sys = ag->system_prompt;
-        if (ctx_inj.len > 0 || ag->session.pin_count > 0 || has_ckpt) {
+        if (ctx_inj.len > 0 || ag->session.pin_count > 0 || has_ckpt || ag->workspace_missing) {
             StrBuf tsys; sb_init(&tsys);
             if (ag->system_prompt && ag->system_prompt[0]) {
                 sb_puts(&tsys, ag->system_prompt);
                 sb_puts(&tsys, "\n\n");
+            }
+            if (ag->workspace_missing) {
+                sb_printf(&tsys,
+                    "# Workspace Warning\n- Saved active_worktree '%s' is MISSING. Do NOT write or edit files in '%s'. Ask the user how to proceed or switch via /cwd <dir>.\n\n",
+                    ag->missing_worktree_path ? ag->missing_worktree_path : "(unknown)",
+                    ag->cwd ? ag->cwd : ".");
             }
             if (has_ckpt) {
                 sb_puts(&tsys, ckpt_sb.data);
@@ -1975,11 +2249,18 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                             blocked_res[k] = pi_strdup("tool call denied by user");
                         } else {
                             free(t_block);
-                            int rhits = ro_cache_record(ro_cache, &ro_cache_count, bk->name, bk->args_json);
-                            int lhits = loop_cache_record(loop_cache, &loop_cache_count, bk->name, bk->args_json);
+                            const char *prev = NULL;
+                            bool wants_refresh = args_has_refresh(bk->args_json);
+                            int rhits = wants_refresh ? 1 : ro_cache_record(ro_cache, &ro_cache_count, ag->cwd, bk->name, bk->args_json, &prev);
+                            int lhits = loop_cache_record(loop_cache, &loop_cache_count, ag->cwd, bk->name, bk->args_json);
                             if (lhits >= 3 && (lhits % 3) == 0 && lhits > loop_nudge_hits) loop_nudge_hits = lhits;
                             if (rhits >= 3) {
-                                blocked_res[k] = pi_strdup("[pi-c guard: skipped duplicate read-only tool call (already executed twice with no edits in between). Reuse the earlier output in context and proceed with your edit or answer.]");
+                                StrBuf cm; sb_init(&cm);
+                                sb_printf(&cm, "[pi-c cache: repeated equivalent read-only call (#%d) in %s with no edits since. Pass refresh:true to re-read.]",
+                                    rhits, ag->cwd ? ag->cwd : ".");
+                                if (prev && prev[0]) sb_printf(&cm, "\nPrevious result preview:\n%s", prev);
+                                sb_puts(&cm, "\nNext action: reuse the cached result above and proceed to a targeted edit or verification step.");
+                                blocked_res[k] = sb_take(&cm);
                             } else {
                                 pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_start", bk->name, bk->args_json, false);
                                 job_map[k] = (int)runnable;
@@ -2062,21 +2343,34 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 t_block = NULL;
             } else {
                 int rhits = 1;
-                if (is_tracked_readonly_tool(b->name) ||
-                    (strcmp(b->name, "bash") == 0 && is_readonly_inspection_bash_args(b->args_json))) {
-                    rhits = ro_cache_record(ro_cache, &ro_cache_count, b->name, b->args_json);
+                const char *prev = NULL;
+                bool is_ro_call = is_tracked_readonly_tool(b->name) ||
+                    (strcmp(b->name, "bash") == 0 && is_readonly_inspection_bash_args(b->args_json));
+                bool wants_refresh = args_has_refresh(b->args_json);
+                if (is_ro_call) {
+                    if (!wants_refresh) {
+                        rhits = ro_cache_record(ro_cache, &ro_cache_count, ag->cwd, b->name, b->args_json, &prev);
+                    }
                 } else {
                     ro_cache_clear(ro_cache, &ro_cache_count);
                 }
-                if (rhits >= 3) {
-                    res = pi_strdup("[pi-c guard: skipped duplicate read-only tool call (already executed twice with no edits in between). Reuse the earlier output in context and proceed with your edit or answer.]");
+                if (rhits >= 3 && !wants_refresh) {
+                    StrBuf cm; sb_init(&cm);
+                    sb_printf(&cm, "[pi-c cache: repeated equivalent read-only call (#%d) in %s with no edits since. Pass refresh:true to re-read.]",
+                        rhits, ag->cwd ? ag->cwd : ".");
+                    if (prev && prev[0]) sb_printf(&cm, "\nPrevious result preview:\n%s", prev);
+                    sb_puts(&cm, "\nNext action: reuse the cached result above and proceed to a targeted edit or verification step.");
+                    res = sb_take(&cm);
                 } else {
                     pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_start", b->name, b->args_json, false);
                     res = pi_agent_exec_tool(ag, b->name, b->args_json, &is_err);
+                    if (is_ro_call && !is_err && res) {
+                        ro_cache_set_preview(ro_cache, ro_cache_count, ag->cwd, b->name, b->args_json, res);
+                    }
                     if (rhits == 2 && !is_err && res) {
                         StrBuf hm; sb_init(&hm);
                         sb_puts(&hm, res);
-                        sb_puts(&hm, "\n[pi-c hint: this exact read-only call already ran earlier with no file edits since; reuse prior results instead of repeating calls.]");
+                        sb_puts(&hm, "\n[pi-c hint: this equivalent read-only call already ran earlier with no file edits since; reuse prior results instead of repeating calls.]");
                         free(res);
                         res = sb_take(&hm);
                     }
@@ -2118,18 +2412,35 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 const char *bcmd = pv ? json_get_str(pv, "command", NULL) : NULL;
                 if (bcmd && is_test_runner_bash_cmd(bcmd)) {
                     char tsum[160] = {0};
+                    char short_cmd[96] = {0};
+                    char lpath[160] = {0};
+                    shorten_test_cmd_label(bcmd, ag->cwd, short_cmd, sizeof(short_cmd));
                     extract_test_summary_line(res, !is_err, tsum, sizeof(tsum));
-                    pi_session_checkpoint_record_test(&ag->session, bcmd, !is_err, tsum);
+                    (void)write_test_log_file(ag, res, lpath, sizeof(lpath));
+                    pi_session_checkpoint_set_test_ex(&ag->session, ag->cwd, short_cmd, !is_err, tsum, lpath, is_err ? tsum : NULL);
+                    checkpoint_dirty = true;
+                } else if (bcmd && !is_err && is_install_bash_cmd(bcmd)) {
+                    pi_session_checkpoint_set_build_cwd(&ag->session, ag->cwd, "installed");
+                    checkpoint_dirty = true;
+                } else if (bcmd && !is_err && is_build_bash_cmd(bcmd)) {
+                    pi_session_checkpoint_set_build_cwd(&ag->session, ag->cwd, "built");
+                    checkpoint_dirty = true;
+                }
+                if (res && (strstr(res, "job_id=") != NULL || strstr(res, "still running") != NULL)) {
+                    sync_bg_jobs_to_checkpoint(ag);
                     checkpoint_dirty = true;
                 }
                 bool is_ro_b = bcmd && pi_agent_is_readonly_bash(bcmd);
                 json_free(pv);
                 if (is_ro_b || is_err) {
-                    int lhits = loop_cache_record(loop_cache, &loop_cache_count, b->name, b->args_json);
+                    int lhits = loop_cache_record(loop_cache, &loop_cache_count, ag->cwd, b->name, b->args_json);
                     if (lhits >= 3 && (lhits % 3) == 0 && lhits > loop_nudge_hits) loop_nudge_hits = lhits;
                 }
+            } else if (strcmp(b->name, "bash_status") == 0 || strcmp(b->name, "bash_kill") == 0) {
+                sync_bg_jobs_to_checkpoint(ag);
+                checkpoint_dirty = true;
             } else if (is_tracked_readonly_tool(b->name)) {
-                int lhits = loop_cache_record(loop_cache, &loop_cache_count, b->name, b->args_json);
+                int lhits = loop_cache_record(loop_cache, &loop_cache_count, ag->cwd, b->name, b->args_json);
                 if (lhits >= 3 && (lhits % 3) == 0 && lhits > loop_nudge_hits) loop_nudge_hits = lhits;
             }
             if (events && events->on_tool_end) {

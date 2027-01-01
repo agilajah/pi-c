@@ -885,6 +885,12 @@ int main(int argc, char **argv) {
             free(latest);
         }
     }
+    if (fork_opt || session_file || cont_session) {
+        StrBuf wwarn; sb_init(&wwarn);
+        (void)pi_agent_apply_session_workspace(&ag, &wwarn);
+        if (wwarn.len > 0) fprintf(stderr, "%s\n", wwarn.data);
+        sb_free(&wwarn);
+    }
     if (session_id_opt && session_id_opt[0]) {
         free(ag.session.session_id);
         ag.session.session_id = pi_strdup(session_id_opt);
