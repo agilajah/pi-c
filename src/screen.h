@@ -73,4 +73,10 @@ void pi_scroll_up(PiScrollState *st, int lines);
 void pi_scroll_down(PiScrollState *st, int lines);
 int pi_scroll_resolve(PiScrollState *st, int total_lines, int view_h);
 
+/* Pure TUI visual formatting helpers (Antigravity / Claude Code / Pi style) */
+const char *pi_tui_tool_label(const char *tool_name);
+void pi_tui_format_tool_summary(const char *name, const char *args_json, char *out, size_t cap);
+void pi_tui_format_progress_bar(size_t done, size_t total, int width, char *out, size_t cap);
+void pi_tui_format_tok_rate(double tok_per_sec, char *out, size_t cap);
+
 #endif /* PI_SCREEN_H */

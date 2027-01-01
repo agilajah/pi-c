@@ -274,7 +274,31 @@ typedef struct TuiItem {
     bool tool_running;
     bool tool_error;
     int64_t tool_elapsed_ms;
+    int64_t tool_start_ms;
+    bool tool_is_batch;
+    size_t batch_done;
+    size_t batch_total;
+    size_t batch_ok;
+    size_t batch_err;
+    double batch_tok_s;
+    double batch_cost_usd;
+    char pending_todo_action[16];
+    char pending_todo_text[128];
+    int pending_todo_id;
 } TuiItem;
+
+typedef struct TuiWorkerFeedItem {
+    char role[48];
+    bool ok;
+    int64_t elapsed_ms;
+    double tok_per_sec;
+} TuiWorkerFeedItem;
+
+typedef struct TuiStepItem {
+    int id;
+    bool done;
+    char text[128];
+} TuiStepItem;
 
 /* ---------- Slash Commands ---------- */
 typedef struct SlashEntry {
@@ -392,8 +416,29 @@ typedef struct TuiState {
     int64_t first_token_ms;
     int64_t last_render_ms;
     const char *busy_phase;
+    char busy_phase_buf[64];
     int64_t last_ttft_ms;
     int64_t last_total_ms;
+
+    /* Live subagent / swarm progress dock */
+    bool swarm_live;
+    char swarm_label[96];
+    size_t swarm_done;
+    size_t swarm_total;
+    size_t swarm_active;
+    size_t swarm_ok;
+    size_t swarm_err;
+    double swarm_sum_tok_s;
+    double swarm_cost_usd;
+    int64_t swarm_start_ms;
+    int64_t swarm_last_render_ms;
+    TuiWorkerFeedItem swarm_feed[4];
+    size_t swarm_feed_count;
+
+    /* In-session todo checklist mirror for live Steps dock */
+    TuiStepItem tui_todos[32];
+    size_t tui_todo_count;
+    int tui_todo_next_id;
 
     /* Toast message in footer */
     char toast[160];
@@ -535,21 +580,26 @@ static void clear_items(TuiState *ts) {
 }
 
 static void summarize_tool_args(const char *name, const char *args_json, char *out, size_t cap) {
-    out[0] = '\0';
-    if (!args_json || !args_json[0]) return;
-    char err[64];
-    JsonVal *a = json_parse(args_json, err, sizeof(err));
-    if (!a) return;
-    const char *s = json_get_str(a, "command", NULL);
-    if (!s) s = json_get_str(a, "path", NULL);
-    if (!s) s = json_get_str(a, "pattern", NULL);
-    if (!s) s = json_get_str(a, "action", NULL);
-    if (s) {
-        if (name && strcmp(name, "bash") == 0) snprintf(out, cap, "$ %s", s);
-        else snprintf(out, cap, "%s", s);
+    pi_tui_format_tool_summary(name, args_json, out, cap);
+}
+
+static bool is_compact_ro_tool(const char *name) {
+    if (!name || !name[0]) return false;
+    return strcmp(name, "read") == 0 || strcmp(name, "grep") == 0 ||
+           strcmp(name, "find") == 0 || strcmp(name, "ls") == 0 ||
+           strcmp(name, "read_outline") == 0 || strcmp(name, "lsp") == 0 ||
+           strcmp(name, "bash_status") == 0 || strcmp(name, "swarm_read") == 0;
+}
+
+static size_t count_text_lines(const char *s) {
+    if (!s || !s[0]) return 0;
+    size_t n = 1;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\n') n++;
     }
-    json_free(a);
-    for (size_t i = 0; out[i]; i++) if (out[i] == '\n' || out[i] == '\r') out[i] = ' ';
+    size_t l = strlen(s);
+    if (l > 0 && s[l - 1] == '\n' && n > 1) n--;
+    return n;
 }
 
 static void populate_items_from_session(TuiState *ts) {
@@ -890,16 +940,25 @@ static char **build_transcript_lines(const TuiState *ts, int cols, size_t *out_c
             pi_free_wrapped(wl, wn);
             push_buf_line(&lines, &cnt, &cap, "");
         } else if (it->kind == ITEM_THINKING) {
+            size_t tlines = count_text_lines(it->text.data ? it->text.data : "");
             if (!ts->settings.show_thinking) {
                 sb_reset(&tmp);
-                sb_printf(&tmp, "%s\x1b[3m(thinking hidden — ctrl+t to show)%s", PI_FG_DIM, PI_RST);
+                sb_printf(&tmp, "  %s◇ \x1b[3mThought (%zu lines · ctrl+t to show)%s",
+                    PI_FG_DIM, tlines, PI_RST);
                 push_buf_line(&lines, &cnt, &cap, tmp.data);
             } else {
+                bool is_active_think = ts->busy && ((int)i == ts->active_think_idx);
+                if (is_active_think) {
+                    sb_reset(&tmp);
+                    sb_printf(&tmp, "  %s%s Thinking…%s", PI_FG_PURPLE, kSpinner[ts->spinner_frame % 10], PI_RST);
+                    push_buf_line(&lines, &cnt, &cap, tmp.data);
+                }
+                int g_w = inner_w > 2 ? inner_w - 2 : inner_w;
                 size_t wn = 0;
-                char **wl = pi_wrap_text(it->text.data ? it->text.data : "", inner_w, &wn);
+                char **wl = pi_wrap_text(it->text.data ? it->text.data : "", g_w, &wn);
                 for (size_t k = 0; k < wn; k++) {
                     sb_reset(&tmp);
-                    sb_printf(&tmp, "%s\x1b[3m%s%s", PI_FG_DIM, wl[k], PI_RST);
+                    sb_printf(&tmp, "  %s│ \x1b[3m%s%s", PI_FG_DIM, wl[k], PI_RST);
                     push_buf_line(&lines, &cnt, &cap, tmp.data);
                 }
                 pi_free_wrapped(wl, wn);
@@ -917,35 +976,82 @@ static char **build_transcript_lines(const TuiState *ts, int cols, size_t *out_c
             pi_free_wrapped(wl, wn);
             push_buf_line(&lines, &cnt, &cap, "");
         } else if (it->kind == ITEM_TOOL) {
+            const char *label = pi_tui_tool_label(it->tool_name);
+            bool is_compact_ro = !it->tool_running && !it->tool_error &&
+                                 !ts->settings.expand_tools && is_compact_ro_tool(it->tool_name);
+            if (is_compact_ro) {
+                size_t rlines = count_text_lines(it->text.data ? it->text.data : "");
+                StrBuf cl; sb_init(&cl);
+                sb_printf(&cl, "  %s✓%s \x1b[1m%s%s%s",
+                    PI_FG_GREEN, PI_RST, PI_FG_TEXT, label, PI_RST);
+                if (it->tool_summary[0]) {
+                    sb_printf(&cl, " %s%s%s", PI_FG_CYAN, it->tool_summary, PI_RST);
+                }
+                if (rlines > 0) {
+                    sb_printf(&cl, " %s· %zu lines · %.1fs%s",
+                        PI_FG_DIM, rlines, (double)it->tool_elapsed_ms / 1000.0, PI_RST);
+                } else {
+                    sb_printf(&cl, " %s· %.1fs%s",
+                        PI_FG_DIM, (double)it->tool_elapsed_ms / 1000.0, PI_RST);
+                }
+                push_buf_line(&lines, &cnt, &cap, cl.data);
+                sb_free(&cl);
+
+                bool next_is_compact_ro = false;
+                if (i + 1 < ts->item_count) {
+                    const TuiItem *nx = &ts->items[i + 1];
+                    if (nx->kind == ITEM_TOOL && !nx->tool_running && !nx->tool_error &&
+                        !ts->settings.expand_tools && is_compact_ro_tool(nx->tool_name)) {
+                        next_is_compact_ro = true;
+                    }
+                }
+                if (!next_is_compact_ro) push_buf_line(&lines, &cnt, &cap, "");
+                continue;
+            }
+
             const char *bg = it->tool_error ? PI_BG_TOOL_ERR : PI_BG_TOOL_OK;
+            const char *accent = it->tool_running ? PI_FG_AMBER : (it->tool_error ? PI_FG_RED : PI_FG_GREEN);
+            const char *glyph = it->tool_running ? kSpinner[ts->spinner_frame % 10] : (it->tool_error ? "✗" : "✓");
             StrBuf hdr; sb_init(&hdr);
-            sb_printf(&hdr, "\x1b[1m%s%s\x1b[0m%s", it->tool_error ? PI_FG_RED : PI_FG_TEXT, it->tool_name, bg);
+            sb_printf(&hdr, "%s┃%s %s%s%s \x1b[1m%s%s\x1b[0m%s",
+                accent, bg, accent, glyph, bg,
+                it->tool_error ? PI_FG_RED : PI_FG_TEXT, label, bg);
             if (it->tool_summary[0]) {
                 sb_printf(&hdr, " %s%s%s", PI_FG_CYAN, it->tool_summary, bg);
             }
             if (it->tool_running) {
-                sb_printf(&hdr, " %s%s running...%s", PI_FG_AMBER, kSpinner[ts->spinner_frame % 10], bg);
+                int64_t live_ms = it->tool_start_ms > 0 ? (pi_now_ms() - it->tool_start_ms) : 0;
+                if (live_ms < 0) live_ms = 0;
+                sb_printf(&hdr, " %s(%.1fs)%s", PI_FG_AMBER, (double)live_ms / 1000.0, bg);
+            } else if (it->tool_is_batch) {
+                char rbuf[40];
+                pi_tui_format_tok_rate(it->batch_tok_s, rbuf, sizeof(rbuf));
+                sb_printf(&hdr, " %s(%zu/%zu ok", PI_FG_DIM, it->batch_ok, it->batch_total);
+                if (it->batch_err > 0) sb_printf(&hdr, " · %zu err", it->batch_err);
+                if (rbuf[0]) sb_printf(&hdr, " · %s", rbuf);
+                if (it->batch_cost_usd > 0.0005) sb_printf(&hdr, " · $%.3f", it->batch_cost_usd);
+                sb_printf(&hdr, " · %.1fs)%s", (double)it->tool_elapsed_ms / 1000.0, bg);
             } else {
                 sb_printf(&hdr, " %s(%.1fs · ctrl+o to %s)%s",
                     PI_FG_DIM, (double)it->tool_elapsed_ms / 1000.0,
                     ts->settings.expand_tools ? "collapse" : "expand", bg);
             }
-            sb_reset(&tmp); pi_append_padded_line(&tmp, "", bg, cols, 1);
-            push_buf_line(&lines, &cnt, &cap, tmp.data);
             sb_reset(&tmp); pi_append_padded_line(&tmp, hdr.data, bg, cols, 1);
             push_buf_line(&lines, &cnt, &cap, tmp.data);
             sb_free(&hdr);
 
             if (it->text.len > 0) {
+                int b_w = inner_w > 5 ? inner_w - 5 : inner_w;
                 size_t wn = 0;
-                char **wl = pi_wrap_text(it->text.data, inner_w, &wn);
+                char **wl = pi_wrap_text(it->text.data, b_w, &wn);
                 size_t show = wn;
                 size_t start = 0;
                 if (!ts->settings.expand_tools && wn > 4) {
                     start = wn - 4;
                     show = 4;
                     StrBuf el; sb_init(&el);
-                    sb_printf(&el, "%s... (%zu earlier lines, ctrl+o to expand)%s", PI_FG_DIM, start, bg);
+                    sb_printf(&el, "%s┃%s %s├ ... (%zu earlier lines, ctrl+o to expand)%s",
+                        accent, bg, PI_FG_DIM, start, bg);
                     sb_reset(&tmp); pi_append_padded_line(&tmp, el.data, bg, cols, 1);
                     sb_free(&el);
                     push_buf_line(&lines, &cnt, &cap, tmp.data);
@@ -956,18 +1062,17 @@ static char **build_transcript_lines(const TuiState *ts, int cols, size_t *out_c
                     if (!it->tool_error && strcmp(it->tool_name, "edit") == 0) {
                         if (pi_starts_with(dl, "--- ") || pi_starts_with(dl, "- ")) fg = PI_FG_RED;
                         else if (pi_starts_with(dl, "+++ ") || pi_starts_with(dl, "+ ")) fg = PI_FG_GREEN;
-                        else if (pi_starts_with(dl, "Edited ") || pi_starts_with(dl, "Applied ")) fg = PI_FG_CYAN;
+                        else if (pi_starts_with(dl, "@@") || pi_starts_with(dl, "Edited ") || pi_starts_with(dl, "Applied ")) fg = PI_FG_CYAN;
                     }
+                    const char *branch = (k + 1 == show) ? "└" : "├";
                     StrBuf bl; sb_init(&bl);
-                    sb_printf(&bl, "%s%s%s", fg, dl, bg);
+                    sb_printf(&bl, "%s┃%s %s%s %s%s%s", accent, bg, PI_FG_DIM, branch, fg, dl, bg);
                     sb_reset(&tmp); pi_append_padded_line(&tmp, bl.data, bg, cols, 1);
                     sb_free(&bl);
                     push_buf_line(&lines, &cnt, &cap, tmp.data);
                 }
                 pi_free_wrapped(wl, wn);
             }
-            sb_reset(&tmp); pi_append_padded_line(&tmp, "", bg, cols, 1);
-            push_buf_line(&lines, &cnt, &cap, tmp.data);
             push_buf_line(&lines, &cnt, &cap, "");
         } else if (it->kind == ITEM_NOTICE) {
             size_t wn = 0;
@@ -1756,6 +1861,38 @@ static int modal_height(const TuiState *ts) {
 }
 
 /* ---------- Full Frame Render ---------- */
+static void push_dock_top(PiScreen *sc, int cols, const char *title, const char *border_fg) {
+    StrBuf ln; sb_init(&ln);
+    sb_printf(&ln, "%s╭─ %s ", border_fg, title);
+    int w = (int)pi_utf8_display_width(ln.data);
+    int rem = cols - w - 1;
+    if (rem > 0) pi_append_repeat(&ln, "─", rem);
+    sb_printf(&ln, "%s╮%s", border_fg, PI_RST);
+    pi_screen_push_line(sc, ln.data);
+    sb_free(&ln);
+}
+
+static void push_dock_bot(PiScreen *sc, int cols, const char *border_fg) {
+    StrBuf ln; sb_init(&ln);
+    sb_printf(&ln, "%s╰", border_fg);
+    int rem = cols - 2;
+    if (rem > 0) pi_append_repeat(&ln, "─", rem);
+    sb_printf(&ln, "╯%s", PI_RST);
+    pi_screen_push_line(sc, ln.data);
+    sb_free(&ln);
+}
+
+static void push_dock_row(PiScreen *sc, int cols, const char *content, const char *border_fg) {
+    StrBuf ln; sb_init(&ln);
+    sb_printf(&ln, "%s│%s %s", border_fg, PI_RST, content);
+    int w = (int)pi_utf8_display_width(ln.data);
+    int pad = cols - w - 1;
+    if (pad > 0) pi_append_repeat(&ln, " ", pad);
+    sb_printf(&ln, "%s│%s", border_fg, PI_RST);
+    pi_screen_push_line(sc, ln.data);
+    sb_free(&ln);
+}
+
 static void render_frame(TuiState *ts) {
     if (g_resized) {
         g_resized = 0;
@@ -1802,12 +1939,44 @@ static void render_frame(TuiState *ts) {
     int editor_box_h = ed_vis + 2; /* top border + input lines + bottom border */
     size_t qtotal = ts->steer_count + ts->queued_count;
     int queue_h = (int)(qtotal > 3 ? 3 : qtotal);
-    int max_widgets = rows - footer_h - editor_box_h - queue_h - ac_h - mod_h - 2;
-    if (max_widgets < 0) max_widgets = 0;
-    if ((int)w_above_n > max_widgets) w_above_n = (size_t)max_widgets;
-    int rem_widgets = max_widgets - (int)w_above_n;
+
+    /* Measure active background jobs for compact strip */
+    PiBgJobSnapshot bg_snaps[16];
+    size_t bg_n = pi_bg_jobs_snapshot(bg_snaps, 16);
+    size_t bg_running = 0;
+    int first_bg = -1;
+    for (size_t bi = 0; bi < bg_n; bi++) {
+        if (bg_snaps[bi].running) {
+            if (first_bg < 0) first_bg = (int)bi;
+            bg_running++;
+        }
+    }
+
+    /* Measure Steps/Goal dock and Live Swarm dock */
+    bool use_goal_steps = ts->ag->goal.active && ts->ag->goal.item_count > 0;
+    bool use_todo_steps = !use_goal_steps && ts->tui_todo_count > 0;
+    size_t step_total = use_goal_steps ? (size_t)ts->ag->goal.item_count : (use_todo_steps ? ts->tui_todo_count : 0);
+    int step_show = (int)(step_total > 4 ? 4 : step_total);
+    int steps_h = step_show > 0 ? (step_show + 2) : 0;
+
+    int swarm_feed_show = (int)(ts->swarm_feed_count > 2 ? 2 : ts->swarm_feed_count);
+    int swarm_h = (ts->swarm_live && ts->swarm_total > 0) ? (3 + (swarm_feed_show > 0 ? swarm_feed_show : 0) + (ts->swarm_active > 0 ? 1 : 0)) : 0;
+    int bg_h = bg_running > 0 ? 1 : 0;
+
+    /* Preserve at least 4 transcript rows whenever possible */
+    int avail_docks = rows - footer_h - editor_box_h - queue_h - ac_h - mod_h - 4;
+    if (avail_docks < 0) avail_docks = 0;
+    if (swarm_h > avail_docks) swarm_h = 0;
+    avail_docks -= swarm_h;
+    if (steps_h > avail_docks) steps_h = 0;
+    avail_docks -= steps_h;
+    if (bg_h > avail_docks) bg_h = 0;
+    avail_docks -= bg_h;
+
+    if ((int)w_above_n > avail_docks) w_above_n = (size_t)avail_docks;
+    int rem_widgets = avail_docks - (int)w_above_n;
     if ((int)w_below_n > rem_widgets) w_below_n = (size_t)(rem_widgets > 0 ? rem_widgets : 0);
-    int view_h = rows - footer_h - editor_box_h - queue_h - ac_h - mod_h - (int)w_above_n - (int)w_below_n;
+    int view_h = rows - footer_h - editor_box_h - queue_h - ac_h - mod_h - swarm_h - steps_h - bg_h - (int)w_above_n - (int)w_below_n;
     if (view_h < 2) view_h = 2;
 
     size_t tr_n = 0;
@@ -1856,7 +2025,124 @@ static void render_frame(TuiState *ts) {
         sb_free(&ln);
     }
 
-    /* 3b. Extension widgets above editor */
+    /* 3b. Live Swarm / Subagent Progress Card above editor */
+    if (swarm_h > 0) {
+        int64_t el = pi_now_ms() - ts->swarm_start_ms;
+        if (el < 0) el = 0;
+        char rbuf[40];
+        pi_tui_format_tok_rate(ts->swarm_sum_tok_s, rbuf, sizeof(rbuf));
+        StrBuf ttl; sb_init(&ttl);
+        sb_printf(&ttl, "%s%s%s %s%s%s · %zu/%zu",
+            PI_FG_AMBER, kSpinner[ts->spinner_frame % 10], PI_RST,
+            PI_FG_TEXT, ts->swarm_label[0] ? ts->swarm_label : "Subagent", PI_RST,
+            ts->swarm_done, ts->swarm_total);
+        if (ts->swarm_active > 0) sb_printf(&ttl, " · %s%zu active%s", PI_FG_AMBER, ts->swarm_active, PI_RST);
+        sb_printf(&ttl, " · %s%zu ok%s", PI_FG_GREEN, ts->swarm_ok, PI_RST);
+        if (ts->swarm_err > 0) sb_printf(&ttl, " · %s%zu err%s", PI_FG_RED, ts->swarm_err, PI_RST);
+        sb_printf(&ttl, " · %.1fs", (double)el / 1000.0);
+        if (rbuf[0]) sb_printf(&ttl, " · %s%s%s", PI_FG_CYAN, rbuf, PI_RST);
+        push_dock_top(&ts->sc, cols, ttl.data, PI_FG_CYAN);
+        sb_free(&ttl);
+
+        int bar_w = cols / 3;
+        if (bar_w < 10) bar_w = 10;
+        if (bar_w > 28) bar_w = 28;
+        char bar[160];
+        pi_tui_format_progress_bar(ts->swarm_done, ts->swarm_total, bar_w, bar, sizeof(bar));
+        StrBuf brow; sb_init(&brow);
+        sb_printf(&brow, " %s%s%s", PI_FG_CYAN, bar, PI_RST);
+        push_dock_row(&ts->sc, cols, brow.data, PI_FG_CYAN);
+        sb_free(&brow);
+
+        int start_f = (int)ts->swarm_feed_count > swarm_feed_show ? (int)ts->swarm_feed_count - swarm_feed_show : 0;
+        for (int fi = 0; fi < swarm_feed_show; fi++) {
+            const TuiWorkerFeedItem *wf = &ts->swarm_feed[start_f + fi];
+            bool last_row = (fi + 1 == swarm_feed_show) && (ts->swarm_active == 0);
+            char wr[40];
+            pi_tui_format_tok_rate(wf->tok_per_sec, wr, sizeof(wr));
+            StrBuf wrow; sb_init(&wrow);
+            sb_printf(&wrow, " %s%s%s %s%s%s %s",
+                PI_FG_DIM, last_row ? "└" : "├", PI_RST,
+                wf->ok ? PI_FG_GREEN : PI_FG_RED, wf->ok ? "✓" : "✗", PI_RST,
+                wf->role[0] ? wf->role : "worker");
+            sb_printf(&wrow, " %s(%.1fs%s%s)%s", PI_FG_DIM, (double)wf->elapsed_ms / 1000.0,
+                wr[0] ? " · " : "", wr, PI_RST);
+            push_dock_row(&ts->sc, cols, wrow.data, PI_FG_CYAN);
+            sb_free(&wrow);
+        }
+        if (ts->swarm_active > 0) {
+            StrBuf arow; sb_init(&arow);
+            sb_printf(&arow, " %s└%s %s%s %zu active…%s",
+                PI_FG_DIM, PI_RST, PI_FG_AMBER, kSpinner[ts->spinner_frame % 10], ts->swarm_active, PI_RST);
+            push_dock_row(&ts->sc, cols, arow.data, PI_FG_CYAN);
+            sb_free(&arow);
+        }
+        push_dock_bot(&ts->sc, cols, PI_FG_CYAN);
+    }
+
+    /* 3b2. Live Steps / Goal Checklist Dock above editor */
+    if (steps_h > 0) {
+        size_t done_cnt = 0;
+        size_t first_undone = step_total;
+        for (size_t si = 0; si < step_total; si++) {
+            bool d = use_goal_steps ? ts->ag->goal.items[si].done : ts->tui_todos[si].done;
+            if (d) done_cnt++;
+            else if (first_undone == step_total) first_undone = si;
+        }
+        StrBuf ttl; sb_init(&ttl);
+        const char *obj = (use_goal_steps && ts->ag->goal.objective) ? ts->ag->goal.objective : "";
+        sb_printf(&ttl, "%sSteps (%zu/%zu)%s", PI_FG_TEXT, done_cnt, step_total, PI_RST);
+        if (obj[0]) {
+            char oclip[48];
+            snprintf(oclip, sizeof(oclip), "%s", obj);
+            for (size_t oi = 0; oclip[oi]; oi++) if (oclip[oi] == '\n' || oclip[oi] == '\r') oclip[oi] = ' ';
+            sb_printf(&ttl, " · %s%s%s", PI_FG_DIM, oclip, PI_RST);
+        }
+        push_dock_top(&ts->sc, cols, ttl.data, PI_FG_PURPLE);
+        sb_free(&ttl);
+
+        size_t win_start = 0;
+        if (first_undone < step_total && first_undone > 1) win_start = first_undone - 1;
+        if (win_start + (size_t)step_show > step_total) {
+            win_start = step_total > (size_t)step_show ? step_total - (size_t)step_show : 0;
+        }
+        for (int k = 0; k < step_show; k++) {
+            size_t si = win_start + (size_t)k;
+            bool d = use_goal_steps ? ts->ag->goal.items[si].done : ts->tui_todos[si].done;
+            const char *txt = use_goal_steps ? (ts->ag->goal.items[si].text ? ts->ag->goal.items[si].text : "") : ts->tui_todos[si].text;
+            StrBuf srow; sb_init(&srow);
+            if (d) {
+                sb_printf(&srow, " %s✓%s %s%s%s", PI_FG_GREEN, PI_RST, PI_FG_DIM, txt, PI_RST);
+            } else if (si == first_undone) {
+                const char *sym = ts->busy ? kSpinner[ts->spinner_frame % 10] : "▶";
+                sb_printf(&srow, " %s%s%s %s%s%s", ts->busy ? PI_FG_AMBER : PI_FG_CYAN, sym, PI_RST, PI_FG_TEXT, txt, PI_RST);
+            } else {
+                sb_printf(&srow, " %s○ %s%s", PI_FG_DIM, txt, PI_RST);
+            }
+            push_dock_row(&ts->sc, cols, srow.data, PI_FG_PURPLE);
+            sb_free(&srow);
+        }
+        push_dock_bot(&ts->sc, cols, PI_FG_PURPLE);
+    }
+
+    /* 3b3. Active Background Jobs Strip above editor */
+    if (bg_h > 0 && first_bg >= 0) {
+        const PiBgJobSnapshot *jb = &bg_snaps[first_bg];
+        int64_t el = pi_now_ms() - jb->started_ms;
+        if (el < 0) el = 0;
+        StrBuf bgl; sb_init(&bgl);
+        sb_printf(&bgl, "  %s%s%s %s%s%s %s· %.48s (%.1fs)%s",
+            PI_FG_AMBER, kSpinner[ts->spinner_frame % 10], PI_RST,
+            PI_FG_CYAN, jb->id, PI_RST,
+            PI_FG_DIM, jb->cmd[0] ? jb->cmd : "job", (double)el / 1000.0, PI_RST);
+        if (bg_running > 1) {
+            sb_printf(&bgl, "  %s[+%zu more]%s", PI_FG_DIM, bg_running - 1, PI_RST);
+        }
+        pi_screen_push_line(&ts->sc, bgl.data);
+        sb_free(&bgl);
+    }
+
+    /* 3b4. Extension widgets above editor */
     if (w_above_n > 0) {
         StrBuf wl; sb_init(&wl);
         for (size_t wi = 0; wi < w_above_n; wi++) {
@@ -2922,34 +3208,145 @@ static void ev_text_delta(const char *delta, void *ud) {
     }
 }
 
+static void tui_apply_pending_todo(TuiState *ts, const TuiItem *it) {
+    if (!ts || !it || strcmp(it->tool_name, "todo") != 0) return;
+    if (strcmp(it->pending_todo_action, "add") == 0 && it->pending_todo_text[0] && ts->tui_todo_count < 32) {
+        TuiStepItem *st = &ts->tui_todos[ts->tui_todo_count++];
+        st->id = ++ts->tui_todo_next_id;
+        st->done = false;
+        snprintf(st->text, sizeof(st->text), "%s", it->pending_todo_text);
+    } else if (strcmp(it->pending_todo_action, "done") == 0 && it->pending_todo_id > 0) {
+        for (size_t i = 0; i < ts->tui_todo_count; i++) {
+            if (ts->tui_todos[i].id == it->pending_todo_id) {
+                ts->tui_todos[i].done = true;
+                break;
+            }
+        }
+    } else if (strcmp(it->pending_todo_action, "clear") == 0) {
+        ts->tui_todo_count = 0;
+        ts->tui_todo_next_id = 0;
+    }
+}
+
+static void ev_subagent_progress(
+    size_t done,
+    size_t total,
+    size_t active,
+    size_t ok_count,
+    size_t err_count,
+    const char *role,
+    bool last_ok,
+    int64_t elapsed_ms,
+    const PiSubagentStats *stats,
+    void *ud
+) {
+    TuiState *ts = (TuiState *)ud;
+    size_t prev_done = ts->swarm_done;
+    if (!ts->swarm_live) {
+        ts->swarm_live = true;
+        ts->swarm_start_ms = pi_now_ms();
+        ts->swarm_sum_tok_s = 0.0;
+        ts->swarm_cost_usd = 0.0;
+        ts->swarm_feed_count = 0;
+    }
+    ts->swarm_done = done;
+    ts->swarm_total = total;
+    ts->swarm_active = active;
+    ts->swarm_ok = ok_count;
+    ts->swarm_err = err_count;
+    if (done > prev_done && stats) {
+        ts->swarm_sum_tok_s += stats->tok_per_sec;
+        ts->swarm_cost_usd += stats->cost_usd;
+        TuiWorkerFeedItem wf;
+        memset(&wf, 0, sizeof(wf));
+        snprintf(wf.role, sizeof(wf.role), "%s", (role && role[0]) ? role : "worker");
+        wf.ok = last_ok;
+        wf.elapsed_ms = elapsed_ms;
+        wf.tok_per_sec = stats->tok_per_sec;
+        if (ts->swarm_feed_count < 4) {
+            ts->swarm_feed[ts->swarm_feed_count++] = wf;
+        } else {
+            for (size_t i = 0; i < 3; i++) ts->swarm_feed[i] = ts->swarm_feed[i + 1];
+            ts->swarm_feed[3] = wf;
+        }
+    }
+    snprintf(ts->busy_phase_buf, sizeof(ts->busy_phase_buf), "Subagent %zu/%zu", done, total);
+    ts->busy_phase = ts->busy_phase_buf;
+
+    int64_t now = pi_now_ms();
+    if (done == total || now - ts->swarm_last_render_ms >= 33) {
+        ts->swarm_last_render_ms = now;
+        render_frame(ts);
+    }
+}
+
 static void ev_tool_start(const char *id, const char *name, const char *args_json, void *ud) {
     TuiState *ts = (TuiState *)ud;
     ts->active_asst_idx = -1;
     ts->active_think_idx = -1;
-    ts->busy_phase = "Running tool";
-    ts->last_render_ms = pi_now_ms();
+    snprintf(ts->busy_phase_buf, sizeof(ts->busy_phase_buf), "%s", pi_tui_tool_label(name));
+    ts->busy_phase = ts->busy_phase_buf;
+    int64_t now = pi_now_ms();
+    ts->last_render_ms = now;
     TuiItem *it = add_item(ts, ITEM_TOOL, "");
     if (it) {
         snprintf(it->tool_id, sizeof(it->tool_id), "%s", id ? id : "");
         snprintf(it->tool_name, sizeof(it->tool_name), "%s", name ? name : "tool");
         summarize_tool_args(it->tool_name, args_json, it->tool_summary, sizeof(it->tool_summary));
         it->tool_running = true;
+        it->tool_start_ms = now;
+        if (strcmp(it->tool_name, "subagent") == 0) {
+            snprintf(ts->swarm_label, sizeof(ts->swarm_label), "Subagent");
+            ts->swarm_start_ms = now;
+            ts->swarm_sum_tok_s = 0.0;
+            ts->swarm_cost_usd = 0.0;
+            ts->swarm_done = 0;
+            ts->swarm_total = 0;
+            ts->swarm_active = 0;
+            ts->swarm_ok = 0;
+            ts->swarm_err = 0;
+            ts->swarm_feed_count = 0;
+        } else if (strcmp(it->tool_name, "todo") == 0 && args_json && args_json[0]) {
+            char jerr[64];
+            JsonVal *v = json_parse(args_json, jerr, sizeof(jerr));
+            if (v) {
+                snprintf(it->pending_todo_action, sizeof(it->pending_todo_action), "%s", json_get_str(v, "action", ""));
+                snprintf(it->pending_todo_text, sizeof(it->pending_todo_text), "%s", json_get_str(v, "text", ""));
+                it->pending_todo_id = (int)json_get_num(v, "id", 0);
+                json_free(v);
+            }
+        }
     }
     render_frame(ts);
 }
 
 static void ev_tool_end(const char *id, const char *name, const char *result, bool is_error, int64_t elapsed_ms, void *ud) {
-    (void)name;
     TuiState *ts = (TuiState *)ud;
     for (int i = (int)ts->item_count - 1; i >= 0; i--) {
         if (ts->items[i].kind == ITEM_TOOL && id && strcmp(ts->items[i].tool_id, id) == 0) {
-            sb_reset(&ts->items[i].text);
-            sb_puts(&ts->items[i].text, result ? result : "");
-            ts->items[i].tool_running = false;
-            ts->items[i].tool_error = is_error;
-            ts->items[i].tool_elapsed_ms = elapsed_ms;
+            TuiItem *it = &ts->items[i];
+            sb_reset(&it->text);
+            sb_puts(&it->text, result ? result : "");
+            it->tool_running = false;
+            it->tool_error = is_error;
+            it->tool_elapsed_ms = elapsed_ms;
+            if (!is_error && name && strcmp(name, "todo") == 0) {
+                tui_apply_pending_todo(ts, it);
+            }
+            if (name && strcmp(name, "subagent") == 0 && ts->swarm_total > 0) {
+                it->tool_is_batch = true;
+                it->batch_done = ts->swarm_done;
+                it->batch_total = ts->swarm_total;
+                it->batch_ok = ts->swarm_ok;
+                it->batch_err = ts->swarm_err;
+                it->batch_tok_s = ts->swarm_sum_tok_s;
+                it->batch_cost_usd = ts->swarm_cost_usd;
+            }
             break;
         }
+    }
+    if (name && strcmp(name, "subagent") == 0) {
+        ts->swarm_live = false;
     }
     render_frame(ts);
 }
@@ -3482,6 +3879,7 @@ static void run_prompt_turn(TuiState *ts, const char *prompt) {
         .on_tool_end = ev_tool_end,
         .on_turn_end = ev_turn_end,
         .on_error = ev_error,
+        .on_subagent_progress = ev_subagent_progress,
         .on_compact = ev_compact,
         .userdata = ts
     };

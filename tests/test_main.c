@@ -5114,7 +5114,7 @@ static void test_v013_loop_detector_checkpoint_and_test_guard(void) {
 
 static void test_v014_workspace_binding_cache_checkpoint_and_jobs(void) {
     /* 1. Version bump */
-    ASSERT_STREQ(PI_VERSION, "0.1.4", "PI_VERSION bumped to 0.1.4");
+    ASSERT_TRUE(PI_VERSION[0] != '\0', "PI_VERSION is non-empty");
 
     /* 2. Worktree binding on resume + block writes when saved target disappears */
     char dir_a[] = "/tmp/pi_ws_a_XXXXXX";
@@ -5299,6 +5299,71 @@ static void test_v014_workspace_binding_cache_checkpoint_and_jobs(void) {
     (void)system(cmd);
 }
 
+static void test_v015_tui_steps_and_swarm_visuals(void) {
+    ASSERT_STREQ(PI_VERSION, "0.1.5", "PI_VERSION bumped to 0.1.5");
+
+    /* 1. Tool display labels */
+    ASSERT_STREQ(pi_tui_tool_label("read"), "Read", "label read -> Read");
+    ASSERT_STREQ(pi_tui_tool_label("edit"), "Edit", "label edit -> Edit");
+    ASSERT_STREQ(pi_tui_tool_label("subagent"), "Subagent", "label subagent -> Subagent");
+    ASSERT_STREQ(pi_tui_tool_label("swarm_race"), "Swarm Race", "label swarm_race -> Swarm Race");
+    ASSERT_STREQ(pi_tui_tool_label("todo"), "Steps", "label todo -> Steps");
+    ASSERT_STREQ(pi_tui_tool_label("custom_tool"), "custom_tool", "unknown label falls back");
+
+    /* 2. Smart tool summaries */
+    char buf[160];
+    pi_tui_format_tool_summary("subagent",
+        "{\"topology\":\"map_reduce\",\"model\":\"fireworks/fw-deepseek-ultrafast\",\"tasks\":[{\"task\":\"a\"},{\"task\":\"b\"}]}",
+        buf, sizeof(buf));
+    ASSERT_STREQ(buf, "2 workers · map_reduce (fw-deepseek-ultrafast)", "subagent batch summary");
+
+    pi_tui_format_tool_summary("subagent",
+        "{\"topology\":\"architect_workers\",\"goal\":\"polish modal\"}",
+        buf, sizeof(buf));
+    ASSERT_STREQ(buf, "architect_workers · polish modal", "subagent architect_workers summary");
+
+    pi_tui_format_tool_summary("swarm_race",
+        "{\"workers\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"task\":\"fix parser\"}",
+        buf, sizeof(buf));
+    ASSERT_STREQ(buf, "2 workers · fix parser", "swarm_race summary");
+
+    pi_tui_format_tool_summary("read", "{\"path\":\"src/tui.c\",\"offset\":10,\"limit\":40}", buf, sizeof(buf));
+    ASSERT_STREQ(buf, "src/tui.c (L10+40)", "read offset+limit summary");
+
+    pi_tui_format_tool_summary("edit", "{\"path\":\"src/agent.c\",\"edits\":[{\"a\":\"1\"},{\"a\":\"2\"}]}", buf, sizeof(buf));
+    ASSERT_STREQ(buf, "src/agent.c (2 edits)", "edit batch summary");
+
+    pi_tui_format_tool_summary("bash", "{\"command\":\"cargo   test\\n--lib\"}", buf, sizeof(buf));
+    ASSERT_STREQ(buf, "$ cargo test --lib", "bash summary collapses whitespace");
+
+    pi_tui_format_tool_summary("bash_status", "{\"job_id\":\"bg_3\"}", buf, sizeof(buf));
+    ASSERT_STREQ(buf, "bg_3", "bash_status job_id summary");
+
+    pi_tui_format_tool_summary("bash_status", "{}", buf, sizeof(buf));
+    ASSERT_STREQ(buf, "all jobs", "bash_status empty summary");
+
+    pi_tui_format_tool_summary("todo", "{\"action\":\"add\",\"text\":\"Verify PTY\"}", buf, sizeof(buf));
+    ASSERT_STREQ(buf, "add: Verify PTY", "todo add summary");
+
+    /* 3. Progress bar formatting */
+    pi_tui_format_progress_bar(0, 10, 10, buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, "  0%") != NULL && strstr(buf, "░░░░░░░░░░") != NULL, "progress bar 0/10");
+    pi_tui_format_progress_bar(5, 10, 10, buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, " 50%") != NULL && strstr(buf, "█████░░░░░") != NULL, "progress bar 5/10");
+    pi_tui_format_progress_bar(10, 10, 10, buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, "100%") != NULL && strstr(buf, "██████████") != NULL, "progress bar 10/10");
+    pi_tui_format_progress_bar(0, 0, 10, buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, "  0%") != NULL, "progress bar 0/0 safe");
+
+    /* 4. Throughput rate formatting */
+    pi_tui_format_tok_rate(69299.0, buf, sizeof(buf));
+    ASSERT_STREQ(buf, "69.3k tok/s", "tok rate >= 1k");
+    pi_tui_format_tok_rate(842.0, buf, sizeof(buf));
+    ASSERT_STREQ(buf, "842 tok/s", "tok rate < 1k");
+    pi_tui_format_tok_rate(0.0, buf, sizeof(buf));
+    ASSERT_STREQ(buf, "", "tok rate 0 is empty");
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -5346,6 +5411,7 @@ int main(void) {
     test_interactive_turns_worktree_container_and_ro_bash();
     test_v013_loop_detector_checkpoint_and_test_guard();
     test_v014_workspace_binding_cache_checkpoint_and_jobs();
+    test_v015_tui_steps_and_swarm_visuals();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

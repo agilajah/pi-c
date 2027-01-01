@@ -1,4 +1,5 @@
 #include "screen.h"
+#include "json.h"
 #include "settings.h"
 
 #include <limits.h>
@@ -542,4 +543,196 @@ void pi_screen_copy_osc52(const char *text) {
     free(b64);
     write_all(seq.data, seq.len);
     sb_free(&seq);
+}
+
+const char *pi_tui_tool_label(const char *tool_name) {
+    if (!tool_name || !tool_name[0]) return "Tool";
+    if (strcmp(tool_name, "read") == 0) return "Read";
+    if (strcmp(tool_name, "write") == 0) return "Write";
+    if (strcmp(tool_name, "edit") == 0) return "Edit";
+    if (strcmp(tool_name, "bash") == 0) return "Bash";
+    if (strcmp(tool_name, "bash_status") == 0) return "Job Status";
+    if (strcmp(tool_name, "bash_kill") == 0) return "Job Kill";
+    if (strcmp(tool_name, "grep") == 0) return "Grep";
+    if (strcmp(tool_name, "find") == 0) return "Find";
+    if (strcmp(tool_name, "ls") == 0) return "List";
+    if (strcmp(tool_name, "read_outline") == 0) return "Outline";
+    if (strcmp(tool_name, "lsp") == 0) return "LSP";
+    if (strcmp(tool_name, "codemode") == 0) return "CodeMode";
+    if (strcmp(tool_name, "subagent") == 0) return "Subagent";
+    if (strcmp(tool_name, "swarm_spawn") == 0) return "Swarm Spawn";
+    if (strcmp(tool_name, "swarm_wait") == 0) return "Swarm Wait";
+    if (strcmp(tool_name, "swarm_race") == 0) return "Swarm Race";
+    if (strcmp(tool_name, "swarm_pick") == 0) return "Swarm Pick";
+    if (strcmp(tool_name, "swarm_post") == 0) return "Swarm Post";
+    if (strcmp(tool_name, "swarm_read") == 0) return "Swarm Board";
+    if (strcmp(tool_name, "swarm_stop") == 0) return "Swarm Stop";
+    if (strcmp(tool_name, "goal_update") == 0) return "Goal";
+    if (strcmp(tool_name, "goal_complete") == 0) return "Goal Done";
+    if (strcmp(tool_name, "todo") == 0) return "Steps";
+    if (strcmp(tool_name, "web_fetch") == 0) return "Web Fetch";
+    if (strcmp(tool_name, "web_search") == 0) return "Web Search";
+    return tool_name;
+}
+
+static void clean_summary_text(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t w = 0;
+    bool prev_sp = true;
+    for (size_t r = 0; out[r] && w + 1 < cap; r++) {
+        char c = out[r];
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        if (c == ' ') {
+            if (prev_sp) continue;
+            prev_sp = true;
+        } else {
+            prev_sp = false;
+        }
+        out[w++] = c;
+    }
+    while (w > 0 && out[w - 1] == ' ') w--;
+    out[w] = '\0';
+}
+
+static const char *short_model_tail(const char *m) {
+    if (!m || !m[0]) return "";
+    const char *sl = strrchr(m, '/');
+    return (sl && sl[1]) ? sl + 1 : m;
+}
+
+void pi_tui_format_tool_summary(const char *name, const char *args_json, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!args_json || !args_json[0]) return;
+    char err[64];
+    JsonVal *a = json_parse(args_json, err, sizeof(err));
+    if (!a) return;
+    const char *nm = name ? name : "";
+
+    if (strcmp(nm, "subagent") == 0) {
+        JsonVal *tasks = json_obj_get(a, "tasks");
+        size_t tn = json_arr_len(tasks);
+        const char *topo = json_get_str(a, "topology", "");
+        const char *mod = short_model_tail(json_get_str(a, "model", ""));
+        if (strcmp(topo, "architect_workers") == 0) {
+            const char *goal = json_get_str(a, "goal", "");
+            if (goal[0]) snprintf(out, cap, "architect_workers · %s", goal);
+            else snprintf(out, cap, "architect_workers");
+        } else if (tn > 0) {
+            StrBuf sb; sb_init(&sb);
+            sb_printf(&sb, "%zu workers", tn);
+            if (topo[0] && strcmp(topo, "flat") != 0) sb_printf(&sb, " · %s", topo);
+            if (mod[0]) sb_printf(&sb, " (%s)", mod);
+            snprintf(out, cap, "%s", sb.data ? sb.data : "");
+            sb_free(&sb);
+        } else {
+            const char *role = json_get_str(a, "role", "");
+            const char *task = json_get_str(a, "task", "");
+            if (role[0] && task[0]) snprintf(out, cap, "%s: %s", role, task);
+            else if (task[0]) snprintf(out, cap, "%s", task);
+            else if (role[0]) snprintf(out, cap, "%s", role);
+        }
+    } else if (strcmp(nm, "swarm_spawn") == 0 || strcmp(nm, "swarm_race") == 0) {
+        JsonVal *workers = json_obj_get(a, "workers");
+        size_t wn = json_arr_len(workers);
+        const char *task = json_get_str(a, "task", "");
+        if (!task[0]) task = json_get_str(a, "goal", "");
+        const char *wname = json_get_str(a, "name", "");
+        if (wn > 0) {
+            if (task[0]) snprintf(out, cap, "%zu workers · %s", wn, task);
+            else snprintf(out, cap, "%zu workers", wn);
+        } else if (wname[0] && task[0]) {
+            snprintf(out, cap, "%s · %s", wname, task);
+        } else if (task[0]) {
+            snprintf(out, cap, "%s", task);
+        } else if (wname[0]) {
+            snprintf(out, cap, "%s", wname);
+        }
+    } else if (strcmp(nm, "swarm_wait") == 0 || strcmp(nm, "swarm_stop") == 0 ||
+               strcmp(nm, "swarm_pick") == 0 || strcmp(nm, "swarm_post") == 0 ||
+               strcmp(nm, "swarm_read") == 0) {
+        const char *target = json_get_str(a, "target", "");
+        if (!target[0]) target = json_get_str(a, "worker", "");
+        if (!target[0]) target = json_get_str(a, "name", "");
+        if (!target[0]) target = json_get_str(a, "channel", "");
+        const char *msg = json_get_str(a, "message", "");
+        if (!msg[0]) msg = json_get_str(a, "text", "");
+        if (target[0] && msg[0]) snprintf(out, cap, "%s · %s", target, msg);
+        else if (target[0]) snprintf(out, cap, "%s", target);
+        else if (msg[0]) snprintf(out, cap, "%s", msg);
+    } else if (strcmp(nm, "read") == 0) {
+        const char *path = json_get_str(a, "path", "");
+        int off = (int)json_get_num(a, "offset", 0);
+        int lim = (int)json_get_num(a, "limit", 0);
+        if (path[0]) {
+            if (off > 0 && lim > 0) snprintf(out, cap, "%s (L%d+%d)", path, off, lim);
+            else if (off > 0) snprintf(out, cap, "%s (L%d)", path, off);
+            else snprintf(out, cap, "%s", path);
+        }
+    } else if (strcmp(nm, "edit") == 0) {
+        const char *path = json_get_str(a, "path", "");
+        JsonVal *edits = json_obj_get(a, "edits");
+        size_t en = json_arr_len(edits);
+        if (path[0]) {
+            if (en > 0) snprintf(out, cap, "%s (%zu edits)", path, en);
+            else snprintf(out, cap, "%s", path);
+        }
+    } else if (strcmp(nm, "bash") == 0) {
+        const char *cmd = json_get_str(a, "command", "");
+        if (cmd[0]) snprintf(out, cap, "$ %s", cmd);
+    } else if (strcmp(nm, "bash_status") == 0 || strcmp(nm, "bash_kill") == 0) {
+        const char *jid = json_get_str(a, "job_id", "");
+        snprintf(out, cap, "%s", jid[0] ? jid : "all jobs");
+    } else if (strcmp(nm, "todo") == 0 || strcmp(nm, "goal_update") == 0) {
+        const char *act = json_get_str(a, "action", "");
+        const char *txt = json_get_str(a, "text", "");
+        if (act[0] && txt[0]) snprintf(out, cap, "%s: %s", act, txt);
+        else if (act[0]) snprintf(out, cap, "%s", act);
+        else if (txt[0]) snprintf(out, cap, "%s", txt);
+    } else {
+        const char *s = json_get_str(a, "command", NULL);
+        if (!s) s = json_get_str(a, "path", NULL);
+        if (!s) s = json_get_str(a, "pattern", NULL);
+        if (!s) s = json_get_str(a, "url", NULL);
+        if (!s) s = json_get_str(a, "query", NULL);
+        if (!s) s = json_get_str(a, "action", NULL);
+        if (s && s[0]) snprintf(out, cap, "%s", s);
+    }
+
+    json_free(a);
+    clean_summary_text(out, cap);
+}
+
+void pi_tui_format_progress_bar(size_t done, size_t total, int width, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (width < 4) width = 4;
+    if (width > 40) width = 40;
+    int pct = 0;
+    int filled = 0;
+    if (total > 0) {
+        if (done > total) done = total;
+        pct = (int)((done * 100) / total);
+        filled = (int)((done * (size_t)width) / total);
+    }
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < width; i++) {
+        sb_puts(&sb, i < filled ? "█" : "░");
+    }
+    sb_printf(&sb, " %3d%%", pct);
+    snprintf(out, cap, "%s", sb.data ? sb.data : "");
+    sb_free(&sb);
+}
+
+void pi_tui_format_tok_rate(double tok_per_sec, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (tok_per_sec <= 0.0) {
+        out[0] = '\0';
+        return;
+    }
+    if (tok_per_sec >= 1000.0) {
+        snprintf(out, cap, "%.1fk tok/s", tok_per_sec / 1000.0);
+    } else {
+        snprintf(out, cap, "%.0f tok/s", tok_per_sec);
+    }
 }
