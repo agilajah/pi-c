@@ -80,6 +80,18 @@ void pi_tool_bash_batch(
     volatile sig_atomic_t *abort_flag
 );
 
+char *pi_tool_bash_ex(
+    const char *cwd,
+    const char *args_json,
+    const char *offload_mode,
+    volatile sig_atomic_t *abort_flag,
+    bool *is_error
+);
+char *pi_tool_bash_status(const char *args_json, bool *is_error);
+char *pi_tool_bash_kill(const char *args_json, bool *is_error);
+void pi_bg_jobs_cleanup(void);
+bool pi_tool_should_offload_cmd(const char *cmd);
+
 /* Parallel execution of independent read-only tool calls (read/grep/find/ls).
  * All four built-ins are free of shared mutable static state, so they can be
  * executed concurrently from a POSIX pthread worker pool. */

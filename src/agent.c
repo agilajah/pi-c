@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void free_str_arr(char **arr, size_t n) {
     if (!arr) return;
@@ -25,6 +26,7 @@ static bool is_builtin_tool_name(const char *name) {
     if (!name) return false;
     return strcmp(name, "read") == 0 || strcmp(name, "write") == 0 ||
            strcmp(name, "edit") == 0 || strcmp(name, "bash") == 0 ||
+           strcmp(name, "bash_status") == 0 || strcmp(name, "bash_kill") == 0 ||
            strcmp(name, "grep") == 0 || strcmp(name, "find") == 0 ||
            strcmp(name, "ls") == 0 || strcmp(name, "codemode") == 0 ||
            strcmp(name, "subagent") == 0;
@@ -684,6 +686,9 @@ char *pi_agent_exec_tool(PiAgent *ag, const char *name, const char *args_json, b
     if (strcmp(name, "subagent") == 0) {
         return pi_subagent_exec(ag, args_json, is_error);
     }
+    if (strcmp(name, "bash") == 0 && ag->offload_mode[0]) {
+        return pi_tool_bash_ex(ag->cwd, args_json, ag->offload_mode, agent_abort_ptr(ag), is_error);
+    }
     if (pi_goal_is_tool(&ag->goal, name)) {
         char *res = pi_goal_exec_tool(&ag->goal, name, args_json, is_error);
         pi_agent_refresh_system(ag);
@@ -730,6 +735,10 @@ void pi_agent_init(
             double v = atof(mcost);
             if (v > 0.0) ag->max_cost_usd = v;
         }
+        const char *off = getenv("PI_OFFLOAD");
+        if (off && off[0]) {
+            snprintf(ag->offload_mode, sizeof(ag->offload_mode), "%s", off);
+        }
     }
     {
         char *aff = pi_rand_id();
@@ -770,6 +779,7 @@ void pi_agent_init(
 
 void pi_agent_free(PiAgent *ag) {
     if (!ag) return;
+    if (ag->depth == 0) pi_bg_jobs_cleanup();
     pi_ext_fire_session_shutdown(&ag->ext);
     pi_js_ext_fire_session_shutdown(&ag->js_ext);
     free(ag->cwd);
@@ -1027,10 +1037,12 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     pi_context_attach_images(ag->cwd, full_prompt.data, NULL, 0, &umsg);
     pi_session_append_msg(&ag->session, &umsg, NULL);
     pi_msg_free(&umsg);
-    if (ag->depth == 0 && (!ag->session.name || !ag->session.name[0])) {
+    if (ag->depth == 0 && !ag->session.name_is_manual &&
+        (!ag->session.name || !ag->session.name[0] || pi_session_is_trivial_prompt(ag->session.name))) {
         char *auto_title = pi_session_make_title(eff_prompt);
-        if (auto_title && auto_title[0]) {
-            (void)pi_session_set_name(&ag->session, auto_title);
+        if (auto_title && auto_title[0] &&
+            (!ag->session.name || !ag->session.name[0] || !pi_session_is_trivial_prompt(auto_title))) {
+            (void)pi_session_set_auto_name(&ag->session, auto_title);
         }
         free(auto_title);
     }
@@ -1117,6 +1129,13 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     int ext_settle_nudges = 0;
     bool settled = false;
     bool budget_warned = false;
+    char *baseline_tree = NULL;
+    if (ag->depth == 0 && ag->rollback_on_incomplete) {
+        char tbuf[64] = {0};
+        if (pi_git_snapshot_tree(ag->cwd, tbuf, sizeof(tbuf))) {
+            baseline_tree = pi_strdup(tbuf);
+        }
+    }
     int auto_compacts = 0;
     int overflow_retries = 0;
     RoCallEntry ro_cache[16];
@@ -1484,7 +1503,17 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                     }
 
                     if (runnable > 0) {
-                        pi_tool_bash_batch(ag->cwd, jobs, runnable, agent_abort_ptr(ag));
+                        if (ag->offload_mode[0] && strcmp(ag->offload_mode, "noosfera") == 0) {
+                            for (size_t rj = 0; rj < runnable; rj++) {
+                                int64_t bt0 = pi_now_ms();
+                                bool berr = false;
+                                jobs[rj].result = pi_tool_bash_ex(ag->cwd, jobs[rj].args_json, ag->offload_mode, agent_abort_ptr(ag), &berr);
+                                jobs[rj].is_error = berr;
+                                jobs[rj].elapsed_ms = pi_now_ms() - bt0;
+                            }
+                        } else {
+                            pi_tool_bash_batch(ag->cwd, jobs, runnable, agent_abort_ptr(ag));
+                        }
                     }
 
                     for (size_t k = 0; k < run_len; k++) {
@@ -1755,9 +1784,216 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         }
     }
 
+    if (baseline_tree && (ag->hit_max_turns || ag->hit_max_cost)) {
+        char patch_path[128] = {0};
+        if (pi_git_rollback_tree(ag->cwd, baseline_tree, patch_path, sizeof(patch_path))) {
+            char rmsg[256];
+            snprintf(rmsg, sizeof(rmsg), "rolled back incomplete edits (partial patch saved to %s)", patch_path);
+            fprintf(stderr, "warning: %s\n", rmsg);
+            if (err_buf) {
+                if (err_buf->len > 0) sb_putc(err_buf, '\n');
+                sb_puts(err_buf, rmsg);
+            }
+            if (events && events->on_error) events->on_error(rmsg, events->userdata);
+        }
+    }
+    free(baseline_tree);
+
     ro_cache_clear(ro_cache, &ro_cache_count);
     ag->active_events = prev_events;
     return ok;
+}
+
+static void shell_escape_single(const char *s, StrBuf *out) {
+    for (; s && *s; s++) {
+        if (*s == '\'') sb_puts(out, "'\\''");
+        else sb_putc(out, *s);
+    }
+}
+
+bool pi_git_snapshot_tree(const char *cwd, char *tree_out, size_t cap) {
+    if (!cwd || !cwd[0] || !tree_out || cap < 16) return false;
+    tree_out[0] = '\0';
+    StrBuf esc; sb_init(&esc);
+    shell_escape_single(cwd, &esc);
+
+    StrBuf cmd; sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' rev-parse --git-path index </dev/null 2>/dev/null", esc.data);
+    FILE *fp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    if (!fp) { sb_free(&esc); return false; }
+    char idx_rel[512] = {0};
+    bool ok = (fgets(idx_rel, sizeof(idx_rel), fp) != NULL);
+    int rc = pclose(fp);
+    if (!ok || rc != 0) { sb_free(&esc); return false; }
+    pi_trim_inplace(idx_rel);
+    char *idx_abs = pi_path_resolve(cwd, idx_rel);
+
+    char tmp_idx[128];
+    snprintf(tmp_idx, sizeof(tmp_idx), "/tmp/pi_rbi_%ld_%lld", (long)getpid(), (long long)pi_now_ms());
+    if (pi_file_exists(idx_abs)) {
+        size_t sz = 0;
+        char *raw = pi_read_file(idx_abs, &sz);
+        if (raw) {
+            FILE *tf = fopen(tmp_idx, "wb");
+            if (tf) { (void)fwrite(raw, 1, sz, tf); fclose(tf); }
+            free(raw);
+        }
+    }
+    free(idx_abs);
+
+    sb_init(&cmd);
+    sb_printf(&cmd, "GIT_INDEX_FILE='%s' git -C '%s' add -u </dev/null 2>/dev/null && GIT_INDEX_FILE='%s' git -C '%s' write-tree </dev/null 2>/dev/null",
+        tmp_idx, esc.data, tmp_idx, esc.data);
+    FILE *wp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    sb_free(&esc);
+    bool got = false;
+    if (wp) {
+        char hash[64] = {0};
+        if (fgets(hash, sizeof(hash), wp)) {
+            pi_trim_inplace(hash);
+            if (strlen(hash) >= 7) {
+                snprintf(tree_out, cap, "%s", hash);
+                got = true;
+            }
+        }
+        if (pclose(wp) != 0) got = false;
+    }
+    unlink(tmp_idx);
+    return got;
+}
+
+bool pi_git_rollback_tree(const char *cwd, const char *tree_hash, char *patch_out, size_t patch_cap) {
+    if (!cwd || !cwd[0] || !tree_hash || !tree_hash[0]) return false;
+    if (patch_out && patch_cap > 0) patch_out[0] = '\0';
+    StrBuf esc; sb_init(&esc);
+    shell_escape_single(cwd, &esc);
+
+    StrBuf cmd; sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' diff '%s' </dev/null 2>/dev/null", esc.data, tree_hash);
+    FILE *dp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    if (!dp) { sb_free(&esc); return false; }
+
+    StrBuf diff; sb_init(&diff);
+    char buf[2048];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), dp)) > 0) sb_putn(&diff, buf, n);
+    (void)pclose(dp);
+    if (diff.len == 0) {
+        sb_free(&diff);
+        sb_free(&esc);
+        return false;
+    }
+
+    if (patch_out && patch_cap > 0) {
+        snprintf(patch_out, patch_cap, "/tmp/pi_partial_%ld_%lld.patch", (long)getpid(), (long long)pi_now_ms());
+        FILE *pf = fopen(patch_out, "wb");
+        if (pf) { (void)fwrite(diff.data, 1, diff.len, pf); fclose(pf); }
+    }
+    sb_free(&diff);
+
+    sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' checkout '%s' -- . </dev/null >/dev/null 2>&1", esc.data, tree_hash);
+    int rc = system(cmd.data);
+    sb_free(&cmd);
+    sb_free(&esc);
+    return rc == 0;
+}
+
+char *pi_agent_digest_session_title(PiAgent *ag) {
+    if (!ag) return NULL;
+    StrBuf digest_in;
+    sb_init(&digest_in);
+    int user_taken = 0;
+    const char *last_asst = NULL;
+    for (size_t i = 0; i < ag->session.msg_count; i++) {
+        const PiMessage *m = &ag->session.messages[i];
+        for (size_t j = 0; j < m->block_count; j++) {
+            const PiContentBlock *b = &m->blocks[j];
+            if (m->role == PI_ROLE_USER && b->type == PI_BLOCK_TEXT && b->text && user_taken < 4) {
+                char *t = pi_session_make_title(b->text);
+                if (t && !pi_session_is_trivial_prompt(t)) {
+                    sb_printf(&digest_in, "User: %s\n", t);
+                    user_taken++;
+                }
+                free(t);
+            } else if (m->role == PI_ROLE_ASSISTANT && b->type == PI_BLOCK_TEXT && b->text && b->text[0]) {
+                last_asst = b->text;
+            }
+        }
+    }
+    if (last_asst && digest_in.len < 1600) {
+        size_t l = strlen(last_asst);
+        if (l > 300) l = 300;
+        sb_puts(&digest_in, "Assistant: ");
+        sb_putn(&digest_in, last_asst, l);
+        sb_putc(&digest_in, '\n');
+    }
+
+    if (digest_in.len > 0 && ag->model && ag->model->wire != PI_WIRE_ACP &&
+        ((ag->api_key && ag->api_key[0]) || ag->model->wire == PI_WIRE_OPENAI)) {
+        PiMessage req;
+        pi_msg_init(&req, PI_ROLE_USER);
+        pi_msg_add_text(&req, digest_in.data);
+        PiMessage resp;
+        memset(&resp, 0, sizeof(resp));
+        PiUsage u = {0};
+        char *sr = NULL;
+        StrBuf cerr; sb_init(&cerr);
+        const char *sys =
+            "Summarize this coding session's main topic in ONE short plain-text sentence "
+            "(max 65 chars, same language as the user, no quotes, no markdown, no bullet points).";
+        bool ok = pi_provider_stream(
+            ag->model, ag->api_key_override, ag->base_url,
+            sys, &req, 1, NULL, 0, PI_THINK_OFF, NULL,
+            &resp, &u, &sr, NULL, &cerr);
+        pi_msg_free(&req);
+        free(sr);
+        sb_free(&cerr);
+        if (ok) {
+            StrBuf raw; sb_init(&raw);
+            for (size_t j = 0; j < resp.block_count; j++) {
+                if (resp.blocks[j].type == PI_BLOCK_TEXT && resp.blocks[j].text) {
+                    sb_puts(&raw, resp.blocks[j].text);
+                }
+            }
+            pi_msg_free(&resp);
+            if (raw.len > 0) {
+                char *clean = pi_session_make_title(raw.data);
+                sb_free(&raw);
+                if (clean && clean[0]) {
+                    char *t = pi_trim_inplace(clean);
+                    size_t tl = strlen(t);
+                    while (tl > 0 && (t[tl - 1] == '"' || t[tl - 1] == '\'' || t[tl - 1] == '.')) t[--tl] = '\0';
+                    if (*t == '"' || *t == '\'') {
+                        char *unq = pi_strdup(t + 1);
+                        free(clean);
+                        clean = unq;
+                    }
+                    sb_free(&digest_in);
+                    if (clean && clean[0] && !pi_session_is_trivial_prompt(clean)) return clean;
+                }
+                free(clean);
+            }
+        } else {
+            pi_msg_free(&resp);
+        }
+    }
+    sb_free(&digest_in);
+
+    /* Fallback to smart local digest from session metadata */
+    if (ag->session.path && pi_file_exists(ag->session.path)) {
+        PiSessionMeta meta;
+        if (pi_session_read_meta(ag->session.path, &meta)) {
+            char *res = (meta.name && meta.name[0]) ? pi_strdup(meta.name) : NULL;
+            pi_session_free_meta(&meta);
+            if (res) return res;
+        }
+        pi_session_free_meta(&meta);
+    }
+    return NULL;
 }
 
 static size_t estimate_msg_tokens(const PiMessage *m) {

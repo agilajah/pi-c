@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -4781,6 +4782,157 @@ static void test_read_outline_and_max_cost(void) {
     (void)system(git_cmd);
 }
 
+static void test_smart_session_digest(void) {
+    ASSERT_TRUE(pi_session_is_trivial_prompt("hi"), "hi is trivial");
+    ASSERT_TRUE(pi_session_is_trivial_prompt("Who are you?"), "who are you? is trivial");
+    ASSERT_TRUE(pi_session_is_trivial_prompt("tes"), "tes is trivial");
+    ASSERT_TRUE(!pi_session_is_trivial_prompt("Fix drag and drop in tui.c"), "real task is not trivial");
+
+    char dir[] = "/tmp/pi_digest_test_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp for smart session digest");
+    char jpath[512];
+    snprintf(jpath, sizeof(jpath), "%s/v1_test.jsonl", dir);
+    FILE *f = fopen(jpath, "w");
+    ASSERT_TRUE(f != NULL, "create v1 jsonl session");
+    if (f) {
+        fputs("{\"type\":\"header\",\"version\":1,\"id\":\"abc12345\",\"cwd\":\"/tmp\",\"model\":\"m\"}\n", f);
+        fputs("{\"type\":\"message\",\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n", f);
+        fputs("{\"type\":\"message\",\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"Hi!\"}]}\n", f);
+        fputs("{\"type\":\"message\",\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"who are you?\"}]}\n", f);
+        fputs("{\"type\":\"message\",\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"I am pi-c.\"}]}\n", f);
+        fputs("{\"type\":\"message\",\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"Fix drag and drop image path parsing in Ghostty\"}]}\n", f);
+        fputs("{\"type\":\"message\",\"role\":\"assistant\",\"blocks\":[{\"type\":\"tool_call\",\"name\":\"edit\",\"arguments\":{\"path\":\"/repo/src/tui.c\"}}]}\n", f);
+        fclose(f);
+    }
+
+    PiSessionMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    ASSERT_TRUE(pi_session_read_meta(jpath, &meta), "pi_session_read_meta parses v1 header");
+    ASSERT_STREQ(meta.session_id, "abc12345", "v1 header id parsed");
+    ASSERT_TRUE(meta.name && strstr(meta.name, "Fix drag and drop") != NULL,
+                "digest skips hi/who are you? and picks real task");
+    ASSERT_TRUE(meta.name && strstr(meta.name, "[tui.c]") != NULL,
+                "digest appends edited file hint [tui.c]");
+    pi_session_free_meta(&meta);
+
+    /* Manual /name must never be overridden by auto-name */
+    PiSession s;
+    pi_session_init(&s, dir, false);
+    ASSERT_TRUE(pi_session_set_name(&s, "Custom Manual Title"), "set manual name");
+    ASSERT_TRUE(s.name_is_manual, "name_is_manual is set");
+    ASSERT_TRUE(pi_session_set_auto_name(&s, "Auto Digest Title"), "auto name call is safe no-op on manual");
+    ASSERT_TRUE(s.name_is_manual, "name_is_manual stays set");
+    ASSERT_STREQ(s.name, "Custom Manual Title", "manual title preserved");
+    pi_session_free(&s);
+
+    char rm_cmd[640];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\"", dir);
+    (void)system(rm_cmd);
+}
+
+static void test_wave2_bg_jobs_offload_and_rollback(void) {
+    /* 1. Offload classifier */
+    ASSERT_TRUE(pi_tool_should_offload_cmd("cargo test --workspace"), "offload cargo test");
+    ASSERT_TRUE(pi_tool_should_offload_cmd("bun run build"), "offload bun run build");
+    ASSERT_TRUE(pi_tool_should_offload_cmd("npx playwright test"), "offload playwright");
+    ASSERT_TRUE(!pi_tool_should_offload_cmd("ls -la src"), "do not offload ls");
+    ASSERT_TRUE(!pi_tool_should_offload_cmd("git status -sb"), "do not offload git status");
+
+    /* 2. Background bash spawn, status, kill */
+    bool is_err = false;
+    char *start = pi_tool_bash_ex("/tmp", "{\"command\":\"sleep 30\",\"background\":true}", NULL, NULL, &is_err);
+    ASSERT_TRUE(!is_err && start && strstr(start, "job_id") != NULL, "background bash returns job_id");
+    char job_id[64] = {0};
+    if (start) {
+        JsonVal *jv = json_parse(start, NULL, 0);
+        const char *id = json_get_str(jv, "job_id", NULL);
+        if (id) snprintf(job_id, sizeof(job_id), "%s", id);
+        json_free(jv);
+        free(start);
+    }
+    ASSERT_TRUE(job_id[0] != '\0', "parsed background job_id");
+    if (job_id[0]) {
+        char args[128];
+        snprintf(args, sizeof(args), "{\"job_id\":\"%s\",\"tail_lines\":5}", job_id);
+        char *st = pi_tool_bash_status(args, &is_err);
+        ASSERT_TRUE(!is_err && st && strstr(st, "status=running") != NULL, "bg job starts in running state");
+        free(st);
+
+        char *kl = pi_tool_bash_kill(args, &is_err);
+        ASSERT_TRUE(!is_err && kl && strstr(kl, "killed") != NULL, "bg job killed cleanly");
+        free(kl);
+    }
+
+    /* Quick completing bg job */
+    char *quick = pi_tool_bash_ex("/tmp", "{\"command\":\"echo BG_HELLO_OK\",\"background\":true}", NULL, NULL, &is_err);
+    ASSERT_TRUE(!is_err && quick != NULL, "quick bg job starts");
+    char qid[64] = {0};
+    if (quick) {
+        JsonVal *jv = json_parse(quick, NULL, 0);
+        const char *id = json_get_str(jv, "job_id", NULL);
+        if (id) snprintf(qid, sizeof(qid), "%s", id);
+        json_free(jv);
+        free(quick);
+    }
+    if (qid[0]) {
+        char args[128];
+        snprintf(args, sizeof(args), "{\"job_id\":\"%s\"}", qid);
+        bool saw_done = false;
+        for (int i = 0; i < 30; i++) {
+            struct timespec ts = {0, 50000000};
+            nanosleep(&ts, NULL);
+            char *st = pi_tool_bash_status(args, &is_err);
+            if (st && strstr(st, "status=exited") != NULL && strstr(st, "BG_HELLO_OK") != NULL) {
+                saw_done = true;
+                free(st);
+                break;
+            }
+            free(st);
+        }
+        ASSERT_TRUE(saw_done, "quick bg job finishes with captured output");
+    }
+    pi_bg_jobs_cleanup();
+
+    /* 3. Transactional git snapshot & rollback */
+    char dir[] = "/tmp/pi_rollback_test_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp for rollback test");
+    char cmd[640];
+    snprintf(cmd, sizeof(cmd),
+        "git -C \"%s\" init -b main >/dev/null 2>&1 && "
+        "git -C \"%s\" config user.email t@t.local && "
+        "git -C \"%s\" config user.name test && "
+        "printf 'clean\\n' > \"%s/a.txt\" && "
+        "git -C \"%s\" add a.txt && "
+        "git -C \"%s\" commit -m init >/dev/null 2>&1",
+        dir, dir, dir, dir, dir, dir);
+    ASSERT_TRUE(system(cmd) == 0, "init temp git repo for rollback");
+
+    char tree[64] = {0};
+    ASSERT_TRUE(pi_git_snapshot_tree(dir, tree, sizeof(tree)) && tree[0] != '\0',
+                "git snapshot tree succeeds");
+
+    /* Dirty tracked file + add untracked file */
+    char apath[512], bpath[512];
+    snprintf(apath, sizeof(apath), "%s/a.txt", dir);
+    snprintf(bpath, sizeof(bpath), "%s/b_new.txt", dir);
+    FILE *fa = fopen(apath, "w");
+    if (fa) { fputs("broken-half-edit\n", fa); fclose(fa); }
+    FILE *fb = fopen(bpath, "w");
+    if (fb) { fputs("stray-new-file\n", fb); fclose(fb); }
+
+    char patch[512] = {0};
+    ASSERT_TRUE(pi_git_rollback_tree(dir, tree, patch, sizeof(patch)), "git rollback succeeds");
+    char *after = pi_read_file(apath, NULL);
+    ASSERT_STREQ(after, "clean\n", "tracked file restored to snapshot");
+    free(after);
+    ASSERT_TRUE(pi_file_exists(bpath), "pre-existing/untracked file preserved on rollback");
+    ASSERT_TRUE(patch[0] != '\0' && pi_file_exists(patch), "saved patch file exists");
+    if (patch[0]) unlink(patch);
+
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", dir);
+    (void)system(cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4823,6 +4975,8 @@ int main(void) {
     test_human_readable_sessions();
     test_leading_dropped_paths_and_pins();
     test_read_outline_and_max_cost();
+    test_smart_session_digest();
+    test_wave2_bg_jobs_offload_and_rollback();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

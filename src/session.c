@@ -58,6 +58,7 @@ void pi_session_reset(PiSession *s) {
     s->last_entry_id = NULL;
     free(s->name);
     s->name = NULL;
+    s->name_is_manual = false;
     for (size_t i = 0; i < s->pin_count; i++) free(s->pins[i]);
     free(s->pins);
     s->pins = NULL;
@@ -438,13 +439,29 @@ static bool write_msg_jsonl_line(PiSession *s, const PiMessage *msg, const PiUsa
     return ok;
 }
 
-bool pi_session_set_name(PiSession *s, const char *name) {
-    if (!s) return false;
-    if (s->name != name) {
-        char *copy = (name && name[0]) ? pi_strdup(name) : NULL;
-        free(s->name);
-        s->name = copy;
+bool pi_session_is_trivial_prompt(const char *title) {
+    if (!title) return true;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", title);
+    char *t = pi_trim_inplace(buf);
+    size_t l = strlen(t);
+    while (l > 0 && (t[l - 1] == '?' || t[l - 1] == '!' || t[l - 1] == '.' || t[l - 1] == ',' || t[l - 1] == ' ')) {
+        t[--l] = '\0';
     }
+    if (l <= 1) return true;
+    static const char *const kTrivial[] = {
+        "hi", "hey", "hello", "halo", "hai", "yo", "ping", "test", "tes",
+        "cek", "ok", "oke", "okay", "gas", "gass", "yuk", "who are you",
+        "what model are you", "yes", "no", "iya", "ya", "lanjut", "continue",
+        "siap", "mantap", "nice", "thanks", "thx", "makasih", "sip", NULL
+    };
+    for (int i = 0; kTrivial[i]; i++) {
+        if (pi_strcasecmp(t, kTrivial[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool write_session_info_line(PiSession *s, bool is_auto) {
     if (!s->persistent || !s->path) return true;
     char *eid = pi_rand_id();
     char *iso_utc = pi_iso_timestamp_utc();
@@ -459,6 +476,7 @@ bool pi_session_set_name(PiSession *s, const char *name) {
     json_write_escaped(&line, iso_utc);
     sb_puts(&line, ",\"name\":");
     json_write_escaped(&line, s->name ? s->name : "");
+    if (is_auto) sb_puts(&line, ",\"auto\":true");
     sb_putc(&line, '}');
     bool ok = append_jsonl_line(s->path, line.data);
     sb_free(&line);
@@ -466,6 +484,28 @@ bool pi_session_set_name(PiSession *s, const char *name) {
     free(s->last_entry_id);
     s->last_entry_id = eid;
     return ok;
+}
+
+bool pi_session_set_name(PiSession *s, const char *name) {
+    if (!s) return false;
+    if (s->name != name) {
+        char *copy = (name && name[0]) ? pi_strdup(name) : NULL;
+        free(s->name);
+        s->name = copy;
+    }
+    s->name_is_manual = (s->name != NULL);
+    return write_session_info_line(s, false);
+}
+
+bool pi_session_set_auto_name(PiSession *s, const char *name) {
+    if (!s || !name || !name[0]) return false;
+    if (s->name_is_manual) return true;
+    if (s->name && strcmp(s->name, name) == 0) return true;
+    char *copy = pi_strdup(name);
+    free(s->name);
+    s->name = copy;
+    s->name_is_manual = false;
+    return write_session_info_line(s, true);
 }
 
 bool pi_session_rewind(PiSession *s, size_t keep_msg_count) {
@@ -659,6 +699,7 @@ bool pi_session_load(PiSession *s, const char *path) {
                     const char *nm = json_get_str(obj, "name", NULL);
                     free(tmp.name);
                     tmp.name = (nm && nm[0]) ? pi_strdup(nm) : NULL;
+                    tmp.name_is_manual = (tmp.name != NULL) && !json_get_bool(obj, "auto", false);
                 } else if (strcmp(type, "custom") == 0) {
                     valid_records++;
                     const char *ct = json_get_str(obj, "customType", "");
@@ -926,6 +967,50 @@ static char *extract_first_user_text_from_json(JsonVal *obj) {
     return NULL;
 }
 
+static void record_edited_basename(char files[3][64], size_t *count, const char *path) {
+    if (!path || !path[0] || *count >= 3) return;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!base[0]) return;
+    for (size_t i = 0; i < *count; i++) {
+        if (strcmp(files[i], base) == 0) return;
+    }
+    snprintf(files[(*count)++], 64, "%s", base);
+}
+
+static void extract_edited_files_from_json(JsonVal *obj, char files[3][64], size_t *count) {
+    if (!obj || *count >= 3) return;
+    JsonVal *msg_obj = json_obj_get(obj, "message");
+    JsonVal *arr = msg_obj ? json_obj_get(msg_obj, "content") : json_obj_get(obj, "blocks");
+    if (!msg_obj) {
+        if (strcmp(json_get_str(obj, "role", ""), "assistant") != 0) return;
+    } else {
+        if (strcmp(json_get_str(msg_obj, "role", ""), "assistant") != 0) return;
+    }
+    size_t n = json_arr_len(arr);
+    for (size_t i = 0; i < n && *count < 3; i++) {
+        JsonVal *blk = json_arr_get(arr, i);
+        const char *bt = json_get_str(blk, "type", "");
+        if (strcmp(bt, "toolCall") != 0 && strcmp(bt, "tool_call") != 0) continue;
+        const char *nm = json_get_str(blk, "name", "");
+        if (strcmp(nm, "write") != 0 && strcmp(nm, "edit") != 0) continue;
+        JsonVal *args = json_obj_get(blk, "arguments");
+        if (args && args->type == JSON_OBJ) {
+            record_edited_basename(files, count, json_get_str(args, "path", NULL));
+        } else {
+            const char *astr = json_get_str(blk, "args", NULL);
+            if (astr && astr[0]) {
+                char jerr[64];
+                JsonVal *pa = json_parse(astr, jerr, sizeof(jerr));
+                if (pa) {
+                    record_edited_basename(files, count, json_get_str(pa, "path", NULL));
+                    json_free(pa);
+                }
+            }
+        }
+    }
+}
+
 bool pi_session_read_meta(const char *path, PiSessionMeta *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
@@ -937,6 +1022,13 @@ bool pi_session_read_meta(const char *path, PiSessionMeta *out) {
 
     FILE *fp = fopen(path, "r");
     if (!fp) return false;
+
+    char *manual_name = NULL;
+    char *auto_name = NULL;
+    char *best_prompt = NULL;
+    char edited_files[3][64];
+    size_t edited_count = 0;
+    memset(edited_files, 0, sizeof(edited_files));
 
     char *line = NULL;
     size_t cap = 0;
@@ -951,7 +1043,7 @@ bool pi_session_read_meta(const char *path, PiSessionMeta *out) {
         if (!obj) continue;
         valid++;
         const char *type = json_get_str(obj, "type", "");
-        if (strcmp(type, "session") == 0) {
+        if (strcmp(type, "session") == 0 || strcmp(type, "header") == 0) {
             const char *sid = json_get_str(obj, "id", "");
             if (sid[0]) {
                 free(out->session_id);
@@ -960,13 +1052,27 @@ bool pi_session_read_meta(const char *path, PiSessionMeta *out) {
         } else if (strcmp(type, "session_info") == 0) {
             const char *nm = json_get_str(obj, "name", "");
             if (nm[0]) {
-                free(out->name);
-                out->name = pi_strdup(nm);
+                if (json_get_bool(obj, "auto", false)) {
+                    free(auto_name);
+                    auto_name = pi_strdup(nm);
+                } else {
+                    free(manual_name);
+                    manual_name = pi_strdup(nm);
+                }
             }
         } else if (strcmp(type, "message") == 0) {
             out->msg_count++;
-            if (!out->first_prompt) {
-                out->first_prompt = extract_first_user_text_from_json(obj);
+            char *ut = extract_first_user_text_from_json(obj);
+            if (ut) {
+                if (!out->first_prompt) {
+                    out->first_prompt = pi_strdup(ut);
+                }
+                if (!best_prompt && !pi_session_is_trivial_prompt(ut)) {
+                    best_prompt = pi_strdup(ut);
+                }
+                free(ut);
+            } else {
+                extract_edited_files_from_json(obj, edited_files, &edited_count);
             }
         }
         json_free(obj);
@@ -984,12 +1090,43 @@ bool pi_session_read_meta(const char *path, PiSessionMeta *out) {
         free(out->session_id);
         out->session_id = pi_strndup(src, slen);
     }
-    if (!out->name || !out->name[0]) {
-        free(out->name);
-        out->name = (out->first_prompt && out->first_prompt[0])
-            ? pi_strdup(out->first_prompt)
-            : pi_strdup("Untitled session");
+
+    if (manual_name && manual_name[0]) {
+        out->name = manual_name;
+        manual_name = NULL;
+    } else if (auto_name && auto_name[0] && !pi_session_is_trivial_prompt(auto_name)) {
+        out->name = auto_name;
+        auto_name = NULL;
+    } else if (best_prompt && best_prompt[0]) {
+        if (edited_count > 0) {
+            StrBuf sb;
+            sb_init(&sb);
+            sb_puts(&sb, best_prompt);
+            StrBuf files_sb;
+            sb_init(&files_sb);
+            for (size_t i = 0; i < edited_count; i++) {
+                if (!pi_icontains(best_prompt, edited_files[i])) {
+                    if (files_sb.len > 0) sb_puts(&files_sb, ", ");
+                    sb_puts(&files_sb, edited_files[i]);
+                }
+            }
+            if (files_sb.len > 0 && sb.len + files_sb.len + 3 <= 76) {
+                sb_printf(&sb, " [%s]", files_sb.data);
+            }
+            sb_free(&files_sb);
+            out->name = sb_take(&sb);
+        } else {
+            out->name = best_prompt;
+            best_prompt = NULL;
+        }
+    } else if (out->first_prompt && out->first_prompt[0]) {
+        out->name = pi_strdup(out->first_prompt);
+    } else {
+        out->name = pi_strdup("Untitled session");
     }
+    free(manual_name);
+    free(auto_name);
+    free(best_prompt);
     return valid > 0;
 }
 

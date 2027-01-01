@@ -1,6 +1,7 @@
 #include "subagent.h"
 #include "agent.h"
 #include "json.h"
+#include "settings.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -776,6 +777,148 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
     if (default_timeout > 600000) default_timeout = 600000;
 
     JsonVal *tasks = json_obj_get(args, "tasks");
+    const char *topo = json_get_str(args, "topology", "");
+    if (strcmp(topo, "architect_workers") == 0) {
+        const char *goal = json_get_str(args, "goal", NULL);
+        if (!goal || !goal[0]) goal = json_get_str(args, "task", NULL);
+        if (!goal || !goal[0]) {
+            json_free(args);
+            if (is_error) *is_error = true;
+            return pi_strdup("architect_workers requires 'goal' (or 'task')");
+        }
+        char *goal_copy = pi_strdup(goal);
+        char *arch_prov = json_get_str(args, "architect_provider", NULL) ? pi_strdup(json_get_str(args, "architect_provider", NULL)) : NULL;
+        char *arch_mod = json_get_str(args, "architect_model", NULL) ? pi_strdup(json_get_str(args, "architect_model", NULL)) : NULL;
+        char *wrk_prov = json_get_str(args, "worker_provider", NULL) ? pi_strdup(json_get_str(args, "worker_provider", NULL)) : NULL;
+        char *wrk_mod = json_get_str(args, "worker_model", NULL) ? pi_strdup(json_get_str(args, "worker_model", NULL)) : NULL;
+        char *verify_cmd = json_get_str(args, "verify_cmd", NULL) ? pi_strdup(json_get_str(args, "verify_cmd", NULL)) : NULL;
+        int max_fix = (int)json_get_num(args, "max_fix_rounds", 1);
+        if (max_fix < 0) max_fix = 0;
+        if (max_fix > 2) max_fix = 2;
+        int wrk_turns = (int)json_get_num(args, "worker_max_turns", 10);
+        if (wrk_turns < 2) wrk_turns = 2;
+        if (wrk_turns > 30) wrk_turns = 30;
+        json_free(args);
+
+        if (!wrk_prov && !wrk_mod && pi_auth_status("fireworks-ai", NULL) != PI_AUTH_NONE) {
+            wrk_prov = pi_strdup("fireworks-ai");
+            wrk_mod = pi_strdup("fw-deepseek-ultrafast");
+        }
+
+        /* Stage 1: Architect plans disjoint write_paths + worker contracts */
+        StrBuf arch_task; sb_init(&arch_task);
+        sb_printf(&arch_task,
+            "You are the Architect. Inspect the codebase and break this goal into independent parallel edit tasks.\n"
+            "Return ONLY valid JSON (no prose) matching:\n"
+            "{\"plan\":\"short summary\",\"workers\":[{\"role\":\"label\",\"write_paths\":[\"rel/path.c\"],\"task\":\"exact edit instructions\"}]}\n"
+            "Every worker's write_paths MUST be strictly disjoint.\n\nGoal:\n%s",
+            goal_copy);
+        bool arch_err = false;
+        PiSubagentStats arch_st; memset(&arch_st, 0, sizeof(arch_st));
+        char *arch_out = run_single_subagent(parent, arch_task.data, "architect", arch_prov, arch_mod, NULL, "readonly", 8, &arch_st, &arch_err);
+        sb_free(&arch_task);
+        parent->session.total_usage.cost_usd += arch_st.cost_usd;
+
+        /* Extract JSON object from architect output (strip optional ```json fences) */
+        JsonVal *plan_json = NULL;
+        if (!arch_err && arch_out && arch_out[0]) {
+            const char *jb = strchr(arch_out, '{');
+            const char *je = strrchr(arch_out, '}');
+            if (jb && je && je > jb) {
+                char *jstr = pi_strndup(jb, (size_t)(je - jb + 1));
+                char jerr[128];
+                plan_json = json_parse(jstr, jerr, sizeof(jerr));
+                free(jstr);
+            }
+        }
+        JsonVal *workers = plan_json ? json_obj_get(plan_json, "workers") : NULL;
+        size_t wn = (workers && workers->type == JSON_ARR) ? json_arr_len(workers) : 0;
+        if (!plan_json || wn == 0) {
+            StrBuf out; sb_init(&out);
+            sb_printf(&out, "[architect_workers: architect failed to produce valid workers JSON]\n%s", arch_out ? arch_out : "(empty)");
+            json_free(plan_json); free(arch_out);
+            free(goal_copy); free(arch_prov); free(arch_mod); free(wrk_prov); free(wrk_mod); free(verify_cmd);
+            if (is_error) *is_error = true;
+            return sb_take(&out);
+        }
+
+        /* Stage 2: Execute parallel workers via disjoint write_paths batch */
+        StrBuf batch; sb_init(&batch);
+        sb_puts(&batch, "{\"tasks\":[");
+        for (size_t i = 0; i < wn; i++) {
+            if (i > 0) sb_putc(&batch, ',');
+            JsonVal *w = json_arr_get(workers, i);
+            sb_puts(&batch, "{\"role\":");
+            json_write_escaped(&batch, json_get_str(w, "role", "worker"));
+            sb_puts(&batch, ",\"task\":");
+            json_write_escaped(&batch, json_get_str(w, "task", ""));
+            if (wrk_prov) { sb_puts(&batch, ",\"provider\":"); json_write_escaped(&batch, wrk_prov); }
+            if (wrk_mod) { sb_puts(&batch, ",\"model\":"); json_write_escaped(&batch, wrk_mod); }
+            sb_printf(&batch, ",\"max_turns\":%d", wrk_turns);
+            JsonVal *wps = json_obj_get(w, "write_paths");
+            if (wps && wps->type == JSON_ARR && json_arr_len(wps) > 0) {
+                sb_puts(&batch, ",\"write_paths\":[");
+                for (size_t k = 0; k < json_arr_len(wps); k++) {
+                    if (k > 0) sb_putc(&batch, ',');
+                    JsonVal *wp = json_arr_get(wps, k);
+                    json_write_escaped(&batch, (wp && wp->type == JSON_STR && wp->str_val) ? wp->str_val : "");
+                }
+                sb_putc(&batch, ']');
+            }
+            sb_putc(&batch, '}');
+        }
+        sb_puts(&batch, "]}");
+        const char *plan_text = json_get_str(plan_json, "plan", "");
+        char *plan_copy = pi_strdup(plan_text ? plan_text : "");
+        json_free(plan_json);
+        free(arch_out);
+
+        bool w_err = false;
+        char *w_out = pi_subagent_exec(parent, batch.data, &w_err);
+        sb_free(&batch);
+
+        /* Stage 3: Verify + targeted fix loop */
+        bool verify_ok = true;
+        int fix_rounds = 0;
+        char *last_verify = NULL;
+        if (verify_cmd && verify_cmd[0]) {
+            for (;;) {
+                StrBuf vaj; sb_init(&vaj);
+                sb_puts(&vaj, "{\"command\":");
+                json_write_escaped(&vaj, verify_cmd);
+                sb_puts(&vaj, ",\"timeout_ms\":180000}");
+                bool verr = false;
+                free(last_verify);
+                last_verify = pi_tool_bash_ex(parent->cwd, vaj.data, parent->offload_mode, parent->abort_ptr ? parent->abort_ptr : &parent->abort_flag, &verr);
+                sb_free(&vaj);
+                verify_ok = !verr;
+                if (verify_ok || fix_rounds >= max_fix || parent_aborted(parent)) break;
+                fix_rounds++;
+                StrBuf ftask; sb_init(&ftask);
+                sb_printf(&ftask,
+                    "Fix the verification failure below for goal: %s\n\nCommand: %s\nOutput:\n%.4000s",
+                    goal_copy, verify_cmd, last_verify ? last_verify : "");
+                bool ferr = false;
+                PiSubagentStats fst; memset(&fst, 0, sizeof(fst));
+                char *fout = run_single_subagent(parent, ftask.data, "fixer", wrk_prov, wrk_mod, NULL, "all", wrk_turns, &fst, &ferr);
+                sb_free(&ftask);
+                free(fout);
+                parent->session.total_usage.cost_usd += fst.cost_usd;
+            }
+        }
+
+        StrBuf res; sb_init(&res);
+        sb_printf(&res, "[architect_workers: %zu workers, verify=%s, fix_rounds=%d]\nPlan: %s\n\n%s",
+            wn, verify_cmd ? (verify_ok ? "PASS" : "FAIL") : "skipped", fix_rounds,
+            plan_copy, w_out ? w_out : "");
+        if (last_verify && verify_cmd) {
+            sb_printf(&res, "\n\n--- verify (%s) ---\n%.2000s", verify_ok ? "PASS" : "FAIL", last_verify);
+        }
+        if ((w_err || !verify_ok) && is_error) *is_error = true;
+        free(plan_copy); free(w_out); free(last_verify);
+        free(goal_copy); free(arch_prov); free(arch_mod); free(wrk_prov); free(wrk_mod); free(verify_cmd);
+        return sb_take(&res);
+    }
     if (tasks && tasks->type == JSON_ARR && json_arr_len(tasks) > 0) {
         size_t n = json_arr_len(tasks);
         if (n > PI_MAX_PARALLEL_SUBAGENTS) n = PI_MAX_PARALLEL_SUBAGENTS;

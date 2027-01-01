@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PI_C_VERSION PI_VERSION
@@ -36,7 +37,8 @@ static void print_usage(void) {
         "  pi ext <list|new <name>|add <file.c>> [--global]\n\n"
         "Options:\n"
         "  -p, --print                     Run prompt once, print reply to stdout, exit\n"
-        "      --mode <text|json|rpc>      Select output/control interface\n"
+        "      --mode <text|json|rpc|ag-ui> Select output/control interface\n"
+        "      --ag-ui                     Stream structured AG-UI JSONL events\n"
         "      --tui-mode <fullscreen|regular>  Select fullscreen TUI or inline REPL\n"
         "      --start-mode <name>         default | plan | review | fast\n"
         "      --fast                      Fast agent invocation (skip MCP, ext, skills, templates, session; thinking=off)\n"
@@ -58,6 +60,8 @@ static void print_usage(void) {
         "      --max-cost <USD>            Hard cost brake (exit 3 when reached, env PI_MAX_COST)\n"
         "      --summary-only              Print compact summary only (full log in /tmp/pi_run_*.log)\n"
         "      --json-summary              Print single-line JSON summary (full log in /tmp/pi_run_*.log)\n"
+        "      --offload <noosfera|none>   Offload heavy bash commands to Noosfera Cloud\n"
+        "      --rollback-on-incomplete    Snapshot & rollback git tree on max_turns/max_cost\n"
         "  -e, --extension <file.js>       Load a plain JS extension in embedded QuickJS\n"
         " -ne, --no-extensions             Disable auto-discovered extensions\n"
         "      --skill <path>              Load an additional skill directory or SKILL.md\n"
@@ -490,6 +494,9 @@ int main(int argc, char **argv) {
     bool verbose = false;
     bool summary_only = false;
     bool json_summary = false;
+    bool ag_ui_mode = false;
+    bool rollback_on_incomplete = false;
+    const char *offload_opt = NULL;
     double max_cost_opt = 0.0;
     const char *theme_path_opt = NULL;
     const char *use_theme_opt = NULL;
@@ -627,6 +634,13 @@ int main(int argc, char **argv) {
         } else if (!stop_opts && strcmp(a, "--json-summary") == 0) {
             json_summary = true;
             print_mode = true;
+        } else if (!stop_opts && strcmp(a, "--ag-ui") == 0) {
+            ag_ui_mode = true;
+            print_mode = true;
+        } else if (!stop_opts && strcmp(a, "--offload") == 0 && i + 1 < argc) {
+            offload_opt = argv[++i];
+        } else if (!stop_opts && strcmp(a, "--rollback-on-incomplete") == 0) {
+            rollback_on_incomplete = true;
         } else if (!stop_opts && (strcmp(a, "-e") == 0 || strcmp(a, "--extension") == 0) && i + 1 < argc && js_ext_count < 32) {
             js_exts[js_ext_count++] = argv[++i];
         } else if (!stop_opts && strcmp(a, "--export") == 0 && i + 1 < argc) {
@@ -677,17 +691,50 @@ int main(int argc, char **argv) {
     if (resume_list) {
         size_t n = 0;
         char **list = pi_session_list(cwd, &n);
-        if (n == 0) printf("No saved sessions for %s\n", cwd);
-        for (size_t i = 0; i < n; i++) {
-            PiSessionMeta meta;
-            memset(&meta, 0, sizeof(meta));
-            (void)pi_session_read_meta(list[i], &meta);
-            const char *sid = (meta.session_id && meta.session_id[0]) ? meta.session_id : "-";
-            char short_id[12];
-            snprintf(short_id, sizeof(short_id), "%.8s", sid);
-            const char *nm = (meta.name && meta.name[0]) ? meta.name : "Untitled session";
-            printf("%-10s  %-52s  (%3zu msgs)  %s\n", short_id, nm, meta.msg_count, list[i]);
-            pi_session_free_meta(&meta);
+        if (n == 0) {
+            printf("No saved sessions for %s\n", cwd);
+        } else {
+            PiSessionMeta *metas = calloc(n, sizeof(PiSessionMeta));
+            if (metas) {
+                for (size_t i = 0; i < n; i++) {
+                    (void)pi_session_read_meta(list[i], &metas[i]);
+                }
+                /* Sort newest-first by mtime_sec */
+                for (size_t i = 0; i < n; i++) {
+                    for (size_t j = i + 1; j < n; j++) {
+                        if (metas[j].mtime_sec > metas[i].mtime_sec) {
+                            PiSessionMeta tmp = metas[i];
+                            metas[i] = metas[j];
+                            metas[j] = tmp;
+                        }
+                    }
+                }
+                time_t now = time(NULL);
+                bool compact_tty = isatty(STDOUT_FILENO) && !verbose;
+                for (size_t i = 0; i < n; i++) {
+                    PiSessionMeta *meta = &metas[i];
+                    const char *sid = (meta->session_id && meta->session_id[0]) ? meta->session_id : "-";
+                    char short_id[12];
+                    snprintf(short_id, sizeof(short_id), "%.8s", sid);
+                    const char *nm = (meta->name && meta->name[0]) ? meta->name : "Untitled session";
+                    char age[16];
+                    long diff = (meta->mtime_sec > 0 && now > (time_t)meta->mtime_sec)
+                        ? (long)(now - (time_t)meta->mtime_sec) : 0;
+                    if (diff < 60) snprintf(age, sizeof(age), "now");
+                    else if (diff < 3600) snprintf(age, sizeof(age), "%ldm ago", diff / 60);
+                    else if (diff < 86400) snprintf(age, sizeof(age), "%ldh ago", diff / 3600);
+                    else snprintf(age, sizeof(age), "%ldd ago", diff / 86400);
+                    if (compact_tty) {
+                        printf("%-9s %-7s (%3zu msgs)  %s\n", short_id, age, meta->msg_count, nm);
+                    } else {
+                        printf("%-9s %-7s (%3zu msgs)  %-52s  %s\n",
+                            short_id, age, meta->msg_count, nm,
+                            meta->path ? meta->path : "-");
+                    }
+                    pi_session_free_meta(meta);
+                }
+                free(metas);
+            }
         }
         pi_session_free_list(list, n);
         sb_free(&prompt_sb);
@@ -720,7 +767,8 @@ int main(int argc, char **argv) {
 
     bool is_rpc = (strcmp(mode, "rpc") == 0);
     bool is_json = (strcmp(mode, "json") == 0);
-    bool interactive = !print_mode && !is_rpc && !is_json && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    bool is_ag_ui = ag_ui_mode || (strcmp(mode, "ag-ui") == 0);
+    bool interactive = !print_mode && !is_rpc && !is_json && !is_ag_ui && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
 
     PiAgent ag;
     pi_agent_init(&ag, cwd, model, api_key_opt, thinking, !no_session, interactive);
@@ -775,6 +823,11 @@ int main(int argc, char **argv) {
     if (max_turns_set) ag.max_turns = max_turns_opt;
     else if (goal_opt && goal_opt[0]) ag.max_turns = 128;
     if (max_cost_opt > 0.0) ag.max_cost_usd = max_cost_opt;
+    if (rollback_on_incomplete) ag.rollback_on_incomplete = true;
+    if (offload_opt) {
+        if (strcmp(offload_opt, "none") == 0) ag.offload_mode[0] = '\0';
+        else snprintf(ag.offload_mode, sizeof(ag.offload_mode), "%s", offload_opt);
+    }
     if (goal_opt && goal_opt[0]) {
         pi_goal_start(&ag.goal, goal_opt);
     }
@@ -872,7 +925,14 @@ int main(int argc, char **argv) {
             : NULL;
         sb_free(&combined);
 
-        if (is_json) {
+        if (is_ag_ui) {
+            if (!expanded || !expanded[0]) {
+                fprintf(stderr, "error: --ag-ui/--mode ag-ui requires a prompt\n");
+                rc = 1;
+            } else {
+                rc = pi_run_ag_ui(&ag, expanded);
+            }
+        } else if (is_json) {
             if (!expanded || !expanded[0]) {
                 fprintf(stderr, "error: --mode json requires a prompt\n");
                 rc = 1;

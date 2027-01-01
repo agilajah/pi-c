@@ -65,6 +65,8 @@ typedef struct PiAgent {
     PiTemplateSet templates;
     int max_turns;
     double max_cost_usd;
+    bool rollback_on_incomplete;
+    char offload_mode[32];
     int depth;
     int call_tool_depth;
     const PiAgentEvents *active_events;
@@ -131,5 +133,12 @@ bool pi_agent_is_context_overflow_error(const char *err_msg);
 
 /* Estimate total tokens currently in ag->session.messages. */
 size_t pi_agent_estimate_tokens(const PiAgent *ag);
+
+/* Digest a 1-sentence human-readable session title (AI when available, else local). */
+char *pi_agent_digest_session_title(PiAgent *ag);
+
+/* Snapshot & rollback helpers for transactional incomplete-run recovery. */
+bool pi_git_snapshot_tree(const char *cwd, char *tree_out, size_t cap);
+bool pi_git_rollback_tree(const char *cwd, const char *tree_hash, char *patch_out, size_t patch_cap);
 
 #endif /* PI_AGENT_H */

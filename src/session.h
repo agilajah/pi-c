@@ -9,6 +9,7 @@ typedef struct PiSession {
     char *path;
     char *session_id;
     char *name;
+    bool name_is_manual;
     char *cwd;
     char *last_entry_id;
     bool persistent;
@@ -37,6 +38,7 @@ typedef struct PiSessionMeta {
 } PiSessionMeta;
 
 char *pi_session_make_title(const char *prompt);
+bool pi_session_is_trivial_prompt(const char *title);
 bool pi_session_read_meta(const char *path, PiSessionMeta *out);
 void pi_session_free_meta(PiSessionMeta *m);
 
@@ -57,6 +59,7 @@ bool pi_session_add_pin(PiSession *s, const char *text);
 bool pi_session_remove_pin(PiSession *s, size_t idx_1based);
 void pi_session_clear_pins(PiSession *s);
 bool pi_session_set_name(PiSession *s, const char *name);
+bool pi_session_set_auto_name(PiSession *s, const char *name);
 bool pi_session_fork(PiSession *s, const char *model_id, char *err_buf, size_t err_cap);
 bool pi_session_rewind(PiSession *s, size_t keep_msg_count);
 void pi_session_clear_messages(PiSession *s);

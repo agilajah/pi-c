@@ -42,12 +42,14 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -422,6 +424,12 @@ typedef struct TuiState {
     size_t steer_count;
     char *queued_prompts[16];
     size_t queued_count;
+
+    /* Background AI 1-sentence session title digest */
+    int title_fd;
+    pid_t title_pid;
+    int title_ai_count;
+    StrBuf title_buf;
 
     char last_ui_title[128];
     bool quit;
@@ -2607,6 +2615,113 @@ static void tui_submit_busy_line(TuiState *ts, const char *tr, bool force_follow
     sb_free(&drop_rw);
 }
 
+static void tui_maybe_start_title_digest(TuiState *ts) {
+    if (!ts || !ts->ag || ts->ag->session.name_is_manual || ts->ag->abort_flag) return;
+    if (ts->title_fd >= 0 || ts->ag->session.msg_count < 2) return;
+    if (!ts->ag->model || ts->ag->model->wire == PI_WIRE_ACP) return;
+    if (ts->title_ai_count >= 2) return;
+    if (ts->title_ai_count == 1 && ts->ag->session.msg_count < 12) return;
+
+    bool has_nontrivial = false;
+    for (size_t i = 0; i < ts->ag->session.msg_count; i++) {
+        const PiMessage *m = &ts->ag->session.messages[i];
+        if (m->role != PI_ROLE_USER) continue;
+        for (size_t j = 0; j < m->block_count; j++) {
+            if (m->blocks[j].type == PI_BLOCK_TEXT && m->blocks[j].text) {
+                char *t = pi_session_make_title(m->blocks[j].text);
+                if (t && !pi_session_is_trivial_prompt(t)) has_nontrivial = true;
+                free(t);
+            }
+            if (has_nontrivial) break;
+        }
+        if (has_nontrivial) break;
+    }
+    if (!has_nontrivial) return;
+
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]); close(fds[1]);
+        return;
+    }
+    if (pid == 0) {
+        if (setsid() < 0) (void)setpgid(0, 0);
+        close(fds[0]);
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        pi_set_poll_tick(NULL, NULL);
+        char *title = pi_agent_digest_session_title(ts->ag);
+        if (title && title[0]) {
+            size_t len = strlen(title);
+            size_t off = 0;
+            while (off < len) {
+                ssize_t w = write(fds[1], title + off, len - off);
+                if (w <= 0) break;
+                off += (size_t)w;
+            }
+        }
+        free(title);
+        close(fds[1]);
+        _exit(0);
+    }
+    close(fds[1]);
+    (void)fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    ts->title_fd = fds[0];
+    ts->title_pid = pid;
+    ts->title_ai_count++;
+    sb_reset(&ts->title_buf);
+}
+
+static bool tui_poll_title_digest(TuiState *ts) {
+    if (!ts || ts->title_fd < 0) return false;
+    char buf[256];
+    bool eof = false;
+    for (;;) {
+        ssize_t n = read(ts->title_fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (ts->title_buf.len < 256) {
+                size_t take = (size_t)n;
+                if (ts->title_buf.len + take > 256) take = 256 - ts->title_buf.len;
+                sb_putn(&ts->title_buf, buf, take);
+            }
+        } else if (n == 0) {
+            eof = true;
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) eof = true;
+            break;
+        }
+    }
+    if (!eof) return false;
+    close(ts->title_fd);
+    ts->title_fd = -1;
+    if (ts->title_pid > 0) {
+        int st = 0;
+        (void)waitpid(ts->title_pid, &st, 0);
+        ts->title_pid = -1;
+    }
+    bool updated = false;
+    if (ts->title_buf.len > 0 && !ts->ag->session.name_is_manual) {
+        char *tr = pi_trim_inplace(ts->title_buf.data);
+        if (tr[0] && !pi_session_is_trivial_prompt(tr)) {
+            (void)pi_session_set_auto_name(&ts->ag->session, tr);
+            updated = true;
+        }
+    }
+    sb_reset(&ts->title_buf);
+    return updated;
+}
+
 /* ---------- Live Polling During Streaming / Bash ---------- */
 static void tui_poll_tick(void *ud) {
     TuiState *ts = (TuiState *)ud;
@@ -2752,6 +2867,7 @@ static void tui_poll_tick(void *ud) {
         }
     }
 
+    if (tui_poll_title_digest(ts)) need_redraw = true;
     if (pi_theme_check_reload()) need_redraw = true;
     if (need_redraw || g_resized) render_frame(ts);
 }
@@ -3376,6 +3492,7 @@ static void run_prompt_turn(TuiState *ts, const char *prompt) {
     ts->active_think_idx = -1;
     ts->active_asst_idx = -1;
     render_frame(ts);
+    tui_maybe_start_title_digest(ts);
 }
 
 static void run_slash_command(TuiState *ts, const char *line) {
@@ -3429,7 +3546,19 @@ static void run_slash_command(TuiState *ts, const char *line) {
             add_item(ts, ITEM_ERROR, ferr);
         }
     } else if (strcmp(copy, "name") == 0) {
-        if (args[0]) {
+        if (strcmp(args, "auto") == 0) {
+            char *dt = pi_agent_digest_session_title(ts->ag);
+            if (dt && dt[0]) {
+                ts->ag->session.name_is_manual = false;
+                (void)pi_session_set_auto_name(&ts->ag->session, dt);
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Digested title: %s", dt);
+                set_toast(ts, msg);
+            } else {
+                add_item(ts, ITEM_NOTICE, "Not enough conversation yet to digest a title.");
+            }
+            free(dt);
+        } else if (args[0]) {
             pi_session_set_name(&ts->ag->session, args);
             char msg[128];
             snprintf(msg, sizeof(msg), "Session named: %s", args);
@@ -3931,8 +4060,11 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
     ts.argv0 = argv0;
     ts.active_think_idx = -1;
     ts.active_asst_idx = -1;
+    ts.title_fd = -1;
+    ts.title_pid = -1;
     sb_init(&ts.editor);
     sb_init(&ts.paste_buf);
+    sb_init(&ts.title_buf);
     sb_init(&ts.modal_query);
     sb_init(&ts.ctx_summary);
     sb_init(&ts.skill_summary);
@@ -3999,6 +4131,7 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
         }
         bool toast_now = (pi_now_ms() < ts.toast_until_ms && ts.toast[0]);
         if (toast_was_active && !toast_now) dirty = true;
+        if (tui_poll_title_digest(&ts)) dirty = true;
         if (g_resized || pi_theme_check_reload()) dirty = true;
         if (dirty) {
             update_autocomplete(&ts);
@@ -4203,6 +4336,17 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
 
     pi_screen_leave(&ts.sc);
 
+    if (ts.title_fd >= 0) {
+        close(ts.title_fd);
+        ts.title_fd = -1;
+    }
+    if (ts.title_pid > 0) {
+        (void)kill(ts.title_pid, SIGTERM);
+        int wst = 0;
+        (void)waitpid(ts.title_pid, &wst, WNOHANG);
+        ts.title_pid = -1;
+    }
+    sb_free(&ts.title_buf);
     clear_items(&ts);
     sb_free(&ts.editor);
     sb_free(&ts.paste_buf);

@@ -572,6 +572,186 @@ int pi_run_json(PiAgent *ag, const char *prompt) {
     return ag->hit_max_cost ? 3 : (ag->hit_max_turns ? 2 : (ok ? 0 : 1));
 }
 
+/* ---------- Standardized AG-UI / Nala live event stream ---------- */
+typedef struct AgUiCtx {
+    PiAgent *ag;
+    char pending_edit_path[512];
+    char pending_edit_id[64];
+} AgUiCtx;
+
+static void agui_turn_start(int turn, void *ud) {
+    (void)ud;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"event\":\"turn_started\",\"ts_ms\":%lld,\"turn\":%d}", (long long)pi_now_ms(), turn);
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void agui_text_delta(const char *delta, void *ud) {
+    (void)ud;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"event\":\"text_delta\",\"ts_ms\":%lld,\"delta\":", (long long)pi_now_ms());
+    json_write_escaped(&sb, delta ? delta : "");
+    sb_putc(&sb, '}');
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void agui_think_delta(const char *delta, void *ud) {
+    (void)ud;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"event\":\"thinking_delta\",\"ts_ms\":%lld,\"delta\":", (long long)pi_now_ms());
+    json_write_escaped(&sb, delta ? delta : "");
+    sb_putc(&sb, '}');
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void agui_tool_start(const char *id, const char *name, const char *args_json, void *ud) {
+    AgUiCtx *ctx = (AgUiCtx *)ud;
+    if (ctx && name && (strcmp(name, "write") == 0 || strcmp(name, "edit") == 0)) {
+        char jerr[64];
+        JsonVal *v = json_parse(args_json ? args_json : "{}", jerr, sizeof(jerr));
+        const char *p = v ? json_get_str(v, "path", NULL) : NULL;
+        if (p && p[0]) {
+            snprintf(ctx->pending_edit_id, sizeof(ctx->pending_edit_id), "%s", id ? id : "");
+            snprintf(ctx->pending_edit_path, sizeof(ctx->pending_edit_path), "%s", p);
+        }
+        json_free(v);
+    }
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"event\":\"tool_running\",\"ts_ms\":%lld,\"id\":", (long long)pi_now_ms());
+    json_write_escaped(&sb, id ? id : "");
+    sb_puts(&sb, ",\"name\":");
+    json_write_escaped(&sb, name ? name : "");
+    sb_puts(&sb, ",\"args\":");
+    write_json_args_obj(&sb, args_json);
+    sb_putc(&sb, '}');
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void agui_tool_end(const char *id, const char *name, const char *result, bool is_error, int64_t elapsed_ms, void *ud) {
+    AgUiCtx *ctx = (AgUiCtx *)ud;
+    if (!is_error && ctx && name && (strcmp(name, "write") == 0 || strcmp(name, "edit") == 0)) {
+        if (ctx->pending_edit_path[0] && (!id || strcmp(ctx->pending_edit_id, id) == 0)) {
+            StrBuf fe; sb_init(&fe);
+            sb_printf(&fe, "{\"event\":\"file_edited\",\"ts_ms\":%lld,\"path\":", (long long)pi_now_ms());
+            json_write_escaped(&fe, ctx->pending_edit_path);
+            sb_puts(&fe, ",\"tool\":");
+            json_write_escaped(&fe, name);
+            sb_putc(&fe, '}');
+            json_emit_line(fe.data);
+            sb_free(&fe);
+            ctx->pending_edit_path[0] = '\0';
+        }
+    }
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"event\":\"tool_done\",\"ts_ms\":%lld,\"id\":", (long long)pi_now_ms());
+    json_write_escaped(&sb, id ? id : "");
+    sb_puts(&sb, ",\"name\":");
+    json_write_escaped(&sb, name ? name : "");
+    sb_printf(&sb, ",\"is_error\":%s,\"elapsed_ms\":%lld,\"result\":",
+        is_error ? "true" : "false", (long long)elapsed_ms);
+    json_write_escaped(&sb, result ? result : "");
+    sb_putc(&sb, '}');
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void agui_turn_end(const PiUsage *usage, const char *stop_reason, void *ud) {
+    AgUiCtx *ctx = (AgUiCtx *)ud;
+    double total_cost = (ctx && ctx->ag) ? ctx->ag->session.total_usage.cost_usd : 0.0;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"event\":\"cost_tick\",\"ts_ms\":%lld,\"stop_reason\":", (long long)pi_now_ms());
+    json_write_escaped(&sb, stop_reason ? stop_reason : "stop");
+    sb_printf(&sb, ",\"turn_cost\":%.6f,\"total_cost\":%.6f,\"input\":%lld,\"output\":%lld,\"cache_read\":%lld}",
+        usage ? usage->cost_usd : 0.0, total_cost,
+        usage ? (long long)usage->input_tokens : 0LL,
+        usage ? (long long)usage->output_tokens : 0LL,
+        usage ? (long long)usage->cache_read_tokens : 0LL);
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void agui_error(const char *msg, void *ud) {
+    (void)ud;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"event\":\"error\",\"ts_ms\":%lld,\"message\":", (long long)pi_now_ms());
+    json_write_escaped(&sb, msg ? msg : "unknown error");
+    sb_putc(&sb, '}');
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void agui_worker_progress(
+    size_t done, size_t total, size_t active, size_t ok_count, size_t err_count,
+    const char *role, bool last_ok, int64_t elapsed_ms, const PiSubagentStats *stats, void *ud
+) {
+    (void)ud;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"event\":\"worker_progress\",\"ts_ms\":%lld,\"done\":%zu,\"total\":%zu,\"active\":%zu,\"ok\":%zu,\"err\":%zu,\"role\":",
+        (long long)pi_now_ms(), done, total, active, ok_count, err_count);
+    json_write_escaped(&sb, role ? role : "worker");
+    sb_printf(&sb, ",\"last_ok\":%s,\"elapsed_ms\":%lld,\"cost_usd\":%.6f}",
+        last_ok ? "true" : "false", (long long)elapsed_ms, stats ? stats->cost_usd : 0.0);
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+static void agui_compact(const char *summary, size_t dropped, size_t kept, bool is_auto, void *ud) {
+    (void)ud;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"event\":\"compaction\",\"ts_ms\":%lld,\"auto\":%s,\"dropped\":%zu,\"kept\":%zu,\"summary\":",
+        (long long)pi_now_ms(), is_auto ? "true" : "false", dropped, kept);
+    json_write_escaped(&sb, summary ? summary : "");
+    sb_putc(&sb, '}');
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
+int pi_run_ag_ui(PiAgent *ag, const char *prompt) {
+    StrBuf start; sb_init(&start);
+    sb_printf(&start, "{\"event\":\"run_started\",\"ts_ms\":%lld,\"session_id\":", (long long)pi_now_ms());
+    json_write_escaped(&start, ag->session.session_id ? ag->session.session_id : "");
+    sb_puts(&start, ",\"provider\":");
+    json_write_escaped(&start, ag->model ? ag->model->provider : "");
+    sb_puts(&start, ",\"model\":");
+    json_write_escaped(&start, ag->model ? ag->model->id : "");
+    sb_putc(&start, '}');
+    json_emit_line(start.data);
+    sb_free(&start);
+
+    AgUiCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ag = ag;
+    PiAgentEvents ev = {
+        .on_turn_start = agui_turn_start,
+        .on_text_delta = agui_text_delta,
+        .on_thinking_delta = agui_think_delta,
+        .on_tool_start = agui_tool_start,
+        .on_tool_end = agui_tool_end,
+        .on_turn_end = agui_turn_end,
+        .on_error = agui_error,
+        .on_subagent_progress = agui_worker_progress,
+        .on_compact = agui_compact,
+        .userdata = &ctx
+    };
+    StrBuf err; sb_init(&err);
+    bool ok = pi_agent_prompt(ag, prompt, &ev, NULL, &err);
+    sb_free(&err);
+
+    int exit_code = ag->hit_max_cost ? 3 : (ag->hit_max_turns ? 2 : (ok ? 0 : 1));
+    const char *status = ag->hit_max_cost ? "max_cost"
+                       : (ag->hit_max_turns ? "max_turns" : (ok ? "ok" : "error"));
+    StrBuf done; sb_init(&done);
+    sb_printf(&done, "{\"event\":\"done\",\"ts_ms\":%lld,\"ok\":%s,\"status\":\"%s\",\"exit_code\":%d,\"total_cost\":%.6f}",
+        (long long)pi_now_ms(), ok ? "true" : "false", status, exit_code, ag->session.total_usage.cost_usd);
+    json_emit_line(done.data);
+    sb_free(&done);
+    return exit_code;
+}
+
 /* ---------- RPC State & Serialization ---------- */
 static void emit_get_state_response(RpcState *rpc, const char *id) {
     PiAgent *ag = rpc->ag;
