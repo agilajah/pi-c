@@ -62,6 +62,7 @@ static void print_usage(void) {
         "      --json-summary              Print single-line JSON summary (full log in /tmp/pi_run_*.log)\n"
         "      --offload <noosfera|none>   Offload heavy bash commands to Noosfera Cloud\n"
         "      --rollback-on-incomplete    Snapshot & rollback git tree on max_turns/max_cost\n"
+        "      --metrics-out <path>        Export task metrics JSON (no secrets) on exit\n"
         "  -e, --extension <file.js>       Load a plain JS extension in embedded QuickJS\n"
         " -ne, --no-extensions             Disable auto-discovered extensions\n"
         "      --skill <path>              Load an additional skill directory or SKILL.md\n"
@@ -496,6 +497,7 @@ int main(int argc, char **argv) {
     bool json_summary = false;
     bool ag_ui_mode = false;
     bool rollback_on_incomplete = false;
+    const char *metrics_out = NULL;
     const char *offload_opt = NULL;
     double max_cost_opt = 0.0;
     const char *theme_path_opt = NULL;
@@ -641,6 +643,8 @@ int main(int argc, char **argv) {
             offload_opt = argv[++i];
         } else if (!stop_opts && strcmp(a, "--rollback-on-incomplete") == 0) {
             rollback_on_incomplete = true;
+        } else if (!stop_opts && strcmp(a, "--metrics-out") == 0 && i + 1 < argc) {
+            metrics_out = argv[++i];
         } else if (!stop_opts && (strcmp(a, "-e") == 0 || strcmp(a, "--extension") == 0) && i + 1 < argc && js_ext_count < 32) {
             js_exts[js_ext_count++] = argv[++i];
         } else if (!stop_opts && strcmp(a, "--export") == 0 && i + 1 < argc) {
@@ -967,6 +971,12 @@ int main(int argc, char **argv) {
             rc = pi_run_tui(&ag, expanded, argv0);
         }
         free(expanded);
+    }
+
+    if (metrics_out && metrics_out[0]) {
+        if (!pi_agent_export_metrics(&ag, metrics_out)) {
+            fprintf(stderr, "warning: failed to export metrics to %s\n", metrics_out);
+        }
     }
 
     pi_agent_free(&ag);

@@ -4,6 +4,7 @@
 #include "packages.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -241,6 +242,562 @@ bool pi_agent_is_readonly_bash(const char *cmd) {
         }
     }
     return seg_count > 0;
+}
+
+static uint64_t agent_fnv1a64(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!s) return h;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool is_test_runner_bash_cmd(const char *cmd);
+static char *unwrap_shell_wrapper(const char *cmd, const char *cwd);
+static void sync_bg_jobs_to_checkpoint(PiAgent *ag);
+static void emit_state_event(const PiAgent *ag, const char *kind, const char *payload_json);
+
+const char *pi_agent_tool_purpose_class(const char *name, const char *args_json) {
+    if (!name || !name[0]) return NULL;
+    if (strcmp(name, "read") == 0) return "file_read";
+    if (strcmp(name, "grep") == 0 || strcmp(name, "find") == 0 || strcmp(name, "ls") == 0) return "code_search";
+    if (strcmp(name, "lsp_definition") == 0 || strcmp(name, "lsp_references") == 0 ||
+        strcmp(name, "lsp_diagnostics") == 0 || strcmp(name, "read_outline") == 0) return "code_inspect";
+    if (strcmp(name, "bash") != 0) return NULL;
+
+    char jerr[64];
+    JsonVal *v = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
+    const char *cmd = v ? json_get_str(v, "command", NULL) : NULL;
+    const char *cls = NULL;
+    if (cmd && cmd[0] && pi_agent_is_readonly_bash(cmd) &&
+        !is_test_runner_bash_cmd(cmd) &&
+        !pi_icontains(cmd, "ps ") && !pi_icontains(cmd, "pgrep")) {
+        char *unw = unwrap_shell_wrapper(cmd, NULL);
+        if (pi_icontains(unw, "pwd") || pi_icontains(unw, "rev-parse") ||
+            pi_icontains(unw, "worktree") || pi_icontains(unw, "git branch")) {
+            cls = "workspace_inspect";
+        } else if (pi_icontains(unw, "git status") || pi_icontains(unw, "git diff") ||
+                   pi_icontains(unw, "git log")) {
+            cls = "git_status";
+        } else if (pi_icontains(unw, "ls") || pi_icontains(unw, "find") ||
+                   pi_icontains(unw, "rg ") || pi_icontains(unw, "grep") ||
+                   pi_icontains(unw, "cat ") || pi_icontains(unw, "head") ||
+                   pi_icontains(unw, "tail")) {
+            cls = "code_search";
+        }
+        free(unw);
+    }
+    json_free(v);
+    return cls;
+}
+
+bool pi_agent_detect_cycle_history(
+    const char *const *sigs,
+    const char *const *purposes,
+    const uint64_t *res_hashes,
+    size_t count,
+    char *reason_out,
+    size_t reason_cap
+) {
+    if (reason_out && reason_cap > 0) reason_out[0] = '\0';
+    if (!sigs || !purposes || !res_hashes || count < 3) return false;
+
+    /* Pattern 1: 3+ identical (sig, result_hash) in history without progress. */
+    const char *last_sig = sigs[count - 1];
+    uint64_t last_hash = res_hashes[count - 1];
+    if (last_sig && last_sig[0]) {
+        int same_cnt = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (sigs[i] && strcmp(sigs[i], last_sig) == 0 && res_hashes[i] == last_hash) {
+                same_cnt++;
+            }
+        }
+        if (same_cnt >= 3) {
+            if (reason_out && reason_cap > 0) {
+                snprintf(reason_out, reason_cap,
+                    "repeated equivalent call (%s) %d times with identical output",
+                    (purposes[count - 1] && purposes[count - 1][0]) ? purposes[count - 1] : "read",
+                    same_cnt);
+            }
+            return true;
+        }
+    }
+
+    /* Pattern 2: alternating A -> B -> A -> B cycle sharing same non-NULL purpose with unchanged outputs. */
+    if (count >= 4) {
+        size_t i0 = count - 4, i1 = count - 3, i2 = count - 2, i3 = count - 1;
+        const char *p = purposes[i3];
+        if (p && p[0] &&
+            purposes[i0] && strcmp(purposes[i0], p) == 0 &&
+            purposes[i1] && strcmp(purposes[i1], p) == 0 &&
+            purposes[i2] && strcmp(purposes[i2], p) == 0 &&
+            sigs[i0] && sigs[i1] && sigs[i2] && sigs[i3] &&
+            strcmp(sigs[i0], sigs[i2]) == 0 &&
+            strcmp(sigs[i1], sigs[i3]) == 0 &&
+            strcmp(sigs[i0], sigs[i1]) != 0 &&
+            res_hashes[i0] == res_hashes[i2] &&
+            res_hashes[i1] == res_hashes[i3]) {
+            if (reason_out && reason_cap > 0) {
+                snprintf(reason_out, reason_cap,
+                    "alternating A->B->A->B %s cycle with unchanged outputs", p);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct LoopHistBuf {
+    char *sigs[24];
+    char *purposes[24];
+    uint64_t hashes[24];
+    size_t count;
+} LoopHistBuf;
+
+static void loop_hist_clear(LoopHistBuf *hb) {
+    if (!hb) return;
+    for (size_t i = 0; i < hb->count; i++) {
+        free(hb->sigs[i]);
+        free(hb->purposes[i]);
+    }
+    memset(hb, 0, sizeof(*hb));
+}
+
+static bool loop_hist_record(
+    LoopHistBuf *hb,
+    const char *cwd,
+    const char *name,
+    const char *args_json,
+    const char *result_text,
+    char *reason_out,
+    size_t reason_cap
+) {
+    if (!hb) return false;
+    const char *purpose = pi_agent_tool_purpose_class(name, args_json);
+    if (!purpose) return false;
+    char *sig = pi_agent_fuzzy_tool_sig_ex(cwd, name, args_json);
+    uint64_t h = agent_fnv1a64(result_text ? result_text : "");
+    if (hb->count == 24) {
+        free(hb->sigs[0]);
+        free(hb->purposes[0]);
+        for (size_t i = 0; i < 23; i++) {
+            hb->sigs[i] = hb->sigs[i + 1];
+            hb->purposes[i] = hb->purposes[i + 1];
+            hb->hashes[i] = hb->hashes[i + 1];
+        }
+        hb->count = 23;
+    }
+    hb->sigs[hb->count] = sig;
+    hb->purposes[hb->count] = pi_strdup(purpose);
+    hb->hashes[hb->count] = h;
+    hb->count++;
+    return pi_agent_detect_cycle_history(
+        (const char *const *)hb->sigs,
+        (const char *const *)hb->purposes,
+        hb->hashes,
+        hb->count,
+        reason_out,
+        reason_cap
+    );
+}
+
+static void detect_git_head_short(const char *dir, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!dir || !dir[0] || cap < 2) return;
+    StrBuf esc; sb_init(&esc);
+    for (const char *s = dir; *s; s++) {
+        if (*s == '\'') sb_puts(&esc, "'\\''");
+        else sb_putc(&esc, *s);
+    }
+    StrBuf cmd; sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' rev-parse --short HEAD </dev/null 2>/dev/null", esc.data);
+    FILE *fp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    sb_free(&esc);
+    if (fp) {
+        if (fgets(out, (int)cap, fp)) pi_trim_inplace(out);
+        (void)pclose(fp);
+    }
+}
+
+static bool detect_git_toplevel(const char *dir, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!dir || !dir[0] || cap < 2) return false;
+    StrBuf esc; sb_init(&esc);
+    for (const char *s = dir; *s; s++) {
+        if (*s == '\'') sb_puts(&esc, "'\\''");
+        else sb_putc(&esc, *s);
+    }
+    StrBuf cmd; sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' rev-parse --show-toplevel </dev/null 2>/dev/null", esc.data);
+    FILE *fp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    sb_free(&esc);
+    if (!fp) return false;
+    char raw[PATH_MAX] = {0};
+    bool ok = (fgets(raw, sizeof(raw), fp) != NULL);
+    int rc = pclose(fp);
+    if (!ok || rc != 0) return false;
+    pi_trim_inplace(raw);
+    if (!raw[0]) return false;
+    /* Ignore a stray ~/.git dotfile repo when dir is a subdir inside $HOME */
+    char *home = pi_home_dir();
+    char raw_c[PATH_MAX] = {0}, dir_c[PATH_MAX] = {0}, home_c[PATH_MAX] = {0};
+    (void)pi_context_canonical_path(raw, raw_c, sizeof(raw_c));
+    (void)pi_context_canonical_path(dir, dir_c, sizeof(dir_c));
+    bool ignore_home = false;
+    if (home && home[0]) {
+        (void)pi_context_canonical_path(home, home_c, sizeof(home_c));
+        if (strcmp(raw_c, home_c) == 0 && strcmp(dir_c, home_c) != 0) {
+            ignore_home = true;
+        }
+    }
+    free(home);
+    if (ignore_home) return false;
+    snprintf(out, cap, "%s", raw_c[0] ? raw_c : raw);
+    return true;
+}
+
+static bool cmd_is_focused_test(const char *cmd, const char *output) {
+    if (output && strstr(output, "filtered out") != NULL) return true;
+    if (!cmd || !cmd[0]) return false;
+    if (strstr(cmd, " -t ") || strstr(cmd, "--test ") || strstr(cmd, "::") || strstr(cmd, " -run ")) {
+        return true;
+    }
+    const char *ct = strstr(cmd, "cargo test");
+    if (ct && !strstr(ct, "--all") && !strstr(ct, "--workspace")) {
+        const char *p = ct + 10;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p && *p != '-' && *p != ';' && *p != '&' && *p != '|') {
+            return true;
+        }
+    }
+    return false;
+}
+
+char *pi_agent_bg_job_events_json(uint64_t since_seq) {
+    PiBgJobEvent evs[32];
+    uint64_t latest = 0;
+    size_t n = pi_bg_jobs_poll_events(since_seq, evs, 32, &latest);
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"latest_seq\":%llu,\"events\":[", (unsigned long long)latest);
+    for (size_t i = 0; i < n; i++) {
+        if (i > 0) sb_putc(&sb, ',');
+        sb_printf(&sb, "{\"seq\":%llu,\"kind\":", (unsigned long long)evs[i].seq);
+        json_write_escaped(&sb, evs[i].kind);
+        sb_puts(&sb, ",\"job_id\":");
+        json_write_escaped(&sb, evs[i].job_id);
+        sb_puts(&sb, ",\"workspace\":");
+        json_write_escaped(&sb, evs[i].workspace);
+        sb_puts(&sb, ",\"log_path\":");
+        json_write_escaped(&sb, evs[i].log_path);
+        sb_printf(&sb, ",\"exit_code\":%d,\"running\":%s,\"timestamp_ms\":%lld}",
+            evs[i].exit_code, evs[i].running ? "true" : "false", (long long)evs[i].timestamp_ms);
+    }
+    sb_puts(&sb, "]}");
+    return sb_take(&sb);
+}
+
+static bool agent_drain_bg_job_events(PiAgent *ag, bool inject_msg, bool *had_terminal_out) {
+    if (had_terminal_out) *had_terminal_out = false;
+    if (!ag) return false;
+    PiBgJobEvent evs[16];
+    uint64_t latest = ag->bg_event_cursor;
+    size_t n = pi_bg_jobs_poll_events(ag->bg_event_cursor, evs, 16, &latest);
+    ag->bg_event_cursor = latest;
+    if (n == 0) return false;
+    bool had_terminal = false;
+    for (size_t i = 0; i < n; i++) {
+        StrBuf pj; sb_init(&pj);
+        sb_printf(&pj, "{\"seq\":%llu,\"job_id\":", (unsigned long long)evs[i].seq);
+        json_write_escaped(&pj, evs[i].job_id);
+        sb_puts(&pj, ",\"workspace\":");
+        json_write_escaped(&pj, evs[i].workspace);
+        sb_puts(&pj, ",\"log_path\":");
+        json_write_escaped(&pj, evs[i].log_path);
+        sb_printf(&pj, ",\"exit_code\":%d,\"running\":%s}",
+            evs[i].exit_code, evs[i].running ? "true" : "false");
+        emit_state_event(ag, evs[i].kind, pj.data);
+        sb_free(&pj);
+
+        bool is_term = strcmp(evs[i].kind, "job.completed") == 0 ||
+                       strcmp(evs[i].kind, "job.failed") == 0 ||
+                       strcmp(evs[i].kind, "job.cancelled") == 0;
+        if (is_term) {
+            had_terminal = true;
+            if (inject_msg && ag->depth == 0) {
+                PiMessage jm;
+                pi_msg_init(&jm, PI_ROLE_USER);
+                StrBuf jb; sb_init(&jb);
+                sb_printf(&jb, "[%s] %s (exit=%d, workspace=%s, log=%s)",
+                    evs[i].kind, evs[i].job_id, evs[i].exit_code,
+                    evs[i].workspace[0] ? evs[i].workspace : ".",
+                    evs[i].log_path);
+                pi_msg_add_text(&jm, jb.data);
+                sb_free(&jb);
+                pi_session_append_msg(&ag->session, &jm, NULL);
+                pi_msg_free(&jm);
+            }
+        }
+    }
+    if (had_terminal && ag->depth == 0) {
+        sync_bg_jobs_to_checkpoint(ag);
+        (void)pi_session_checkpoint_save(&ag->session);
+        char *bj = pi_agent_bg_jobs_json();
+        emit_state_event(ag, "bg_job_updated", bj);
+        free(bj);
+    }
+    if (had_terminal_out) *had_terminal_out = had_terminal;
+    return true;
+}
+
+bool pi_agent_reconcile_edit_worktree(PiAgent *ag, const char *edited_path, StrBuf *note_out) {
+    if (!ag || !edited_path || !edited_path[0]) return false;
+    if (strcmp(ag->worktree_policy, "keep_a") == 0 || strcmp(ag->worktree_policy, "multi") == 0) {
+        return false;
+    }
+    char *abs_path = pi_path_resolve(ag->cwd, edited_path);
+    if (!abs_path) return false;
+    char *dir = pi_strdup(abs_path);
+    free(abs_path);
+    if (!pi_is_dir(dir)) {
+        char *slash = strrchr(dir, '/');
+        if (slash && slash != dir) *slash = '\0';
+        else if (slash == dir) slash[1] = '\0';
+    }
+    if (!pi_is_dir(dir)) {
+        free(dir);
+        return false;
+    }
+    char target_wt[PATH_MAX] = {0};
+    bool in_repo = detect_git_toplevel(dir, target_wt, sizeof(target_wt));
+    free(dir);
+    /* Loose files outside any git repository never move the workspace. */
+    if (!in_repo || !target_wt[0]) return false;
+
+    char active_wt[PATH_MAX] = {0};
+    if (!detect_git_toplevel(ag->cwd, active_wt, sizeof(active_wt))) {
+        (void)pi_context_canonical_path(ag->cwd, active_wt, sizeof(active_wt));
+    }
+    if (strcmp(target_wt, active_wt) == 0) {
+        ag->drift_edit_count = 0;
+        free(ag->drift_target_wt);
+        ag->drift_target_wt = NULL;
+        return false;
+    }
+
+    if (ag->drift_decided_wt && strcmp(ag->drift_decided_wt, target_wt) == 0) {
+        return false;
+    }
+    if (ag->drift_target_wt && strcmp(ag->drift_target_wt, target_wt) == 0) {
+        ag->drift_edit_count++;
+    } else {
+        free(ag->drift_target_wt);
+        ag->drift_target_wt = pi_strdup(target_wt);
+        ag->drift_edit_count = 1;
+    }
+    if (ag->drift_edit_count < 2) return false;
+
+    /* Emit structured drift event for UI/Nala clients. */
+    {
+        StrBuf dj; sb_init(&dj);
+        sb_puts(&dj, "{\"active_worktree\":");
+        json_write_escaped(&dj, active_wt);
+        sb_puts(&dj, ",\"target_worktree\":");
+        json_write_escaped(&dj, target_wt);
+        sb_printf(&dj, ",\"edit_count\":%d}", ag->drift_edit_count);
+        emit_state_event(ag, "workspace_drift", dj.data);
+        sb_free(&dj);
+    }
+
+    if (ag->ext.ctx.confirm) {
+        StrBuf q; sb_init(&q);
+        sb_printf(&q,
+            "Edits in this task consistently target worktree %s (active is %s). Switch active workspace to %s? (No = Keep %s)",
+            target_wt, active_wt, target_wt, active_wt);
+        bool yes = ag->ext.ctx.confirm("Workspace drift detected", q.data, ag->ext.ctx.host_ctx);
+        sb_free(&q);
+        free(ag->drift_decided_wt);
+        ag->drift_decided_wt = pi_strdup(target_wt);
+        if (yes) {
+            bool switched = pi_agent_set_cwd(ag, target_wt, NULL, 0);
+            if (switched && note_out) {
+                sb_printf(note_out, "[workspace] Switched active workspace to %s", target_wt);
+            }
+            return switched;
+        } else {
+            snprintf(ag->worktree_policy, sizeof(ag->worktree_policy), "keep_a");
+            if (note_out) {
+                sb_printf(note_out, "[workspace] Keeping active workspace %s per user choice", active_wt);
+            }
+            return false;
+        }
+    }
+
+    free(ag->drift_decided_wt);
+    ag->drift_decided_wt = pi_strdup(target_wt);
+    if (note_out) {
+        sb_printf(note_out,
+            "[workspace] Drift detected: 2+ edits targeted %s while active workspace is %s. Run /cwd %s to switch, or keep %s.",
+            target_wt, active_wt, target_wt, active_wt);
+    }
+    return false;
+}
+
+char *pi_agent_metrics_json(const PiAgent *ag) {
+    if (!ag) return pi_strdup("{}");
+    const PiTaskMetrics *m = &ag->metrics;
+    const PiTaskCheckpoint *cp = &ag->session.checkpoint;
+    bool has_price = ag->model && (ag->model->input_cost_per_m > 0.0 ||
+                                   ag->model->output_cost_per_m > 0.0 ||
+                                   ag->session.total_usage.cost_usd > 0.0);
+    int64_t wall_ms = (m->started_ms > 0) ? (pi_now_ms() - m->started_ms) : 0;
+    if (wall_ms < 0) wall_ms = 0;
+
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"enabled\":%s,\"session_id\":", m->enabled ? "true" : "false");
+    json_write_escaped(&sb, ag->session.session_id ? ag->session.session_id : "");
+    sb_puts(&sb, ",\"workspace\":");
+    json_write_escaped(&sb, (cp->active_worktree && cp->active_worktree[0]) ? cp->active_worktree : (ag->cwd ? ag->cwd : ""));
+    sb_printf(&sb,
+        ",\"wall_ms\":%lld,\"model_wait_ms\":%lld,\"tool_exec_ms\":%lld,\"build_test_ms\":%lld"
+        ",\"turns\":%d,\"tool_calls\":%d,\"readonly_cache_hits\":%d,\"loop_interventions\":%d,\"retries\":%d"
+        ",\"workers\":{\"calls\":%d,\"ok\":%d,\"partial\":%d,\"err\":%d}"
+        ",\"tokens\":{\"input\":%lld,\"output\":%lld,\"cache_read\":%lld,\"cache_write\":%lld}",
+        (long long)wall_ms, (long long)m->model_wait_ms, (long long)m->tool_exec_ms, (long long)m->build_test_ms,
+        m->turns, m->tool_calls, m->readonly_cache_hits, m->loop_interventions, m->retries,
+        m->worker_calls, m->worker_ok, m->worker_partial, m->worker_err,
+        (long long)ag->session.total_usage.input_tokens,
+        (long long)ag->session.total_usage.output_tokens,
+        (long long)ag->session.total_usage.cache_read_tokens,
+        (long long)ag->session.total_usage.cache_write_tokens);
+    if (has_price) {
+        sb_printf(&sb, ",\"cost_usd\":%.6f", ag->session.total_usage.cost_usd);
+    } else {
+        sb_puts(&sb, ",\"cost_usd\":null");
+    }
+    sb_puts(&sb, ",\"verification\":{\"status\":");
+    json_write_escaped(&sb, cp->last_test_status ? cp->last_test_status : "unknown");
+    sb_puts(&sb, ",\"scope\":");
+    json_write_escaped(&sb, cp->test_scope ? cp->test_scope : "unknown");
+    sb_printf(&sb, ",\"stale\":%s,\"exit_code\":%d,\"artifact_status\":",
+        cp->test_stale ? "true" : "false", cp->test_exit_code);
+    json_write_escaped(&sb, cp->artifact_status ? cp->artifact_status : "unknown");
+    sb_puts(&sb, "}}");
+    return sb_take(&sb);
+}
+
+bool pi_agent_export_metrics(const PiAgent *ag, const char *path) {
+    if (!ag || !path || !path[0]) return false;
+    char *json = pi_agent_metrics_json(ag);
+    bool ok = pi_write_file(path, json, strlen(json));
+    free(json);
+    return ok;
+}
+
+static bool cap_bin_on_path(const char *bin) {
+    if (!bin || !bin[0]) return false;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "command -v %s >/dev/null 2>&1", bin);
+    return system(cmd) == 0;
+}
+
+static bool cap_is_ext_loaded(const PiAgent *ag, const char *name) {
+    if (!ag || !name || !name[0]) return false;
+    /* Match against registered tools/commands heuristics when loaded_files > 0 */
+    if (ag->js_ext.loaded_files == 0) return false;
+    if (strcmp(name, "project_memory.js") == 0) return pi_js_ext_has_tool(&ag->js_ext, "memory_read");
+    if (strcmp(name, "visual_check.js") == 0) return pi_js_ext_has_tool(&ag->js_ext, "visual_inspect");
+    if (strcmp(name, "test_guard.js") == 0) return pi_js_ext_has_tool(&ag->js_ext, "test_guard_status");
+    if (strcmp(name, "auto_verify.js") == 0) return pi_js_ext_has_tool(&ag->js_ext, "verify_project");
+    if (strcmp(name, "batch_read.js") == 0) return pi_js_ext_has_tool(&ag->js_ext, "batch_read");
+    if (strcmp(name, "git_review.js") == 0) return pi_js_ext_has_tool(&ag->js_ext, "git_review_diff");
+    if (strcmp(name, "subagent_map.js") == 0) return pi_js_ext_has_tool(&ag->js_ext, "subagent_map");
+    if (strcmp(name, "cost_guard.js") == 0) return pi_js_ext_has_rpc_command(&ag->js_ext, "cost_summary");
+    return false;
+}
+
+char *pi_agent_capabilities_json(const PiAgent *ag) {
+    if (!ag) return pi_strdup("{}");
+    char hreason[128] = {0};
+    const char *prov = (ag->model && ag->model->provider) ? ag->model->provider : "";
+    const char *mid = (ag->model && ag->model->id) ? ag->model->id : "";
+    const char *hst = pi_provider_health_status(prov, hreason, sizeof(hreason));
+    bool prov_unavail = (strcmp(hst, "auth_failed") == 0);
+    bool supports_vision = ag->model && (
+        ag->model->wire == PI_WIRE_ANTHROPIC ||
+        ag->model->wire == PI_WIRE_GOOGLE ||
+        ag->model->wire == PI_WIRE_BEDROCK ||
+        pi_icontains(mid, "gpt-4o") || pi_icontains(mid, "gpt-5") ||
+        pi_icontains(mid, "claude") || pi_icontains(mid, "gemini") ||
+        pi_icontains(mid, "vision")
+    );
+
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"model\":{\"provider\":");
+    json_write_escaped(&sb, prov);
+    sb_puts(&sb, ",\"id\":");
+    json_write_escaped(&sb, mid);
+    sb_printf(&sb, ",\"supports_vision\":%s,\"provider_status\":\"%s\",\"provider_health\":\"%s\",\"provider_reason\":",
+        supports_vision ? "true" : "false",
+        prov_unavail ? "unavailable" : (strcmp(hst, "ok") == 0 ? "ready" : hst),
+        hst);
+    json_write_escaped(&sb, hreason);
+    sb_puts(&sb, "},\"extensions\":[");
+
+    const char *ext_dirs[2];
+    char *d1 = pi_path_join(ag->cwd ? ag->cwd : ".", ".pi/extensions");
+    char *d2 = pi_path_join(ag->cwd ? ag->cwd : ".", "examples/extensions");
+    ext_dirs[0] = d1;
+    ext_dirs[1] = d2;
+    size_t ext_emitted = 0;
+    for (int di = 0; di < 2; di++) {
+        DIR *dp = ext_dirs[di] ? opendir(ext_dirs[di]) : NULL;
+        if (!dp) continue;
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL && ext_emitted < 32) {
+            if (!pi_ends_with(de->d_name, ".js")) continue;
+            bool loaded = cap_is_ext_loaded(ag, de->d_name);
+            if (ext_emitted > 0) sb_putc(&sb, ',');
+            sb_puts(&sb, "{\"name\":");
+            json_write_escaped(&sb, de->d_name);
+            sb_printf(&sb, ",\"enabled\":%s,\"status\":\"%s\"}",
+                loaded ? "true" : "false",
+                loaded ? "ready" : "installed");
+            ext_emitted++;
+        }
+        closedir(dp);
+    }
+    free(d1);
+    free(d2);
+    sb_printf(&sb, "],\"js_extensions_loaded\":%zu,\"lsp\":[", ag->js_ext.loaded_files);
+
+    static const struct { const char *lang; const char *bin; const char *hint; } kLsps[] = {
+        { "c", "clangd", "install clangd" },
+        { "rust", "rust-analyzer", "rustup component add rust-analyzer" },
+        { "typescript", "typescript-language-server", "npm i -g typescript-language-server" },
+        { "python", "pyright", "pip install pyright" },
+        { "go", "gopls", "go install golang.org/x/tools/gopls@latest" },
+        { NULL, NULL, NULL }
+    };
+    for (int i = 0; kLsps[i].lang; i++) {
+        bool ok = cap_bin_on_path(kLsps[i].bin);
+        if (i > 0) sb_putc(&sb, ',');
+        sb_printf(&sb, "{\"lang\":\"%s\",\"server\":\"%s\",\"status\":\"%s\"",
+            kLsps[i].lang, kLsps[i].bin, ok ? "ready" : "unavailable");
+        if (!ok) sb_printf(&sb, ",\"recovery\":\"%s\"", kLsps[i].hint);
+        sb_putc(&sb, '}');
+    }
+
+    size_t reg_tools = 0;
+    PiToolDef *tdefs = pi_agent_build_tools(ag, &reg_tools);
+    pi_tools_free_defs(tdefs);
+    sb_printf(&sb, "],\"tools\":{\"allowed\":%zu,\"no_tools\":%s,\"require_approve\":%s},\"workers\":{\"depth\":%d,\"max_turns\":%d}}",
+        reg_tools, ag->no_tools ? "true" : "false", ag->require_approve ? "true" : "false",
+        ag->depth, ag->max_turns);
+    return sb_take(&sb);
 }
 
 static bool is_readonly_inspection_bash_args(const char *args_json) {
@@ -1231,21 +1788,31 @@ bool pi_agent_set_cwd(PiAgent *ag, const char *new_cwd, char *err_buf, size_t er
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "directory does not exist: %s", new_cwd);
         return false;
     }
+    char resolved_cwd[PATH_MAX] = {0};
+    (void)pi_context_canonical_path(new_cwd, resolved_cwd, sizeof(resolved_cwd));
+    const char *use_cwd = resolved_cwd[0] ? resolved_cwd : new_cwd;
     free(ag->cwd);
-    ag->cwd = pi_strdup(new_cwd);
+    ag->cwd = pi_strdup(use_cwd);
     free(ag->session.cwd);
-    ag->session.cwd = pi_strdup(new_cwd);
+    ag->session.cwd = pi_strdup(use_cwd);
     ag->ext.ctx.cwd = ag->cwd;
     ag->workspace_missing = false;
     free(ag->missing_worktree_path);
     ag->missing_worktree_path = NULL;
     char branch[128] = {0};
-    detect_git_branch(new_cwd, branch, sizeof(branch));
-    pi_session_checkpoint_set_workspace(&ag->session, new_cwd, branch);
+    char head[32] = {0};
+    detect_git_branch(use_cwd, branch, sizeof(branch));
+    detect_git_head_short(use_cwd, head, sizeof(head));
+    pi_session_checkpoint_set_workspace(&ag->session, use_cwd, branch);
+    pi_session_checkpoint_set_head(&ag->session, head);
+    pi_session_checkpoint_mark_test_stale(&ag->session);
     (void)pi_session_checkpoint_save(&ag->session);
     pi_acp_close(&ag->acp);
     pi_agent_refresh_system(ag);
     {
+        char *cj = pi_agent_capabilities_json(ag);
+        emit_state_event(ag, "capabilities_changed", cj);
+        free(cj);
         char *wj = pi_agent_workspace_json(ag);
         emit_state_event(ag, "workspace_changed", wj);
         free(wj);
@@ -1462,6 +2029,16 @@ void pi_agent_init(
         }
     }
     snprintf(ag->mode_name, sizeof(ag->mode_name), "default");
+    snprintf(ag->worktree_policy, sizeof(ag->worktree_policy), "auto");
+    ag->bg_event_cursor = pi_bg_jobs_latest_seq();
+    {
+        const char *tel = getenv("PI_TELEMETRY");
+        const char *notel = getenv("PI_NO_TELEMETRY");
+        bool off = (tel && (strcmp(tel, "0") == 0 || strcmp(tel, "false") == 0 || strcmp(tel, "off") == 0)) ||
+                   (notel && (strcmp(notel, "1") == 0 || strcmp(notel, "true") == 0));
+        ag->metrics.enabled = !off;
+        if (ag->metrics.enabled) ag->metrics.started_ms = pi_now_ms();
+    }
     pi_templates_init(&ag->templates);
     ag->api_key_override = (api_key_override && api_key_override[0]) ? pi_strdup(api_key_override) : NULL;
     if (model) {
@@ -1497,6 +2074,8 @@ void pi_agent_free(PiAgent *ag) {
     pi_js_ext_fire_session_shutdown(&ag->js_ext);
     free(ag->cwd);
     free(ag->missing_worktree_path);
+    free(ag->drift_target_wt);
+    free(ag->drift_decided_wt);
     free(ag->api_key);
     free(ag->api_key_override);
     free(ag->base_url);
@@ -1548,6 +2127,11 @@ bool pi_agent_set_model(PiAgent *ag, const char *provider_opt, const char *model
     ag->ext.ctx.provider = ag->model->provider;
     pi_agent_refresh_system(ag);
     pi_js_ext_fire_model_select(&ag->js_ext, ag->model->provider, ag->model->id, prev_prov, prev_model);
+    {
+        char *cj = pi_agent_capabilities_json(ag);
+        emit_state_event(ag, "capabilities_changed", cj);
+        free(cj);
+    }
     return true;
 }
 
@@ -1858,9 +2442,19 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     RoCallEntry loop_cache[16];
     size_t loop_cache_count = 0;
     memset(loop_cache, 0, sizeof(loop_cache));
+    LoopHistBuf loop_hist;
+    memset(&loop_hist, 0, sizeof(loop_hist));
+    const char *loop_mode = getenv("PI_LOOP_DETECTOR");
+    bool loop_observe_only = (loop_mode && strcmp(loop_mode, "observe") == 0);
     ag->hit_max_turns = false;
     ag->hit_max_cost = false;
     for (int turn = 1; ag->max_turns <= 0 || turn <= ag->max_turns; turn++) {
+        {
+            bool job_term = false;
+            (void)agent_drain_bg_job_events(ag, true, &job_term);
+            if (job_term) loop_hist_clear(&loop_hist);
+        }
+        if (ag->metrics.enabled) ag->metrics.turns++;
         /* Hard cost brake check before issuing another LLM request. */
         if (ag->max_cost_usd > 0.0 && ag->session.total_usage.cost_usd >= ag->max_cost_usd) {
             ag->hit_max_cost = true;
@@ -2018,6 +2612,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
 
         pi_js_ext_fire_message_event(&ag->js_ext, "message_start", "assistant", "");
         pi_js_ext_fire_provider_event(&ag->js_ext, "before_provider_request", ag->model->provider, ag->model->id, true);
+        int64_t mwait_t0 = pi_now_ms();
         ok = pi_provider_stream(
             ag->model,
             ag->api_key_override,
@@ -2035,6 +2630,10 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             agent_abort_ptr(ag),
             &call_err
         );
+        if (ag->metrics.enabled) {
+            int64_t mdt = pi_now_ms() - mwait_t0;
+            if (mdt > 0) ag->metrics.model_wait_ms += mdt;
+        }
         pi_js_ext_fire_provider_event(&ag->js_ext, "after_provider_response", ag->model->provider, ag->model->id, ok);
         for (size_t eh = 0; eh < extra_hdr_n; eh++) free(extra_hdrs[eh]);
         free(extra_hdrs);
@@ -2187,6 +2786,8 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         bool turn_had_edit = false;
         bool checkpoint_dirty = false;
         int loop_nudge_hits = 0;
+        char cycle_reason[160] = {0};
+        int64_t batch_t0 = pi_now_ms();
         for (size_t i = 0; i < amsg.block_count; ) {
             const PiContentBlock *b = &amsg.blocks[i];
             if (b->type != PI_BLOCK_TOOL_CALL) { i++; continue; }
@@ -2439,6 +3040,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                     ro_cache_clear(ro_cache, &ro_cache_count);
                 }
                 if (rhits >= 3 && !wants_refresh) {
+                    if (ag->metrics.enabled) ag->metrics.readonly_cache_hits++;
                     StrBuf cm; sb_init(&cm);
                     sb_printf(&cm, "[pi-c cache: repeated equivalent read-only call (#%d) in %s with no edits since. Pass refresh:true to re-read.]",
                         rhits, ag->cwd ? ag->cwd : ".");
@@ -2477,16 +3079,31 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             sb_free(&t_inj);
 
             int64_t elapsed = pi_now_ms() - t0;
+            if (ag->metrics.enabled) ag->metrics.tool_calls++;
             pi_ext_fire_tool_result(&ag->ext, b->name, res, is_err);
             pi_js_ext_fire_tool_result(&ag->js_ext, b->name, &res, &is_err);
             if (!is_err && (strcmp(b->name, "write") == 0 || strcmp(b->name, "edit") == 0)) {
                 turn_had_edit = true;
                 ro_cache_clear(loop_cache, &loop_cache_count);
+                loop_hist_clear(&loop_hist);
+                pi_session_checkpoint_mark_test_stale(&ag->session);
                 char pjerr[64];
                 JsonVal *pv = json_parse(b->args_json ? b->args_json : "{}", pjerr, sizeof(pjerr));
                 const char *fpath = pv ? json_get_str(pv, "path", NULL) : NULL;
                 if (fpath && fpath[0]) {
                     pi_session_checkpoint_record_file(&ag->session, fpath);
+                    StrBuf wnote; sb_init(&wnote);
+                    if (pi_agent_reconcile_edit_worktree(ag, fpath, &wnote) || wnote.len > 0) {
+                        if (wnote.len > 0 && res) {
+                            StrBuf merged; sb_init(&merged);
+                            sb_puts(&merged, res);
+                            sb_putc(&merged, '\n');
+                            sb_puts(&merged, wnote.data);
+                            free(res);
+                            res = sb_take(&merged);
+                        }
+                    }
+                    sb_free(&wnote);
                     checkpoint_dirty = true;
                 }
                 json_free(pv);
@@ -2495,22 +3112,29 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 JsonVal *pv = json_parse(b->args_json ? b->args_json : "{}", pjerr, sizeof(pjerr));
                 const char *bcmd = pv ? json_get_str(pv, "command", NULL) : NULL;
                 if (bcmd && is_test_runner_bash_cmd(bcmd)) {
+                    if (ag->metrics.enabled && elapsed > 0) ag->metrics.build_test_ms += elapsed;
                     char tsum[160] = {0};
                     char short_cmd[96] = {0};
                     char lpath[160] = {0};
+                    char hrev[32] = {0};
                     shorten_test_cmd_label(bcmd, ag->cwd, short_cmd, sizeof(short_cmd));
                     extract_test_summary_line(res, !is_err, tsum, sizeof(tsum));
                     (void)write_test_log_file(ag, res, lpath, sizeof(lpath));
+                    detect_git_head_short(ag->cwd, hrev, sizeof(hrev));
+                    const char *scope = cmd_is_focused_test(bcmd, res) ? "focused" : "full";
                     pi_session_checkpoint_set_test_ex(&ag->session, ag->cwd, short_cmd, !is_err, tsum, lpath, is_err ? tsum : NULL);
+                    pi_session_checkpoint_set_test_meta(&ag->session, scope, hrev, is_err ? 1 : 0, false);
                     checkpoint_dirty = true;
                 } else if (bcmd && !is_err && is_install_bash_cmd(bcmd)) {
+                    if (ag->metrics.enabled && elapsed > 0) ag->metrics.build_test_ms += elapsed;
                     pi_session_checkpoint_set_build_cwd(&ag->session, ag->cwd, "installed");
                     checkpoint_dirty = true;
                 } else if (bcmd && !is_err && is_build_bash_cmd(bcmd)) {
+                    if (ag->metrics.enabled && elapsed > 0) ag->metrics.build_test_ms += elapsed;
                     pi_session_checkpoint_set_build_cwd(&ag->session, ag->cwd, "built");
                     checkpoint_dirty = true;
                 }
-                if (res && (strstr(res, "job_id=") != NULL || strstr(res, "still running") != NULL)) {
+                if (res && (strstr(res, "job_id=") != NULL || strstr(res, "\"job_id\":") != NULL || strstr(res, "still running") != NULL)) {
                     sync_bg_jobs_to_checkpoint(ag);
                     checkpoint_dirty = true;
                     char *bj = pi_agent_bg_jobs_json();
@@ -2522,6 +3146,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 if (is_ro_b || is_err) {
                     int lhits = loop_cache_record(loop_cache, &loop_cache_count, ag->cwd, b->name, b->args_json);
                     if (lhits >= 3 && (lhits % 3) == 0 && lhits > loop_nudge_hits) loop_nudge_hits = lhits;
+                    if (!args_has_refresh(b->args_json)) {
+                        (void)loop_hist_record(&loop_hist, ag->cwd, b->name, b->args_json, res, cycle_reason, sizeof(cycle_reason));
+                    }
                 }
             } else if (strcmp(b->name, "bash_status") == 0 || strcmp(b->name, "bash_kill") == 0) {
                 sync_bg_jobs_to_checkpoint(ag);
@@ -2537,6 +3164,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             } else if (is_tracked_readonly_tool(b->name)) {
                 int lhits = loop_cache_record(loop_cache, &loop_cache_count, ag->cwd, b->name, b->args_json);
                 if (lhits >= 3 && (lhits % 3) == 0 && lhits > loop_nudge_hits) loop_nudge_hits = lhits;
+                if (!args_has_refresh(b->args_json)) {
+                    (void)loop_hist_record(&loop_hist, ag->cwd, b->name, b->args_json, res, cycle_reason, sizeof(cycle_reason));
+                }
             }
             if (events && events->on_tool_end) {
                 events->on_tool_end(b->id, b->name, res, is_err, elapsed, events->userdata);
@@ -2557,6 +3187,15 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         pi_session_append_msg(&ag->session, &tmsg, NULL);
         pi_msg_free(&tmsg);
         pi_msg_free(&amsg);
+        if (ag->metrics.enabled) {
+            int64_t bdt = pi_now_ms() - batch_t0;
+            if (bdt > 0) ag->metrics.tool_exec_ms += bdt;
+        }
+        {
+            bool job_term = false;
+            (void)agent_drain_bg_job_events(ag, true, &job_term);
+            if (job_term) loop_hist_clear(&loop_hist);
+        }
 
         if (checkpoint_dirty && ag->depth == 0) {
             if (!ag->session.checkpoint.active_worktree || !ag->session.checkpoint.active_worktree[0]) {
@@ -2568,18 +3207,28 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             free(cj);
         }
 
-        if (!turn_had_edit && loop_nudge_hits >= 3 && !agent_is_aborted(ag) && ag->depth == 0) {
-            PiMessage lm;
-            pi_msg_init(&lm, PI_ROLE_USER);
-            StrBuf lbuf; sb_init(&lbuf);
-            sb_printf(&lbuf,
-                "[pi-c loop detector] You have repeated nearly the same command/check %d times without editing any files. "
-                "Stop repeating workspace or full-suite checks and change approach: isolate a single failing test/file, apply a targeted edit, or explain the blocker to the user.",
-                loop_nudge_hits);
-            pi_msg_add_text(&lm, lbuf.data);
-            sb_free(&lbuf);
-            pi_session_append_msg(&ag->session, &lm, NULL);
-            pi_msg_free(&lm);
+        if (!turn_had_edit && (loop_nudge_hits >= 3 || cycle_reason[0]) && !agent_is_aborted(ag) && ag->depth == 0) {
+            if (ag->metrics.enabled) ag->metrics.loop_interventions++;
+            if (!loop_observe_only) {
+                PiMessage lm;
+                pi_msg_init(&lm, PI_ROLE_USER);
+                StrBuf lbuf; sb_init(&lbuf);
+                if (cycle_reason[0]) {
+                    sb_printf(&lbuf,
+                        "[pi-c loop detector] Detected %s without editing files. "
+                        "Stop repeating workspace or equivalent read-only checks and change approach: apply a targeted edit, run a focused test, or explain the blocker.",
+                        cycle_reason);
+                } else {
+                    sb_printf(&lbuf,
+                        "[pi-c loop detector] You have repeated nearly the same command/check %d times without editing any files. "
+                        "Stop repeating workspace or full-suite checks and change approach: isolate a single failing test/file, apply a targeted edit, or explain the blocker to the user.",
+                        loop_nudge_hits);
+                }
+                pi_msg_add_text(&lm, lbuf.data);
+                sb_free(&lbuf);
+                pi_session_append_msg(&ag->session, &lm, NULL);
+                pi_msg_free(&lm);
+            }
         }
 
         /* Drain any mid-turn steer message queued via RPC */
@@ -2595,7 +3244,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             free(steer_msg);
         }
 
-        /* Warn once when the turn budget is nearly exhausted. */
+        /* Warn once when the turn budget is nearly exhausted (coordinator and subagent). */
         if (ag->depth == 0 && ag->max_turns >= 10 && !budget_warned &&
             turn >= (ag->max_turns * 4) / 5 && turn < ag->max_turns) {
             budget_warned = true;
@@ -2615,6 +3264,20 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 free(btext);
             }
             pi_msg_free(&bm);
+        } else if (ag->depth > 0 && ag->max_turns >= 3 && !budget_warned) {
+            int warn_turn = (ag->max_turns <= 5) ? (ag->max_turns - 1) : ((ag->max_turns * 3) / 4);
+            if (turn >= warn_turn && turn < ag->max_turns) {
+                budget_warned = true;
+                PiMessage bm;
+                pi_msg_init(&bm, PI_ROLE_USER);
+                char btext[200];
+                snprintf(btext, sizeof(btext),
+                    "Turn budget notice: %d turn(s) remaining out of %d. Stop calling tools now and output your concise final findings/report.",
+                    ag->max_turns - turn, ag->max_turns);
+                pi_msg_add_text(&bm, btext);
+                pi_session_append_msg(&ag->session, &bm, NULL);
+                pi_msg_free(&bm);
+            }
         }
     }
 
@@ -2650,6 +3313,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
 
     ro_cache_clear(ro_cache, &ro_cache_count);
     ro_cache_clear(loop_cache, &loop_cache_count);
+    loop_hist_clear(&loop_hist);
     ag->active_events = prev_events;
     return ok;
 }

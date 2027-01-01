@@ -372,6 +372,19 @@ static char *run_single_subagent(
         use_model = resolved;
     }
 
+    if (use_model && use_model->provider) {
+        char hreason[128] = {0};
+        const char *hst = pi_provider_health_status(use_model->provider, hreason, sizeof(hreason));
+        if (hst && strcmp(hst, "auth_failed") == 0) {
+            if (is_error) *is_error = true;
+            StrBuf em;
+            sb_init(&em);
+            sb_printf(&em, "provider '%s' previously returned HTTP 401/403 authentication error (%s); refresh credentials or choose another provider",
+                use_model->provider, hreason[0] ? hreason : "auth_failed");
+            return sb_take(&em);
+        }
+    }
+
     if (thinking_opt && thinking_opt[0]) {
         if (!pi_parse_thinking(thinking_opt, &tl)) {
             if (is_error) *is_error = true;
@@ -441,6 +454,33 @@ static char *run_single_subagent(
         ok = pi_agent_prompt(&child, task, NULL, &out, &err);
     }
 
+    /* Anti-loss partial synthesis when worker hits max_turns before writing its final report. */
+    bool is_partial = false;
+    if (!ok && child.hit_max_turns && !parent_aborted(parent)) {
+        child.no_tools = true;
+        child.max_turns = 1;
+        child.hit_max_turns = false;
+        StrBuf syn_out, syn_err;
+        sb_init(&syn_out);
+        sb_init(&syn_err);
+        (void)pi_agent_prompt(
+            &child,
+            "Turn budget reached. Do NOT call any tools. Summarize everything you found so far concisely, and note any remaining gaps.",
+            NULL,
+            &syn_out,
+            &syn_err
+        );
+        sb_free(&syn_err);
+        if (str_has_nonspace(syn_out.data)) {
+            sb_reset(&out);
+            sb_printf(&out, "[partial: reached max_turns (%d)] %s", max_turns, syn_out.data);
+            sb_reset(&err);
+            ok = true;
+            is_partial = true;
+        }
+        sb_free(&syn_out);
+    }
+
     /* Anti-empty synthesis: if the worker finished cleanly without text, force 1 tool-less summary turn. */
     if (ok && !parent_aborted(parent) && !str_has_nonspace(out.data)) {
         child.no_tools = true;
@@ -464,7 +504,17 @@ static char *run_single_subagent(
     st.output_tokens = child.session.total_usage.output_tokens;
     st.cache_read_tokens = child.session.total_usage.cache_read_tokens;
     st.cost_usd = child.session.total_usage.cost_usd;
+    st.partial = is_partial;
     if (stats_out) *stats_out = st;
+    if (parent) {
+        PiAgent *root = parent->root_ag ? parent->root_ag : parent;
+        if (root->metrics.enabled) {
+            root->metrics.worker_calls++;
+            if (is_partial) root->metrics.worker_partial++;
+            else if (ok) root->metrics.worker_ok++;
+            else root->metrics.worker_err++;
+        }
+    }
     pi_agent_free(&child);
 
     pi_subagent_log_add_ex(&parent->subagent_log, role, task, ok, elapsed, &st);

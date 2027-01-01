@@ -114,6 +114,20 @@ void pi_bg_jobs_restore_one(
     bool running,
     int exit_code
 );
+
+typedef struct PiBgJobEvent {
+    uint64_t seq;
+    char kind[24];      /* "job.started"|"job.progress"|"job.completed"|"job.failed"|"job.cancelled" */
+    char job_id[32];
+    char workspace[512];
+    char log_path[128];
+    int exit_code;
+    bool running;
+    int64_t timestamp_ms;
+} PiBgJobEvent;
+
+size_t pi_bg_jobs_poll_events(uint64_t since_seq, PiBgJobEvent *out, size_t max_out, uint64_t *latest_seq_out);
+uint64_t pi_bg_jobs_latest_seq(void);
 bool pi_tool_should_offload_cmd(const char *cmd);
 
 /* Parallel execution of independent read-only tool calls (read/grep/find/ls).

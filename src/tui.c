@@ -413,6 +413,8 @@ typedef struct TuiState {
     int spinner_frame;
     int64_t last_tick_ms;
     int64_t turn_start_ms;
+    int64_t phase_start_ms;
+    int active_turn;
     int64_t first_token_ms;
     int64_t last_render_ms;
     const char *busy_phase;
@@ -2204,28 +2206,39 @@ static void render_frame(TuiState *ts) {
     StrBuf top; sb_init(&top);
     sb_puts(&top, bcol);
     if (ts->busy) {
-        int64_t elapsed = pi_now_ms() - ts->busy_start_ms;
-        if (elapsed < 0) elapsed = 0;
+        int64_t now_ms = pi_now_ms();
+        int64_t total_ms = now_ms - ts->busy_start_ms;
+        if (total_ms < 0) total_ms = 0;
+        int64_t phase_ms = (ts->phase_start_ms > 0) ? (now_ms - ts->phase_start_ms) : total_ms;
+        if (phase_ms < 0) phase_ms = 0;
         const char *phase = ts->ag->js_ext.ui_working_msg[0] ? ts->ag->js_ext.ui_working_msg
                           : (ts->busy_phase ? ts->busy_phase : "Working");
-        char label[320];
+        if (strcmp(phase, "Connecting") == 0 && phase_ms >= 3000) {
+            phase = "Waiting on model";
+        }
+        char label[360];
+        char total_buf[48];
+        total_buf[0] = '\0';
+        if (ts->active_turn > 1 && total_ms - phase_ms >= 1000) {
+            snprintf(total_buf, sizeof(total_buf), " · total %.1fs", (double)total_ms / 1000.0);
+        }
         char below_buf[48];
         below_buf[0] = '\0';
         if (ts->scroll.from_bottom > 0) {
             snprintf(below_buf, sizeof(below_buf), " · ↓ %d below", ts->scroll.from_bottom);
         }
         if (ts->steer_count > 0 && ts->queued_count > 0) {
-            snprintf(label, sizeof(label), "── %s %s %.1fs [steer:%zu · next:%zu]%s (Enter steer · Alt+Enter queue · Esc stop) ",
-                kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0, ts->steer_count, ts->queued_count, below_buf);
+            snprintf(label, sizeof(label), "── %s %s %.1fs%s [steer:%zu · next:%zu]%s (Enter steer · Alt+Enter queue · Esc stop) ",
+                kSpinner[ts->spinner_frame % 10], phase, (double)phase_ms / 1000.0, total_buf, ts->steer_count, ts->queued_count, below_buf);
         } else if (ts->steer_count > 0) {
-            snprintf(label, sizeof(label), "── %s %s %.1fs [steer:%zu]%s (Enter steer · Alt+Enter queue · Esc stop) ",
-                kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0, ts->steer_count, below_buf);
+            snprintf(label, sizeof(label), "── %s %s %.1fs%s [steer:%zu]%s (Enter steer · Alt+Enter queue · Esc stop) ",
+                kSpinner[ts->spinner_frame % 10], phase, (double)phase_ms / 1000.0, total_buf, ts->steer_count, below_buf);
         } else if (ts->queued_count > 0) {
-            snprintf(label, sizeof(label), "── %s %s %.1fs [next:%zu]%s (Enter steer · Alt+Enter queue · Esc stop) ",
-                kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0, ts->queued_count, below_buf);
+            snprintf(label, sizeof(label), "── %s %s %.1fs%s [next:%zu]%s (Enter steer · Alt+Enter queue · Esc stop) ",
+                kSpinner[ts->spinner_frame % 10], phase, (double)phase_ms / 1000.0, total_buf, ts->queued_count, below_buf);
         } else {
-            snprintf(label, sizeof(label), "── %s %s %.1fs%s (Enter steer · Alt+Enter queue · Esc stop) ",
-                kSpinner[ts->spinner_frame % 10], phase, (double)elapsed / 1000.0, below_buf);
+            snprintf(label, sizeof(label), "── %s %s %.1fs%s%s (Enter steer · Alt+Enter queue · Esc stop) ",
+                kSpinner[ts->spinner_frame % 10], phase, (double)phase_ms / 1000.0, total_buf, below_buf);
         }
         sb_puts(&top, label);
         int rem = cols - (int)pi_utf8_display_width(label);
@@ -3165,12 +3178,16 @@ static void tui_poll_tick(void *ud) {
 
 /* ---------- Agent Event Callbacks ---------- */
 static void ev_turn_start(int turn, void *ud) {
-    (void)turn;
     TuiState *ts = (TuiState *)ud;
+    int64_t now = pi_now_ms();
+    ts->active_turn = turn;
+    ts->turn_start_ms = now;
+    ts->phase_start_ms = now;
+    ts->first_token_ms = 0;
     ts->active_think_idx = -1;
     ts->active_asst_idx = -1;
     ts->busy_phase = "Connecting";
-    ts->last_render_ms = pi_now_ms();
+    ts->last_render_ms = now;
     render_frame(ts);
 }
 
@@ -3179,6 +3196,7 @@ static void ev_thinking_delta(const char *delta, void *ud) {
     int64_t now = pi_now_ms();
     bool is_first = (ts->first_token_ms == 0);
     if (is_first) ts->first_token_ms = now;
+    if (!ts->busy_phase || strcmp(ts->busy_phase, "Thinking") != 0) ts->phase_start_ms = now;
     ts->busy_phase = "Thinking";
     if (ts->active_think_idx < 0) {
         add_item(ts, ITEM_THINKING, "");
@@ -3196,6 +3214,7 @@ static void ev_text_delta(const char *delta, void *ud) {
     int64_t now = pi_now_ms();
     bool is_first = (ts->first_token_ms == 0);
     if (is_first) ts->first_token_ms = now;
+    if (!ts->busy_phase || strcmp(ts->busy_phase, "Streaming") != 0) ts->phase_start_ms = now;
     ts->busy_phase = "Streaming";
     if (ts->active_asst_idx < 0) {
         add_item(ts, ITEM_ASSISTANT, "");
@@ -3270,10 +3289,11 @@ static void ev_subagent_progress(
             ts->swarm_feed[3] = wf;
         }
     }
+    int64_t now = pi_now_ms();
+    if (!ts->busy_phase || strncmp(ts->busy_phase, "Subagent ", 9) != 0) ts->phase_start_ms = now;
     snprintf(ts->busy_phase_buf, sizeof(ts->busy_phase_buf), "Subagent %zu/%zu", done, total);
     ts->busy_phase = ts->busy_phase_buf;
 
-    int64_t now = pi_now_ms();
     if (done == total || now - ts->swarm_last_render_ms >= 33) {
         ts->swarm_last_render_ms = now;
         render_frame(ts);
@@ -3287,6 +3307,7 @@ static void ev_tool_start(const char *id, const char *name, const char *args_jso
     snprintf(ts->busy_phase_buf, sizeof(ts->busy_phase_buf), "%s", pi_tui_tool_label(name));
     ts->busy_phase = ts->busy_phase_buf;
     int64_t now = pi_now_ms();
+    ts->phase_start_ms = now;
     ts->last_render_ms = now;
     TuiItem *it = add_item(ts, ITEM_TOOL, "");
     if (it) {
@@ -3864,6 +3885,8 @@ static void run_prompt_turn(TuiState *ts, const char *prompt) {
     ts->busy = true;
     ts->busy_start_ms = pi_now_ms();
     ts->turn_start_ms = ts->busy_start_ms;
+    ts->phase_start_ms = ts->busy_start_ms;
+    ts->active_turn = 1;
     ts->first_token_ms = 0;
     ts->last_render_ms = ts->busy_start_ms;
     ts->busy_phase = "Connecting";
@@ -4001,6 +4024,25 @@ static void run_slash_command(TuiState *ts, const char *line) {
             }
             free(target);
         }
+    } else if (strcmp(copy, "metrics") == 0) {
+        if (strncmp(args, "export ", 7) == 0 && args[7]) {
+            const char *outp = pi_trim_inplace(args + 7);
+            if (pi_agent_export_metrics(ts->ag, outp)) {
+                char msg[512];
+                snprintf(msg, sizeof(msg), "Exported metrics to %s", outp);
+                set_toast(ts, msg);
+            } else {
+                add_item(ts, ITEM_ERROR, "Failed to export metrics.");
+            }
+        } else {
+            char *mj = pi_agent_metrics_json(ts->ag);
+            add_item(ts, ITEM_NOTICE, mj ? mj : "{}");
+            free(mj);
+        }
+    } else if (strcmp(copy, "capabilities") == 0) {
+        char *cj = pi_agent_capabilities_json(ts->ag);
+        add_item(ts, ITEM_NOTICE, cj ? cj : "{}");
+        free(cj);
     } else if (strcmp(copy, "max-turns") == 0) {
         if (!args[0]) {
             char msg[96];

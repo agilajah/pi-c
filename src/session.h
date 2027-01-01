@@ -21,6 +21,7 @@ typedef struct PiTaskCheckpoint {
     char *launch_cwd;
     char *active_worktree;
     char *active_branch;
+    char *active_head;
     char *last_build_cwd;
     char *last_test_cwd;
     char *recent_files[8];
@@ -29,6 +30,10 @@ typedef struct PiTaskCheckpoint {
     char *last_test_status;   /* "pass" or "fail" */
     char *last_test_summary;  /* short 1-line summary */
     char *last_test_log;      /* disk path to raw output log */
+    char *test_scope;         /* "focused"|"full"|"unknown" */
+    char *test_git_rev;
+    int test_exit_code;
+    bool test_stale;
     char *artifact_status;    /* "built"|"signed"|"installed"|"verified" */
     char *unresolved_failure;
     char *next_step;
@@ -95,6 +100,9 @@ void pi_session_clear_pins(PiSession *s);
 void pi_session_checkpoint_set_cwd(PiSession *s, const char *cwd);
 void pi_session_checkpoint_set_launch_cwd(PiSession *s, const char *cwd);
 void pi_session_checkpoint_set_workspace(PiSession *s, const char *worktree, const char *branch);
+void pi_session_checkpoint_set_head(PiSession *s, const char *head);
+void pi_session_checkpoint_mark_test_stale(PiSession *s);
+void pi_session_checkpoint_set_test_meta(PiSession *s, const char *scope, const char *git_rev, int exit_code, bool stale);
 void pi_session_checkpoint_set_build_cwd(PiSession *s, const char *cwd, const char *artifact_status);
 void pi_session_checkpoint_record_file(PiSession *s, const char *path);
 void pi_session_checkpoint_record_test(PiSession *s, const char *cmd, bool passed, const char *summary);

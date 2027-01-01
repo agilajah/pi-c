@@ -11,7 +11,25 @@
 #include "templates.h"
 #include "tools.h"
 #include <stdbool.h>
+#include <stdint.h>
 #include <signal.h>
+
+typedef struct PiTaskMetrics {
+    bool enabled;
+    int64_t started_ms;
+    int64_t model_wait_ms;
+    int64_t tool_exec_ms;
+    int64_t build_test_ms;
+    int turns;
+    int tool_calls;
+    int readonly_cache_hits;
+    int loop_interventions;
+    int retries;
+    int worker_calls;
+    int worker_ok;
+    int worker_partial;
+    int worker_err;
+} PiTaskMetrics;
 
 typedef struct PiAgentEvents {
     void (*on_turn_start)(int turn, void *userdata);
@@ -92,6 +110,14 @@ typedef struct PiAgent {
     volatile sig_atomic_t *abort_ptr;
     struct PiAgent *root_ag;
     volatile sig_atomic_t abort_flag;
+
+    /* v0.1.8 P0 foundations */
+    uint64_t bg_event_cursor;
+    char worktree_policy[16];  /* "auto"|"keep_a"|"multi" */
+    char *drift_target_wt;
+    int drift_edit_count;
+    char *drift_decided_wt;
+    PiTaskMetrics metrics;
 } PiAgent;
 
 void pi_agent_init(
@@ -151,6 +177,22 @@ bool pi_agent_apply_session_workspace(PiAgent *ag, StrBuf *warn_out);
 char *pi_agent_workspace_json(const PiAgent *ag);
 char *pi_agent_steps_json(const PiAgent *ag);
 char *pi_agent_bg_jobs_json(void);
+char *pi_agent_bg_job_events_json(uint64_t since_seq);
+
+/* v0.1.8 P0 helpers: metrics, capabilities, worktree reconciliation, cycle detection */
+char *pi_agent_metrics_json(const PiAgent *ag);
+bool pi_agent_export_metrics(const PiAgent *ag, const char *path);
+char *pi_agent_capabilities_json(const PiAgent *ag);
+bool pi_agent_reconcile_edit_worktree(PiAgent *ag, const char *edited_path, StrBuf *note_out);
+const char *pi_agent_tool_purpose_class(const char *name, const char *args_json);
+bool pi_agent_detect_cycle_history(
+    const char *const *sigs,
+    const char *const *purposes,
+    const uint64_t *res_hashes,
+    size_t count,
+    char *reason_out,
+    size_t reason_cap
+);
 
 /* Digest a 1-sentence human-readable session title (AI when available, else local). */
 char *pi_agent_digest_session_title(PiAgent *ag);

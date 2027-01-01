@@ -2703,6 +2703,7 @@ bool pi_provider_stream(
             char *bstop = NULL;
             bok = pi_bedrock_parse_response(resp_buf.data, model, &bmsg, &busage, &bstop, err_buf);
             if (bok) {
+                pi_provider_record_health(model->provider, 200, NULL);
                 if (cbs && cbs->on_text_delta) {
                     for (size_t i = 0; i < bmsg.block_count; i++) {
                         if (bmsg.blocks[i].type == PI_BLOCK_TEXT && bmsg.blocks[i].text) {
@@ -2720,6 +2721,8 @@ bool pi_provider_stream(
                 pi_msg_free(&bmsg);
                 free(bstop);
             }
+        } else if (status > 0) {
+            pi_provider_record_health(model->provider, status, NULL);
         }
         sb_free(&resp_buf);
         sb_free(&h_date); sb_free(&h_sha); sb_free(&h_stok);
@@ -2883,6 +2886,11 @@ bool pi_provider_stream(
         }
 
         if (!ok && err_buf && attempt_err.len > 0) sb_puts(err_buf, attempt_err.data);
+        if (ok) {
+            pi_provider_record_health(model->provider, 200, NULL);
+        } else if (status == 401 || status == 403 || status == 429 || status >= 500) {
+            pi_provider_record_health(model->provider, status, status == 401 || status == 403 ? "HTTP authentication failed" : (status == 429 ? "rate limited" : "server error"));
+        }
         sb_free(&attempt_err);
         break;
     }
@@ -2911,4 +2919,72 @@ stream_done:
     free(custom_key);
     pi_cred_free(&cred);
     return ok;
+}
+
+typedef struct PiProviderHealthEntry {
+    char provider[64];
+    char status[24];  /* "ok"|"auth_failed"|"rate_limited"|"degraded" */
+    char reason[128];
+    int last_http_status;
+    int64_t updated_ms;
+} PiProviderHealthEntry;
+
+static PiProviderHealthEntry g_prov_health[32];
+static size_t g_prov_health_count = 0;
+
+void pi_provider_reset_health(void) {
+    memset(g_prov_health, 0, sizeof(g_prov_health));
+    g_prov_health_count = 0;
+}
+
+void pi_provider_record_health(const char *provider, int http_status, const char *reason) {
+    if (!provider || !provider[0]) return;
+    size_t idx = g_prov_health_count;
+    for (size_t i = 0; i < g_prov_health_count; i++) {
+        if (strcmp(g_prov_health[i].provider, provider) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == g_prov_health_count) {
+        if (g_prov_health_count < 32) {
+            g_prov_health_count++;
+        } else {
+            idx = 0;
+        }
+    }
+    PiProviderHealthEntry *e = &g_prov_health[idx];
+    snprintf(e->provider, sizeof(e->provider), "%s", provider);
+    e->last_http_status = http_status;
+    e->updated_ms = pi_now_ms();
+    if (http_status >= 200 && http_status < 300) {
+        snprintf(e->status, sizeof(e->status), "ok");
+        e->reason[0] = '\0';
+    } else if (http_status == 401 || http_status == 403) {
+        snprintf(e->status, sizeof(e->status), "auth_failed");
+        snprintf(e->reason, sizeof(e->reason), "%s", (reason && reason[0]) ? reason : "HTTP authentication failed");
+    } else if (http_status == 429) {
+        snprintf(e->status, sizeof(e->status), "rate_limited");
+        snprintf(e->reason, sizeof(e->reason), "%s", (reason && reason[0]) ? reason : "HTTP 429 rate limited");
+    } else if (http_status >= 500) {
+        snprintf(e->status, sizeof(e->status), "degraded");
+        snprintf(e->reason, sizeof(e->reason), "%s", (reason && reason[0]) ? reason : "provider server error");
+    } else {
+        snprintf(e->status, sizeof(e->status), "unknown");
+        snprintf(e->reason, sizeof(e->reason), "%s", (reason && reason[0]) ? reason : "");
+    }
+}
+
+const char *pi_provider_health_status(const char *provider, char *reason_out, size_t reason_cap) {
+    if (reason_out && reason_cap > 0) reason_out[0] = '\0';
+    if (!provider || !provider[0]) return "unknown";
+    for (size_t i = 0; i < g_prov_health_count; i++) {
+        if (strcmp(g_prov_health[i].provider, provider) == 0) {
+            if (reason_out && reason_cap > 0) {
+                snprintf(reason_out, reason_cap, "%s", g_prov_health[i].reason);
+            }
+            return g_prov_health[i].status;
+        }
+    }
+    return "unknown";
 }

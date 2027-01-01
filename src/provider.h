@@ -206,4 +206,9 @@ char *pi_vertex_fetch_access_token(StrBuf *err_buf);
 void pi_vertex_clear_token_cache(void);
 int pi_vertex_run_login(void);
 
+/* Provider health tracking (non-secret: 401/403 auth_failed, 429 rate_limited, 5xx degraded, 200 ok) */
+void pi_provider_record_health(const char *provider, int http_status, const char *reason);
+const char *pi_provider_health_status(const char *provider, char *reason_out, size_t reason_cap);
+void pi_provider_reset_health(void);
+
 #endif /* PI_PROVIDER_H */

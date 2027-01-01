@@ -248,6 +248,19 @@ static void append_git_container_children(const char *cwd, StrBuf *sb) {
     sb_puts(sb, "- Use these paths directly (or switch with /cwd <dir>); avoid repeating pwd or git worktree list.\n");
 }
 
+bool pi_context_canonical_path(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    if (!path || !path[0]) return false;
+    char resolved[PATH_MAX];
+    if (realpath(path, resolved)) {
+        snprintf(out, cap, "%s", resolved);
+        return true;
+    }
+    snprintf(out, cap, "%s", path);
+    return false;
+}
+
 static void append_git_workspace_info(const char *cwd, StrBuf *sb) {
     if (!cwd || !cwd[0] || !sb) return;
     StrBuf esc;
@@ -296,7 +309,9 @@ static void append_git_workspace_info(const char *cwd, StrBuf *sb) {
     git_read_branch(cwd, branch, sizeof(branch));
 
     sb_puts(sb, "\n# Git Workspace\n");
-    sb_printf(sb, "- Active worktree: %s", top);
+    char top_canon[PATH_MAX] = {0};
+    (void)pi_context_canonical_path(top, top_canon, sizeof(top_canon));
+    sb_printf(sb, "- Active worktree: %s (active)", top_canon[0] ? top_canon : top);
     if (branch[0]) sb_printf(sb, " (branch: %s)", branch);
     sb_putc(sb, '\n');
 

@@ -59,6 +59,9 @@ bool pi_tool_save_image_b64(const char *mime_type, const char *b64_data, char *p
  * and attach them as base64 PI_BLOCK_IMAGE blocks on msg. Returns count attached. */
 size_t pi_tool_attach_result_images(const char *cwd, const char *tool_text, PiMessage *msg, size_t max_images);
 
+/* Canonicalize a filesystem path via realpath(PATH_MAX) with clean fallback. */
+bool pi_context_canonical_path(const char *path, char *out, size_t cap);
+
 /* List discovered skill names/paths for /help or diagnostics */
 void pi_context_list_skills(const char *cwd, StrBuf *out);
 

@@ -17,6 +17,8 @@
 #include "theme.h"
 #include "tools.h"
 
+#include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5494,7 +5496,7 @@ static const char *test_v017_get_cwd(void *ud) {
 }
 
 static void test_v017_multimodal_tools_and_extensions(void) {
-    ASSERT_STREQ(PI_VERSION, "0.1.7", "PI_VERSION bumped to 0.1.7");
+    ASSERT_TRUE(PI_VERSION != NULL && PI_VERSION[0] != '\0', "PI_VERSION is set");
 
     /* 1. Standard Base64 decode round-trip + invalid input checks */
     const uint8_t sample_bytes[] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF };
@@ -5723,6 +5725,217 @@ static void test_v017_multimodal_tools_and_extensions(void) {
     (void)system(rm_cmd);
 }
 
+static bool test_v018_confirm_yes(const char *t, const char *q, void *ud) {
+    (void)t; (void)q;
+    int *calls = (int *)ud;
+    if (calls) (*calls)++;
+    return true;
+}
+
+static bool test_v018_confirm_no(const char *t, const char *q, void *ud) {
+    (void)t; (void)q;
+    int *calls = (int *)ud;
+    if (calls) (*calls)++;
+    return false;
+}
+
+static void test_v018_p0_foundations_and_subagent_wrapup(void) {
+    ASSERT_STREQ(PI_VERSION, "0.1.8", "PI_VERSION bumped to 0.1.8");
+
+    /* 1. P0-01: Task metrics JSON + unknown-cost null + export + PI_TELEMETRY=0 */
+    char dir[] = "/tmp/pi_v018_a_XXXXXX";
+    char dir_b[] = "/tmp/pi_v018_b_XXXXXX";
+    char dir_out[] = "/tmp/pi_v018_out_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL && mkdtemp(dir_b) != NULL && mkdtemp(dir_out) != NULL,
+                "mkdtemp fixtures for v0.1.8");
+
+    char gcmd[1024];
+    snprintf(gcmd, sizeof(gcmd),
+        "git -C \"%s\" init -q && git -C \"%s\" config user.email t@t && git -C \"%s\" config user.name t && "
+        "echo a > \"%s/f.txt\" && git -C \"%s\" add . && git -C \"%s\" commit -qm init && "
+        "git -C \"%s\" init -q && git -C \"%s\" config user.email t@t && git -C \"%s\" config user.name t && "
+        "echo b > \"%s/f.txt\" && git -C \"%s\" add . && git -C \"%s\" commit -qm init",
+        dir, dir, dir, dir, dir, dir,
+        dir_b, dir_b, dir_b, dir_b, dir_b, dir_b);
+    ASSERT_TRUE(system(gcmd) == 0, "init temp git repos A and B");
+
+    char b_link[512];
+    snprintf(b_link, sizeof(b_link), "%s_link", dir_b);
+    unlink(b_link);
+    ASSERT_TRUE(symlink(dir_b, b_link) == 0, "create symlink B_link -> B");
+
+    char canon_a[PATH_MAX] = {0}, canon_b[PATH_MAX] = {0};
+    (void)pi_context_canonical_path(dir, canon_a, sizeof(canon_a));
+    (void)pi_context_canonical_path(dir_b, canon_b, sizeof(canon_b));
+
+    /* Unknown pricing model -> cost_usd:null */
+    PiModelInfo free_m = { "local", "unpriced-model", NULL, PI_WIRE_OPENAI, 32000, 4096, false, 0.0, 0.0, "http://127.0.0.1:9999/v1" };
+    PiAgent ag;
+    pi_agent_init(&ag, dir, &free_m, "dummy-secret", PI_THINK_OFF, false, false);
+    char *mj = pi_agent_metrics_json(&ag);
+    ASSERT_TRUE(mj != NULL && strstr(mj, "\"cost_usd\":null") != NULL &&
+                strstr(mj, "\"model_wait_ms\":") != NULL &&
+                strstr(mj, "\"tool_exec_ms\":") != NULL &&
+                strstr(mj, "\"build_test_ms\":") != NULL &&
+                strstr(mj, "dummy-secret") == NULL,
+                "P0-01 metrics JSON reports null unknown cost and excludes secrets");
+    JsonVal *mjv = json_parse(mj, NULL, 0);
+    ASSERT_TRUE(mjv != NULL, "P0-01 metrics JSON parses cleanly");
+    json_free(mjv);
+    free(mj);
+
+    char mpath[512];
+    snprintf(mpath, sizeof(mpath), "%s/metrics.json", dir_out);
+    ASSERT_TRUE(pi_agent_export_metrics(&ag, mpath) && pi_file_exists(mpath), "P0-01 export metrics writes file");
+
+    /* 2. P0-02: Workspace & checkpoint reconciliation */
+    char out_note[512];
+    snprintf(out_note, sizeof(out_note), "%s/note.md", dir_out);
+    StrBuf wnote; sb_init(&wnote);
+    ASSERT_TRUE(!pi_agent_reconcile_edit_worktree(&ag, out_note, &wnote),
+                "editing loose file outside any git repo never switches workspace");
+    sb_free(&wnote);
+
+    /* Confirm = YES -> switches A to canonical B on 2nd edit, does not re-prompt on 3rd */
+    int confirm_calls = 0;
+    ag.ext.ctx.confirm = test_v018_confirm_yes;
+    ag.ext.ctx.host_ctx = &confirm_calls;
+    char b_f1[640], b_f2[640];
+    snprintf(b_f1, sizeof(b_f1), "%s/f1.txt", b_link);
+    snprintf(b_f2, sizeof(b_f2), "%s/f2.txt", b_link);
+    ASSERT_TRUE(pi_write_file(b_f1, "1", 1) && pi_write_file(b_f2, "2", 1), "write fixture files in B_link");
+    sb_init(&wnote);
+    ASSERT_TRUE(!pi_agent_reconcile_edit_worktree(&ag, b_f1, &wnote), "1st edit in B does not prompt yet");
+    ASSERT_TRUE(confirm_calls == 0, "no prompt on 1st cross-worktree edit");
+    ASSERT_TRUE(pi_agent_reconcile_edit_worktree(&ag, b_f2, &wnote), "2nd edit in B_link switches to canonical B");
+    ASSERT_TRUE(confirm_calls == 1, "confirm called once on 2nd edit");
+    ASSERT_STREQ(ag.cwd, canon_b, "active cwd canonicalized to B");
+    (void)pi_agent_reconcile_edit_worktree(&ag, b_f1, &wnote);
+    ASSERT_TRUE(confirm_calls == 1, "no repeat prompt after switching to B");
+    sb_free(&wnote);
+
+    /* Confirm = NO -> keeps A and sets worktree_policy=keep_a */
+    PiAgent ag_keep;
+    pi_agent_init(&ag_keep, dir, &free_m, "dummy", PI_THINK_OFF, false, false);
+    int no_calls = 0;
+    ag_keep.ext.ctx.confirm = test_v018_confirm_no;
+    ag_keep.ext.ctx.host_ctx = &no_calls;
+    sb_init(&wnote);
+    (void)pi_agent_reconcile_edit_worktree(&ag_keep, b_f1, &wnote);
+    ASSERT_TRUE(!pi_agent_reconcile_edit_worktree(&ag_keep, b_f2, &wnote), "Keep A rejects switch");
+    ASSERT_TRUE(no_calls == 1 && strcmp(ag_keep.worktree_policy, "keep_a") == 0, "policy locked to keep_a");
+    ASSERT_STREQ(ag_keep.cwd, dir, "cwd stays on A");
+    sb_free(&wnote);
+    pi_agent_free(&ag_keep);
+
+    /* Checkpoint test scope + stale marking */
+    pi_session_checkpoint_set_test_ex(&ag.session, canon_b, "cargo test foo", true, "3 passed; 86 filtered out", NULL, NULL);
+    pi_session_checkpoint_set_test_meta(&ag.session, "focused", "abc1234", 0, false);
+    StrBuf cf; sb_init(&cf);
+    ASSERT_TRUE(pi_session_checkpoint_format(&ag.session, &cf) &&
+                strstr(cf.data, "[focused]") != NULL &&
+                strstr(cf.data, "STALE") == NULL,
+                "checkpoint formats focused fresh verification");
+    pi_session_checkpoint_mark_test_stale(&ag.session);
+    sb_reset(&cf);
+    ASSERT_TRUE(pi_session_checkpoint_format(&ag.session, &cf) &&
+                strstr(cf.data, "STALE") != NULL,
+                "checkpoint marks verification STALE after edits");
+    sb_free(&cf);
+
+    /* 3. P0-03: Purpose-based cycle detector & distinct ro_cache keys */
+    const char *p_pwd = pi_agent_tool_purpose_class("bash", "{\"command\":\"pwd\"}");
+    const char *p_top = pi_agent_tool_purpose_class("bash", "{\"command\":\"git rev-parse --show-toplevel\"}");
+    ASSERT_TRUE(p_pwd && p_top && strcmp(p_pwd, "workspace_inspect") == 0 && strcmp(p_top, "workspace_inspect") == 0,
+                "pwd and git rev-parse share workspace_inspect purpose");
+    char *s_pwd = pi_agent_fuzzy_tool_sig_ex(canon_a, "bash", "{\"command\":\"pwd\"}");
+    char *s_top = pi_agent_fuzzy_tool_sig_ex(canon_a, "bash", "{\"command\":\"git rev-parse --show-toplevel\"}");
+    ASSERT_TRUE(s_pwd && s_top && strcmp(s_pwd, s_top) != 0,
+                "pwd and git rev-parse retain distinct exact cache keys");
+    ASSERT_TRUE(pi_agent_tool_purpose_class("bash", "{\"command\":\"cargo test\"}") == NULL,
+                "test runner never classified for caching/cycle tracking");
+
+    const char *csigs[4] = { s_pwd, s_top, s_pwd, s_top };
+    const char *cpurp[4] = { "workspace_inspect", "workspace_inspect", "workspace_inspect", "workspace_inspect" };
+    uint64_t chash_same[4] = { 111, 222, 111, 222 };
+    uint64_t chash_diff[4] = { 111, 222, 111, 333 };
+    char creason[160] = {0};
+    ASSERT_TRUE(pi_agent_detect_cycle_history(csigs, cpurp, chash_same, 4, creason, sizeof(creason)) &&
+                strstr(creason, "A->B->A->B") != NULL,
+                "P0-03 detects A->B->A->B workspace_inspect cycle");
+    ASSERT_TRUE(!pi_agent_detect_cycle_history(csigs, cpurp, chash_diff, 4, creason, sizeof(creason)),
+                "P0-03 does not trigger when output hash changes");
+    free(s_pwd);
+    free(s_top);
+
+    /* 4. P0-04: Runtime capabilities manifest + provider 401 health */
+    pi_provider_reset_health();
+    char ext_dir[512];
+    snprintf(ext_dir, sizeof(ext_dir), "%s/.pi/extensions", canon_b);
+    ASSERT_TRUE(pi_mkdir_p(ext_dir), "create .pi/extensions fixture");
+    char ext_file[600];
+    snprintf(ext_file, sizeof(ext_file), "%s/unloaded_demo.js", ext_dir);
+    ASSERT_TRUE(pi_write_file(ext_file, "export default function(){}", 27), "create unloaded extension fixture");
+
+    char *caps = pi_agent_capabilities_json(&ag);
+    ASSERT_TRUE(caps != NULL && strstr(caps, "\"unloaded_demo.js\"") != NULL &&
+                strstr(caps, "\"status\":\"installed\"") != NULL &&
+                strstr(caps, "\"lsp\":[") != NULL,
+                "P0-04 unloaded extension reports installed, not ready");
+    free(caps);
+
+    pi_provider_record_health("fireworks-ai", 401, "Unauthorized");
+    char hr[128] = {0};
+    ASSERT_STREQ(pi_provider_health_status("fireworks-ai", hr, sizeof(hr)), "auth_failed",
+                 "HTTP 401 recorded as auth_failed");
+    pi_provider_reset_health();
+    ASSERT_STREQ(pi_provider_health_status("fireworks-ai", hr, sizeof(hr)), "unknown",
+                 "provider health resets cleanly");
+
+    /* 5. P0-05: Event-driven background job notifications with cursor */
+    uint64_t base_seq = pi_bg_jobs_latest_seq();
+    bool jerr = false;
+    char *jres = pi_agent_exec_tool(&ag, "bash", "{\"command\":\"echo v018_job_ok\",\"background\":true}", &jerr);
+    ASSERT_TRUE(!jerr && jres && strstr(jres, "\"job_id\"") != NULL, "start short background job");
+    free(jres);
+
+    PiBgJobEvent evs[16];
+    uint64_t latest = base_seq;
+    bool got_started = false, got_completed = false;
+    uint64_t cur = base_seq;
+    for (int tries = 0; tries < 40 && !got_completed; tries++) {
+        size_t n = pi_bg_jobs_poll_events(cur, evs, 16, &latest);
+        for (size_t k = 0; k < n; k++) {
+            if (strcmp(evs[k].kind, "job.started") == 0) got_started = true;
+            if (strcmp(evs[k].kind, "job.completed") == 0 && evs[k].exit_code == 0) got_completed = true;
+        }
+        cur = latest;
+        if (!got_completed) (void)poll(NULL, 0, 50);
+    }
+    ASSERT_TRUE(got_started && got_completed, "P0-05 emitted job.started and job.completed events");
+    ASSERT_TRUE(pi_bg_jobs_poll_events(latest, evs, 16, &latest) == 0,
+                "P0-05 cursor returns 0 duplicate events");
+
+    char *ej = pi_agent_bg_job_events_json(base_seq);
+    ASSERT_TRUE(ej != NULL && strstr(ej, "job.completed") != NULL, "P0-05 bg_job_events_json valid");
+    free(ej);
+
+    /* PI_TELEMETRY=0 disables recording */
+    setenv("PI_TELEMETRY", "0", 1);
+    PiAgent ag_notel;
+    pi_agent_init(&ag_notel, dir, &free_m, "dummy", PI_THINK_OFF, false, false);
+    ASSERT_TRUE(!ag_notel.metrics.enabled, "PI_TELEMETRY=0 disables metrics recording");
+    pi_agent_free(&ag_notel);
+    unsetenv("PI_TELEMETRY");
+
+    pi_agent_free(&ag);
+
+    unlink(b_link);
+    char rm_cmd[1024];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\" \"%s\" \"%s\"", dir, dir_b, dir_out);
+    (void)system(rm_cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -5773,6 +5986,7 @@ int main(void) {
     test_v015_tui_steps_and_swarm_visuals();
     test_v016_nala_events_and_lsp_tools();
     test_v017_multimodal_tools_and_extensions();
+    test_v018_p0_foundations_and_subagent_wrapup();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

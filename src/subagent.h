@@ -14,6 +14,7 @@ typedef struct PiSubagentStats {
     int64_t output_tokens;
     int64_t cache_read_tokens;
     double cost_usd;
+    bool partial;
 } PiSubagentStats;
 
 typedef struct PiSubagentRecord {

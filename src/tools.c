@@ -739,6 +739,29 @@ typedef struct PiBgJob {
 static PiBgJob g_bg_jobs[PI_MAX_BG_JOBS];
 static unsigned g_bg_seq = 0;
 
+#define PI_MAX_BG_EVENTS 64
+static PiBgJobEvent g_bg_events[PI_MAX_BG_EVENTS];
+static uint64_t g_bg_event_seq = 0;
+
+static void bg_emit_event(const char *kind, const PiBgJob *j) {
+    if (!kind || !j) return;
+    uint64_t seq = ++g_bg_event_seq;
+    PiBgJobEvent *ev = &g_bg_events[(seq - 1) % PI_MAX_BG_EVENTS];
+    memset(ev, 0, sizeof(*ev));
+    ev->seq = seq;
+    snprintf(ev->kind, sizeof(ev->kind), "%s", kind);
+    snprintf(ev->job_id, sizeof(ev->job_id), "%s", j->id);
+    snprintf(ev->workspace, sizeof(ev->workspace), "%s", j->cwd);
+    snprintf(ev->log_path, sizeof(ev->log_path), "%s", j->log_path);
+    ev->exit_code = j->exit_code;
+    ev->running = j->running;
+    ev->timestamp_ms = pi_now_ms();
+}
+
+uint64_t pi_bg_jobs_latest_seq(void) {
+    return g_bg_event_seq;
+}
+
 static void bg_git_short_rev(const char *cwd, char *out, size_t cap) {
     out[0] = '\0';
     if (!cwd || !cwd[0] || cap < 2) return;
@@ -783,6 +806,7 @@ static void bg_refresh_job(PiBgJob *j) {
         int ec = -1;
         if (bg_read_exit_sidecar(j->log_path, &ec)) j->exit_code = ec;
         else j->exit_code = pi_file_exists(j->log_path) ? 0 : -1;
+        bg_emit_event(j->exit_code == 0 ? "job.completed" : "job.failed", j);
         return;
     }
     int st = 0;
@@ -791,13 +815,38 @@ static void bg_refresh_job(PiBgJob *j) {
         j->running = false;
         j->finished_ms = pi_now_ms();
         j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        bg_emit_event(j->exit_code == 0 ? "job.completed" : "job.failed", j);
     } else if (wr < 0 && errno == ECHILD) {
         j->running = false;
         j->finished_ms = pi_now_ms();
         int ec = -1;
         if (bg_read_exit_sidecar(j->log_path, &ec)) j->exit_code = ec;
         else j->exit_code = -1;
+        bg_emit_event(j->exit_code == 0 ? "job.completed" : "job.failed", j);
     }
+}
+
+size_t pi_bg_jobs_poll_events(uint64_t since_seq, PiBgJobEvent *out, size_t max_out, uint64_t *latest_seq_out) {
+    for (int i = 0; i < PI_MAX_BG_JOBS; i++) {
+        if (g_bg_jobs[i].used && g_bg_jobs[i].running) {
+            bg_refresh_job(&g_bg_jobs[i]);
+        }
+    }
+    if (latest_seq_out) *latest_seq_out = g_bg_event_seq;
+    if (!out || max_out == 0 || g_bg_event_seq <= since_seq) return 0;
+
+    uint64_t start_seq = since_seq + 1;
+    if (g_bg_event_seq > PI_MAX_BG_EVENTS && start_seq < g_bg_event_seq - PI_MAX_BG_EVENTS + 1) {
+        start_seq = g_bg_event_seq - PI_MAX_BG_EVENTS + 1;
+    }
+    size_t n = 0;
+    for (uint64_t s = start_seq; s <= g_bg_event_seq && n < max_out; s++) {
+        const PiBgJobEvent *ev = &g_bg_events[(s - 1) % PI_MAX_BG_EVENTS];
+        if (ev->seq == s) {
+            out[n++] = *ev;
+        }
+    }
+    return n;
 }
 
 void pi_bg_jobs_cleanup(void) {
@@ -960,6 +1009,7 @@ static int bg_spawn_job_internal(
     j->started_ms = pi_now_ms();
     j->running = true;
     j->detached_on_timeout = detached_on_timeout;
+    bg_emit_event("job.started", j);
     return slot;
 }
 
@@ -1109,7 +1159,11 @@ char *pi_tool_bash_kill(const char *args_json, bool *is_error) {
             (void)waitpid(j->pid, &st, 0);
             j->running = false;
             j->finished_ms = pi_now_ms();
-            j->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            j->exit_code = -15;
+            bg_emit_event("job.cancelled", j);
+        } else {
+            j->exit_code = -15;
+            bg_emit_event("job.cancelled", j);
         }
         {
             StrBuf mb; sb_init(&mb);

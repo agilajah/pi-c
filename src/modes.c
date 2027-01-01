@@ -1747,6 +1747,51 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_free(&sb);
     } else if (strcmp(type, "get_messages") == 0) {
         emit_get_messages_response(rpc, id);
+    } else if (strcmp(type, "get_metrics") == 0) {
+        char *mj = pi_agent_metrics_json(ag);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"get_metrics\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_puts(&sb, ",\"success\":true,\"data\":");
+        sb_puts(&sb, mj ? mj : "{}");
+        sb_putc(&sb, '}');
+        free(mj);
+        rpc_emit_line(rpc, sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "export_metrics") == 0) {
+        const char *mpath = json_get_str(cmd, "path", "");
+        bool ok = mpath[0] ? pi_agent_export_metrics(ag, mpath) : false;
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"export_metrics\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_printf(&sb, ",\"success\":%s,\"path\":", ok ? "true" : "false");
+        json_write_escaped(&sb, mpath);
+        sb_putc(&sb, '}');
+        rpc_emit_line(rpc, sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "get_capabilities") == 0) {
+        char *cj = pi_agent_capabilities_json(ag);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"get_capabilities\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_puts(&sb, ",\"success\":true,\"data\":");
+        sb_puts(&sb, cj ? cj : "{}");
+        sb_putc(&sb, '}');
+        free(cj);
+        rpc_emit_line(rpc, sb.data);
+        sb_free(&sb);
+    } else if (strcmp(type, "get_job_events") == 0) {
+        uint64_t since = (uint64_t)json_get_num(cmd, "since_seq", 0);
+        char *ej = pi_agent_bg_job_events_json(since);
+        StrBuf sb; sb_init(&sb);
+        sb_puts(&sb, "{\"type\":\"response\",\"command\":\"get_job_events\",\"id\":");
+        json_write_escaped(&sb, id);
+        sb_puts(&sb, ",\"success\":true,\"data\":");
+        sb_puts(&sb, ej ? ej : "{\"latest_seq\":0,\"events\":[]}");
+        sb_putc(&sb, '}');
+        free(ej);
+        rpc_emit_line(rpc, sb.data);
+        sb_free(&sb);
     } else if (strcmp(type, "get_ui") == 0) {
         char *snap = pi_js_ext_get_ui_snapshot_json(&ag->js_ext);
         StrBuf sb; sb_init(&sb);
