@@ -190,26 +190,237 @@ char *pi_context_build_system_prompt(const char *cwd, const PiExtRuntime *rt) {
     return pi_context_build_system_prompt_ex(cwd, rt, NULL);
 }
 
-static void git_shell_escape(const char *s, StrBuf *out) {
-    for (; s && *s; s++) {
-        if (*s == '\'') sb_puts(out, "'\\''");
-        else sb_putc(out, *s);
+static bool is_hex_prefix(const char *s, size_t n) {
+    if (!s || strlen(s) < n) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (!isxdigit((unsigned char)s[i])) return false;
     }
+    return true;
+}
+
+static bool git_resolve_common_dir(const char *git_dir, char *out, size_t cap) {
+    if (!git_dir || !git_dir[0] || !out || cap == 0) return false;
+    char *cd_path = pi_path_join(git_dir, "commondir");
+    if (cd_path && pi_file_exists(cd_path)) {
+        char *raw = pi_read_file(cd_path, NULL);
+        free(cd_path);
+        if (raw) {
+            char *t = pi_trim_inplace(raw);
+            if (t[0]) {
+                char *joined = (t[0] == '/') ? pi_strdup(t) : pi_path_join(git_dir, t);
+                free(raw);
+                if (joined) {
+                    (void)pi_context_canonical_path(joined, out, cap);
+                    free(joined);
+                    return true;
+                }
+            } else {
+                free(raw);
+            }
+        }
+    } else {
+        free(cd_path);
+    }
+    (void)pi_context_canonical_path(git_dir, out, cap);
+    return false;
+}
+
+static bool git_read_ref_short_sha(const char *git_dir, const char *common_dir, const char *ref_name, char *out, size_t cap) {
+    if (!out || cap < 8 || !ref_name || !ref_name[0]) return false;
+    out[0] = '\0';
+    const char *bases[2] = { git_dir, (common_dir && (!git_dir || strcmp(common_dir, git_dir) != 0)) ? common_dir : NULL };
+    for (int i = 0; i < 2; i++) {
+        if (!bases[i] || !bases[i][0]) continue;
+        char *rf = pi_path_join(bases[i], ref_name);
+        if (rf && pi_file_exists(rf)) {
+            char *raw = pi_read_file(rf, NULL);
+            free(rf);
+            if (raw) {
+                char *t = pi_trim_inplace(raw);
+                if (is_hex_prefix(t, 7)) {
+                    memcpy(out, t, 7);
+                    out[7] = '\0';
+                    free(raw);
+                    return true;
+                }
+                free(raw);
+            }
+        } else {
+            free(rf);
+        }
+    }
+    if (common_dir && common_dir[0]) {
+        char *pf = pi_path_join(common_dir, "packed-refs");
+        FILE *fp = pf ? fopen(pf, "r") : NULL;
+        free(pf);
+        if (fp) {
+            char line[1024];
+            size_t rlen = strlen(ref_name);
+            while (fgets(line, sizeof(line), fp)) {
+                pi_trim_inplace(line);
+                if (!line[0] || line[0] == '#' || line[0] == '^') continue;
+                char *sp = strchr(line, ' ');
+                if (!sp || (size_t)(sp - line) < 7) continue;
+                if (is_hex_prefix(line, 7) && strlen(sp + 1) == rlen && strcmp(sp + 1, ref_name) == 0) {
+                    memcpy(out, line, 7);
+                    out[7] = '\0';
+                    fclose(fp);
+                    return true;
+                }
+            }
+            fclose(fp);
+        }
+    }
+    return false;
+}
+
+static bool git_read_head_from_gitdir(
+    const char *git_dir,
+    char *branch_out, size_t branch_cap,
+    char *short_sha_out, size_t sha_cap
+) {
+    if (branch_out && branch_cap > 0) branch_out[0] = '\0';
+    if (short_sha_out && sha_cap > 0) short_sha_out[0] = '\0';
+    if (!git_dir || !git_dir[0]) return false;
+
+    char *head_path = pi_path_join(git_dir, "HEAD");
+    char *raw = head_path ? pi_read_file(head_path, NULL) : NULL;
+    free(head_path);
+    if (!raw) return false;
+
+    char *t = pi_trim_inplace(raw);
+    bool ok = false;
+    if (pi_starts_with(t, "ref: ")) {
+        const char *ref_name = pi_trim_inplace(t + 5);
+        if (ref_name[0]) {
+            ok = true;
+            if (branch_out && branch_cap > 0) {
+                const char *b = pi_starts_with(ref_name, "refs/heads/") ? ref_name + 11 : ref_name;
+                snprintf(branch_out, branch_cap, "%s", b);
+            }
+            if (short_sha_out && sha_cap >= 8) {
+                char common_dir[PATH_MAX] = {0};
+                (void)git_resolve_common_dir(git_dir, common_dir, sizeof(common_dir));
+                (void)git_read_ref_short_sha(git_dir, common_dir, ref_name, short_sha_out, sha_cap);
+            }
+        }
+    } else if (is_hex_prefix(t, 7)) {
+        ok = true;
+        if (branch_out && branch_cap >= 8) {
+            memcpy(branch_out, t, 7);
+            branch_out[7] = '\0';
+        }
+        if (short_sha_out && sha_cap >= 8) {
+            memcpy(short_sha_out, t, 7);
+            short_sha_out[7] = '\0';
+        }
+    }
+    free(raw);
+    return ok;
+}
+
+bool pi_git_find_root(const char *dir, char *top_out, size_t top_cap, char *git_dir_out, size_t git_dir_cap) {
+    if (top_out && top_cap > 0) top_out[0] = '\0';
+    if (git_dir_out && git_dir_cap > 0) git_dir_out[0] = '\0';
+    if (!dir || !dir[0]) return false;
+
+    char cur[PATH_MAX] = {0};
+    (void)pi_context_canonical_path(dir, cur, sizeof(cur));
+    if (!cur[0]) return false;
+
+    struct stat st;
+    if (stat(cur, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        char *sl = strrchr(cur, '/');
+        if (sl) {
+            if (sl == cur) sl[1] = '\0';
+            else *sl = '\0';
+        }
+    }
+
+    char *home = pi_home_dir();
+    char home_real[PATH_MAX] = {0};
+    bool has_home = (home && home[0] && pi_context_canonical_path(home, home_real, sizeof(home_real)));
+    if (!has_home && home && home[0]) {
+        snprintf(home_real, sizeof(home_real), "%s", home);
+        has_home = true;
+    }
+    free(home);
+
+    bool inside_home = has_home && pi_starts_with(cur, home_real) && strcmp(cur, home_real) != 0;
+
+    for (int depth = 0; depth < 64; depth++) {
+        /* Ignore a stray ~/.git dotfile repo when dir is a subdir inside $HOME */
+        if (inside_home && strcmp(cur, home_real) == 0) break;
+
+        char *gpath = pi_path_join(cur, ".git");
+        if (gpath && stat(gpath, &st) == 0) {
+            char resolved_gdir[PATH_MAX] = {0};
+            bool valid = false;
+            if (S_ISDIR(st.st_mode)) {
+                (void)pi_context_canonical_path(gpath, resolved_gdir, sizeof(resolved_gdir));
+                valid = (resolved_gdir[0] != '\0');
+            } else if (S_ISREG(st.st_mode)) {
+                char *txt = pi_read_file(gpath, NULL);
+                if (txt) {
+                    char *tr = pi_trim_inplace(txt);
+                    if (pi_starts_with(tr, "gitdir:")) {
+                        char *target = pi_trim_inplace(tr + 7);
+                        if (target[0]) {
+                            char *joined = (target[0] == '/') ? pi_strdup(target) : pi_path_join(cur, target);
+                            if (joined) {
+                                (void)pi_context_canonical_path(joined, resolved_gdir, sizeof(resolved_gdir));
+                                valid = (resolved_gdir[0] != '\0' && pi_is_dir(resolved_gdir));
+                                free(joined);
+                            }
+                        }
+                    }
+                    free(txt);
+                }
+            }
+            free(gpath);
+            if (valid) {
+                if (top_out && top_cap > 0) snprintf(top_out, top_cap, "%s", cur);
+                if (git_dir_out && git_dir_cap > 0) snprintf(git_dir_out, git_dir_cap, "%s", resolved_gdir);
+                return true;
+            }
+        } else {
+            free(gpath);
+        }
+
+        if (strcmp(cur, "/") == 0 || strcmp(cur, ".") == 0) break;
+        char *sl = strrchr(cur, '/');
+        if (!sl) break;
+        if (sl == cur) cur[1] = '\0';
+        else *sl = '\0';
+    }
+    return false;
+}
+
+bool pi_git_read_head(const char *dir, char *branch_out, size_t branch_cap, char *short_sha_out, size_t sha_cap) {
+    if (branch_out && branch_cap > 0) branch_out[0] = '\0';
+    if (short_sha_out && sha_cap > 0) short_sha_out[0] = '\0';
+    char git_dir[PATH_MAX] = {0};
+    if (!pi_git_find_root(dir, NULL, 0, git_dir, sizeof(git_dir))) return false;
+    return git_read_head_from_gitdir(git_dir, branch_out, branch_cap, short_sha_out, sha_cap);
 }
 
 static void git_read_branch(const char *dir, char *branch, size_t cap) {
-    branch[0] = '\0';
-    StrBuf esc; sb_init(&esc);
-    git_shell_escape(dir, &esc);
-    StrBuf cmd; sb_init(&cmd);
-    sb_printf(&cmd, "git -C '%s' symbolic-ref --short HEAD </dev/null 2>/dev/null || git -C '%s' rev-parse --short HEAD </dev/null 2>/dev/null", esc.data, esc.data);
-    FILE *bp = popen(cmd.data, "r");
-    sb_free(&cmd);
-    sb_free(&esc);
-    if (bp) {
-        if (fgets(branch, (int)cap, bp)) pi_trim_inplace(branch);
-        (void)pclose(bp);
+    (void)pi_git_read_head(dir, branch, cap, NULL, 0);
+}
+
+static void strip_trailing_dot_git(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!path || !path[0]) return;
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t len = strlen(tmp);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    if (len >= 5 && strcmp(tmp + len - 5, "/.git") == 0) {
+        tmp[len - 5] = '\0';
+        if (!tmp[0]) snprintf(tmp, sizeof(tmp), "/");
     }
+    (void)pi_context_canonical_path(tmp, out, cap);
 }
 
 static void append_git_container_children(const char *cwd, StrBuf *sb) {
@@ -263,99 +474,77 @@ bool pi_context_canonical_path(const char *path, char *out, size_t cap) {
 
 static void append_git_workspace_info(const char *cwd, StrBuf *sb) {
     if (!cwd || !cwd[0] || !sb) return;
-    StrBuf esc;
-    sb_init(&esc);
-    git_shell_escape(cwd, &esc);
-
-    StrBuf cmd;
-    sb_init(&cmd);
-    sb_printf(&cmd, "git -C '%s' rev-parse --show-toplevel </dev/null 2>/dev/null", esc.data);
-    FILE *p = popen(cmd.data, "r");
-    sb_free(&cmd);
-
-    char top[512] = {0};
-    bool has_top = false;
-    if (p) {
-        bool ok = (fgets(top, sizeof(top), p) != NULL);
-        int rc = pclose(p);
-        if (ok && rc == 0) {
-            pi_trim_inplace(top);
-            if (top[0]) has_top = true;
-        }
-    }
-
-    if (has_top) {
-        char *home = pi_home_dir();
-        char cwd_real[PATH_MAX] = {0};
-        char top_real[PATH_MAX] = {0};
-        char home_real[PATH_MAX] = {0};
-        const char *cr = realpath(cwd, cwd_real) ? cwd_real : cwd;
-        const char *tr = realpath(top, top_real) ? top_real : top;
-        const char *hr = (home && realpath(home, home_real)) ? home_real : home;
-        /* Ignore a stray ~/.git dotfile repo when cwd is a subdirectory inside $HOME */
-        if (hr && strcmp(tr, hr) == 0 && strcmp(cr, hr) != 0) {
-            has_top = false;
-        }
-        free(home);
-    }
-
-    if (!has_top) {
-        sb_free(&esc);
+    char top[PATH_MAX] = {0};
+    char git_dir[PATH_MAX] = {0};
+    if (!pi_git_find_root(cwd, top, sizeof(top), git_dir, sizeof(git_dir))) {
         append_git_container_children(cwd, sb);
         return;
     }
 
     char branch[128] = {0};
-    git_read_branch(cwd, branch, sizeof(branch));
+    (void)git_read_head_from_gitdir(git_dir, branch, sizeof(branch), NULL, 0);
 
     sb_puts(sb, "\n# Git Workspace\n");
-    char top_canon[PATH_MAX] = {0};
-    (void)pi_context_canonical_path(top, top_canon, sizeof(top_canon));
-    sb_printf(sb, "- Active worktree: %s (active)", top_canon[0] ? top_canon : top);
+    sb_printf(sb, "- Active worktree: %s (active)", top);
     if (branch[0]) sb_printf(sb, " (branch: %s)", branch);
     sb_putc(sb, '\n');
 
-    sb_init(&cmd);
-    sb_printf(&cmd, "git -C '%s' worktree list --porcelain </dev/null 2>/dev/null", esc.data);
-    FILE *wp = popen(cmd.data, "r");
-    sb_free(&cmd);
-    sb_free(&esc);
-    if (wp) {
-        StrBuf others;
-        sb_init(&others);
-        char line[600];
-        char cur_wt[512] = {0};
-        char cur_br[128] = {0};
-        int count = 0;
-        while (count < 8) {
-            bool eof = (fgets(line, sizeof(line), wp) == NULL);
-            if (!eof) pi_trim_inplace(line);
-            if (eof || line[0] == '\0') {
-                if (cur_wt[0] && strcmp(cur_wt, top) != 0) {
-                    if (others.len > 0) sb_puts(&others, ", ");
-                    sb_puts(&others, cur_wt);
-                    if (cur_br[0]) sb_printf(&others, " [%s]", cur_br);
-                    count++;
-                }
-                cur_wt[0] = '\0';
-                cur_br[0] = '\0';
-                if (eof) break;
-                continue;
-            }
-            if (pi_starts_with(line, "worktree ")) {
-                snprintf(cur_wt, sizeof(cur_wt), "%s", line + 9);
-            } else if (pi_starts_with(line, "branch refs/heads/")) {
-                snprintf(cur_br, sizeof(cur_br), "%s", line + 18);
-            } else if (pi_starts_with(line, "HEAD ") && !cur_br[0]) {
-                snprintf(cur_br, sizeof(cur_br), "%.7s", line + 5);
-            }
+    /* Enumerate sibling worktrees directly from <common_dir>/worktrees (zero popen). */
+    char common_dir[PATH_MAX] = {0};
+    bool is_linked = git_resolve_common_dir(git_dir, common_dir, sizeof(common_dir));
+    StrBuf others;
+    sb_init(&others);
+    int count = 0;
+
+    if (is_linked && common_dir[0]) {
+        char main_wt[PATH_MAX] = {0};
+        strip_trailing_dot_git(common_dir, main_wt, sizeof(main_wt));
+        if (main_wt[0] && pi_is_dir(main_wt) && strcmp(main_wt, top) != 0) {
+            char mbr[128] = {0};
+            (void)git_read_head_from_gitdir(common_dir, mbr, sizeof(mbr), NULL, 0);
+            sb_puts(&others, main_wt);
+            if (mbr[0]) sb_printf(&others, " [%s]", mbr);
+            count++;
         }
-        (void)pclose(wp);
-        if (others.len > 0) {
-            sb_printf(sb, "- Other worktrees: %s\n", others.data);
-        }
-        sb_free(&others);
     }
+
+    if (common_dir[0] && count < 8) {
+        char *wt_root = pi_path_join(common_dir, "worktrees");
+        DIR *dp = wt_root ? opendir(wt_root) : NULL;
+        if (dp) {
+            struct dirent *de;
+            while ((de = readdir(dp)) != NULL && count < 8) {
+                if (de->d_name[0] == '.') continue;
+                char *wdir = pi_path_join(wt_root, de->d_name);
+                if (!wdir || !pi_is_dir(wdir)) { free(wdir); continue; }
+                char *gd_file = pi_path_join(wdir, "gitdir");
+                char *raw_gd = gd_file ? pi_read_file(gd_file, NULL) : NULL;
+                free(gd_file);
+                if (raw_gd) {
+                    char *tr = pi_trim_inplace(raw_gd);
+                    char wt_path[PATH_MAX] = {0};
+                    strip_trailing_dot_git(tr, wt_path, sizeof(wt_path));
+                    if (wt_path[0] && pi_is_dir(wt_path) && strcmp(wt_path, top) != 0) {
+                        char wbr[128] = {0};
+                        (void)git_read_head_from_gitdir(wdir, wbr, sizeof(wbr), NULL, 0);
+                        if (others.len > 0) sb_puts(&others, ", ");
+                        sb_puts(&others, wt_path);
+                        if (wbr[0]) sb_printf(&others, " [%s]", wbr);
+                        count++;
+                    }
+                    free(raw_gd);
+                }
+                free(wdir);
+            }
+            closedir(dp);
+        }
+        free(wt_root);
+    }
+
+    if (others.len > 0) {
+        sb_printf(sb, "- Other worktrees: %s\n", others.data);
+    }
+    sb_free(&others);
     sb_puts(sb, "- Use the paths above directly; avoid repeating pwd or git worktree list unless you switch directories.\n");
 }
 

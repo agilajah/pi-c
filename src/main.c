@@ -852,7 +852,10 @@ int main(int argc, char **argv) {
     if (goal_opt && goal_opt[0]) {
         pi_goal_start(&ag.goal, goal_opt);
     }
-    pi_agent_refresh_system(&ag);
+    if ((sys_prompt_opt && sys_prompt_opt[0]) || append_sys_count > 0 || skill_count > 0 ||
+        no_skills || no_context_files || start_mode || (goal_opt && goal_opt[0])) {
+        pi_agent_refresh_system(&ag);
+    }
     pi_agent_load_js_ext(&ag, js_exts, js_ext_count);
     pi_agent_load_templates(&ag, tpl_opts, tpl_count, no_prompt_templates);
     pi_agent_load_mcp(&ag, no_mcp);

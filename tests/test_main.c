@@ -6709,6 +6709,59 @@ static void test_v021_oauth_backoff_lsp_batch_verify_and_crop(void) {
     (void)system(rm_cmd);
 }
 
+static void test_fast_git_startup(void) {
+    char dir[] = "/tmp/pi_fastgit_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp for fast git startup");
+
+    /* Non-git directory returns false quickly */
+    char top[PATH_MAX], gdir[PATH_MAX], br[128], sha[32];
+    ASSERT_TRUE(!pi_git_find_root(dir, top, sizeof(top), gdir, sizeof(gdir)),
+                "pi_git_find_root returns false outside git repo");
+
+    /* Real repo + linked worktree */
+    char main_repo[512], wt_dir[512];
+    snprintf(main_repo, sizeof(main_repo), "%s/main_repo", dir);
+    snprintf(wt_dir, sizeof(wt_dir), "%s/wt_feat", dir);
+    ASSERT_TRUE(pi_mkdir_p(main_repo), "mkdir main_repo");
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+        "git -C '%s' init -b main >/dev/null 2>&1 && "
+        "git -C '%s' config user.email t@t && git -C '%s' config user.name t && "
+        "echo hi > '%s/a.txt' && git -C '%s' add a.txt && "
+        "git -C '%s' commit -m init >/dev/null 2>&1 && "
+        "git -C '%s' worktree add -b feat-x '%s' >/dev/null 2>&1",
+        main_repo, main_repo, main_repo, main_repo, main_repo, main_repo, main_repo, wt_dir);
+    ASSERT_TRUE(system(cmd) == 0, "init git repo and linked worktree");
+
+    char main_real[PATH_MAX], wt_real[PATH_MAX];
+    const char *mr = realpath(main_repo, main_real) ? main_real : main_repo;
+    const char *wr = realpath(wt_dir, wt_real) ? wt_real : wt_dir;
+
+    ASSERT_TRUE(pi_git_find_root(main_repo, top, sizeof(top), gdir, sizeof(gdir)) && strcmp(top, mr) == 0,
+                "pi_git_find_root finds main repo root");
+    ASSERT_TRUE(pi_git_read_head(main_repo, br, sizeof(br), sha, sizeof(sha)) &&
+                strcmp(br, "main") == 0 && strlen(sha) == 7,
+                "pi_git_read_head reads main branch and 7-char SHA");
+
+    ASSERT_TRUE(pi_git_find_root(wt_dir, top, sizeof(top), gdir, sizeof(gdir)) && strcmp(top, wr) == 0,
+                "pi_git_find_root finds linked worktree root");
+    ASSERT_TRUE(pi_git_read_head(wt_dir, br, sizeof(br), sha, sizeof(sha)) &&
+                strcmp(br, "feat-x") == 0 && strlen(sha) == 7,
+                "pi_git_read_head reads linked worktree branch and 7-char SHA");
+
+    char *sp = pi_context_build_system_prompt(wt_dir, NULL);
+    ASSERT_TRUE(sp != NULL &&
+                strstr(sp, "- Active worktree:") != NULL &&
+                strstr(sp, "- Other worktrees:") != NULL &&
+                strstr(sp, "feat-x") != NULL &&
+                strstr(sp, "[main]") != NULL,
+                "pure-C system prompt emits Active worktree and Other worktrees");
+    free(sp);
+
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", dir);
+    (void)system(cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -6763,6 +6816,7 @@ int main(void) {
     test_v019_salvage_worktree_coalesce_preload_and_modular();
     test_v020_multimodal_read_oauth_heredoc_verify_and_visual_eval();
     test_v021_oauth_backoff_lsp_batch_verify_and_crop();
+    test_fast_git_startup();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

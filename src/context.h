@@ -62,6 +62,10 @@ size_t pi_tool_attach_result_images(const char *cwd, const char *tool_text, PiMe
 /* Canonicalize a filesystem path via realpath(PATH_MAX) with clean fallback. */
 bool pi_context_canonical_path(const char *path, char *out, size_t cap);
 
+/* Pure-C .git inspection helpers (zero subprocess / popen overhead). */
+bool pi_git_find_root(const char *dir, char *top_out, size_t top_cap, char *git_dir_out, size_t git_dir_cap);
+bool pi_git_read_head(const char *dir, char *branch_out, size_t branch_cap, char *short_sha_out, size_t sha_cap);
+
 /* List discovered skill names/paths for /help or diagnostics */
 void pi_context_list_skills(const char *cwd, StrBuf *out);
 

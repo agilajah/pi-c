@@ -404,60 +404,11 @@ static bool loop_hist_record(
 }
 
 static void detect_git_head_short(const char *dir, char *out, size_t cap) {
-    out[0] = '\0';
-    if (!dir || !dir[0] || cap < 2) return;
-    StrBuf esc; sb_init(&esc);
-    for (const char *s = dir; *s; s++) {
-        if (*s == '\'') sb_puts(&esc, "'\\''");
-        else sb_putc(&esc, *s);
-    }
-    StrBuf cmd; sb_init(&cmd);
-    sb_printf(&cmd, "git -C '%s' rev-parse --short HEAD </dev/null 2>/dev/null", esc.data);
-    FILE *fp = popen(cmd.data, "r");
-    sb_free(&cmd);
-    sb_free(&esc);
-    if (fp) {
-        if (fgets(out, (int)cap, fp)) pi_trim_inplace(out);
-        (void)pclose(fp);
-    }
+    (void)pi_git_read_head(dir, NULL, 0, out, cap);
 }
 
 static bool detect_git_toplevel(const char *dir, char *out, size_t cap) {
-    out[0] = '\0';
-    if (!dir || !dir[0] || cap < 2) return false;
-    StrBuf esc; sb_init(&esc);
-    for (const char *s = dir; *s; s++) {
-        if (*s == '\'') sb_puts(&esc, "'\\''");
-        else sb_putc(&esc, *s);
-    }
-    StrBuf cmd; sb_init(&cmd);
-    sb_printf(&cmd, "git -C '%s' rev-parse --show-toplevel </dev/null 2>/dev/null", esc.data);
-    FILE *fp = popen(cmd.data, "r");
-    sb_free(&cmd);
-    sb_free(&esc);
-    if (!fp) return false;
-    char raw[PATH_MAX] = {0};
-    bool ok = (fgets(raw, sizeof(raw), fp) != NULL);
-    int rc = pclose(fp);
-    if (!ok || rc != 0) return false;
-    pi_trim_inplace(raw);
-    if (!raw[0]) return false;
-    /* Ignore a stray ~/.git dotfile repo when dir is a subdir inside $HOME */
-    char *home = pi_home_dir();
-    char raw_c[PATH_MAX] = {0}, dir_c[PATH_MAX] = {0}, home_c[PATH_MAX] = {0};
-    (void)pi_context_canonical_path(raw, raw_c, sizeof(raw_c));
-    (void)pi_context_canonical_path(dir, dir_c, sizeof(dir_c));
-    bool ignore_home = false;
-    if (home && home[0]) {
-        (void)pi_context_canonical_path(home, home_c, sizeof(home_c));
-        if (strcmp(raw_c, home_c) == 0 && strcmp(dir_c, home_c) != 0) {
-            ignore_home = true;
-        }
-    }
-    free(home);
-    if (ignore_home) return false;
-    snprintf(out, cap, "%s", raw_c[0] ? raw_c : raw);
-    return true;
+    return pi_git_find_root(dir, out, cap, NULL, 0);
 }
 
 static bool cmd_is_focused_test(const char *cmd, const char *output) {
@@ -1169,22 +1120,7 @@ static bool write_test_log_file(const PiAgent *ag, const char *content, char *pa
 }
 
 static void detect_git_branch(const char *dir, char *out, size_t cap) {
-    out[0] = '\0';
-    if (!dir || !dir[0] || cap < 2) return;
-    StrBuf esc; sb_init(&esc);
-    for (const char *s = dir; *s; s++) {
-        if (*s == '\'') sb_puts(&esc, "'\\''");
-        else sb_putc(&esc, *s);
-    }
-    StrBuf cmd; sb_init(&cmd);
-    sb_printf(&cmd, "git -C '%s' symbolic-ref --short HEAD </dev/null 2>/dev/null || git -C '%s' rev-parse --short HEAD </dev/null 2>/dev/null", esc.data, esc.data);
-    FILE *fp = popen(cmd.data, "r");
-    sb_free(&cmd);
-    sb_free(&esc);
-    if (fp) {
-        if (fgets(out, (int)cap, fp)) pi_trim_inplace(out);
-        (void)pclose(fp);
-    }
+    (void)pi_git_read_head(dir, out, cap, NULL, 0);
 }
 
 static void sync_bg_jobs_to_checkpoint(PiAgent *ag) {
