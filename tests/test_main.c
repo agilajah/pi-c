@@ -4635,6 +4635,152 @@ static void test_human_readable_sessions(void) {
     rmdir(dir);
 }
 
+static void test_leading_dropped_paths_and_pins(void) {
+    char tmpl[] = "/tmp/pi_lead_drop_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "leading drop temp dir created");
+    if (!dir) return;
+
+    char shot_path[512];
+    snprintf(shot_path, sizeof(shot_path), "%s/Screenshot 1.png", dir);
+    FILE *fp = fopen(shot_path, "wb");
+    if (fp) { fputs("png", fp); fclose(fp); }
+
+    StrBuf raw; sb_init(&raw);
+    for (const char *p = shot_path; *p; p++) {
+        if (*p == ' ') sb_putc(&raw, '\\');
+        sb_putc(&raw, *p);
+    }
+    sb_puts(&raw, " cek ini dong");
+
+    StrBuf rw; sb_init(&rw);
+    size_t cnt = 0; char fname[128] = {0};
+    ASSERT_TRUE(pi_rewrite_leading_dropped_paths(raw.data, &rw, &cnt, fname, sizeof(fname)),
+                "rewrites unbracketed Ghostty dropped path with trailing prompt");
+    ASSERT_TRUE(cnt == 1 && strcmp(fname, "Screenshot 1.png") == 0,
+                "leading drop basename matches");
+    ASSERT_TRUE(rw.data && strstr(rw.data, "@\"") != NULL && strstr(rw.data, "cek ini dong") != NULL,
+                "rewritten prompt keeps trailing text verbatim");
+    sb_free(&raw); sb_free(&rw);
+
+    sb_init(&rw);
+    ASSERT_TRUE(!pi_rewrite_leading_dropped_paths("/help", &rw, &cnt, fname, sizeof(fname)),
+                "does not hijack /help slash command");
+    ASSERT_TRUE(!pi_rewrite_leading_dropped_paths("/compact auth", &rw, &cnt, fname, sizeof(fname)),
+                "does not hijack /compact slash command");
+    ASSERT_TRUE(!pi_rewrite_leading_dropped_paths("/no/such/file.png hi", &rw, &cnt, fname, sizeof(fname)),
+                "does not rewrite nonexistent path");
+    sb_free(&rw);
+
+    /* Test pin persistence across reload and compaction */
+    char *prev_override = getenv("PI_SESSION_DIR") ? pi_strdup(getenv("PI_SESSION_DIR")) : NULL;
+    setenv("PI_SESSION_DIR", dir, 1);
+
+    PiThinkingLevel tl = PI_THINK_OFF;
+    PiModelInfo custom = {0};
+    char merr[128] = {0};
+    const PiModelInfo *m = pi_resolve_model("anthropic", "claude-sonnet-4-5", NULL, &tl, &custom, merr, sizeof(merr));
+    ASSERT_TRUE(m != NULL, "model resolves for pin test");
+    if (m) {
+        PiAgent ag;
+        pi_agent_init(&ag, dir, m, NULL, PI_THINK_OFF, true, false);
+        free(ag.api_key); ag.api_key = NULL;
+        free(ag.api_key_override); ag.api_key_override = NULL;
+        pi_session_create(&ag.session, m->id);
+        char *spath = pi_strdup(ag.session.path);
+
+        ASSERT_TRUE(pi_session_add_pin(&ag.session, "Roadmap: docs/roadmap.md"), "add pin 1");
+        ASSERT_TRUE(pi_session_add_pin(&ag.session, "Target worktree: feat/polish"), "add pin 2");
+        ASSERT_TRUE(ag.session.pin_count == 2, "pin_count == 2");
+
+        for (int i = 0; i < 6; i++) {
+            PiMessage mu; pi_msg_init(&mu, PI_ROLE_USER); pi_msg_add_text(&mu, "work");
+            pi_session_append_msg(&ag.session, &mu, NULL); pi_msg_free(&mu);
+        }
+        StrBuf csum; sb_init(&csum);
+        ASSERT_TRUE(pi_agent_compact_ex(&ag, NULL, &csum), "compact succeeds with pins");
+        sb_free(&csum);
+        ASSERT_TRUE(ag.session.pin_count == 2, "pins survive compaction");
+
+        ASSERT_TRUE(pi_session_remove_pin(&ag.session, 1), "remove pin #1");
+        ASSERT_TRUE(ag.session.pin_count == 1, "pin_count == 1 after remove");
+
+        PiSession rel;
+        pi_session_init(&rel, dir, true);
+        ASSERT_TRUE(pi_session_load(&rel, spath), "reload session with pins");
+        ASSERT_TRUE(rel.pin_count == 1, "reloaded pin_count == 1");
+        ASSERT_STREQ(rel.pins[0], "Target worktree: feat/polish", "surviving pin matches after reload");
+        pi_session_free(&rel);
+
+        pi_agent_free(&ag);
+        unlink(spath);
+        free(spath);
+    }
+
+    if (prev_override) { setenv("PI_SESSION_DIR", prev_override, 1); free(prev_override); }
+    else unsetenv("PI_SESSION_DIR");
+
+    unlink(shot_path);
+    rmdir(dir);
+}
+
+static void test_read_outline_and_max_cost(void) {
+    char tmpl[] = "/tmp/pi_outline_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    ASSERT_TRUE(dir != NULL, "outline temp dir created");
+    if (!dir) return;
+
+    char cpath[512];
+    snprintf(cpath, sizeof(cpath), "%s/sample.c", dir);
+    FILE *fc = fopen(cpath, "w");
+    if (fc) {
+        fputs("/* comment */\n#include <stdio.h>\n\nint alpha_helper(int x) {\n    return x + 1;\n}\n\nstruct MyWidget {\n    int id;\n};\n\nvoid beta_entry(void) {\n    alpha_helper(1);\n}\n", fc);
+        fclose(fc);
+    }
+
+    PiThinkingLevel tl = PI_THINK_OFF;
+    PiModelInfo custom = {0};
+    char merr[128] = {0};
+    const PiModelInfo *m = pi_resolve_model("anthropic", "claude-sonnet-4-5", NULL, &tl, &custom, merr, sizeof(merr));
+    ASSERT_TRUE(m != NULL, "model resolves for outline/max_cost test");
+    if (m) {
+        PiAgent ag;
+        pi_agent_init(&ag, dir, m, NULL, PI_THINK_OFF, false, false);
+        StrBuf args; sb_init(&args);
+        sb_printf(&args, "{\"path\":\"%s\"}", cpath);
+        bool is_err = false;
+        char *out = pi_agent_exec_tool(&ag, "read_outline", args.data, &is_err);
+        sb_free(&args);
+        ASSERT_TRUE(!is_err && out != NULL, "read_outline runs cleanly");
+        ASSERT_TRUE(out && strstr(out, "alpha_helper") != NULL && strstr(out, "beta_entry") != NULL,
+                    "read_outline extracts C functions");
+        ASSERT_TRUE(out && strstr(out, "L4:") != NULL, "read_outline reports accurate 1-based line numbers");
+        free(out);
+
+        /* Verify hard cost brake triggers cleanly without network call */
+        ag.max_cost_usd = 0.05;
+        ag.session.total_usage.cost_usd = 0.06;
+        StrBuf err; sb_init(&err);
+        bool ok = pi_agent_prompt(&ag, "hello", NULL, NULL, &err);
+        ASSERT_TRUE(!ok && ag.hit_max_cost, "max_cost brake stops prompt before LLM request");
+        sb_free(&err);
+        pi_agent_free(&ag);
+    }
+
+    /* Verify git workspace awareness inside an isolated temp git repo */
+    char git_cmd[640];
+    snprintf(git_cmd, sizeof(git_cmd), "git -C \"%s\" init -b main >/dev/null 2>&1", dir);
+    if (system(git_cmd) == 0) {
+        char *sys = pi_context_build_system_prompt(dir, NULL);
+        ASSERT_TRUE(sys && strstr(sys, "# Git Workspace") != NULL && strstr(sys, "Active worktree:") != NULL,
+                    "system prompt includes automatic Git Workspace section");
+        free(sys);
+    }
+
+    snprintf(git_cmd, sizeof(git_cmd), "rm -rf \"%s\"", dir);
+    (void)system(git_cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -4675,6 +4821,8 @@ int main(void) {
     test_screen_selection_and_copy();
     test_dropped_paths_and_media_context();
     test_human_readable_sessions();
+    test_leading_dropped_paths_and_pins();
+    test_read_outline_and_max_cost();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

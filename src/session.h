@@ -19,6 +19,9 @@ typedef struct PiSession {
 
     PiUsage total_usage;
     int compactions;
+
+    char **pins;
+    size_t pin_count;
 } PiSession;
 
 void pi_session_init(PiSession *s, const char *cwd, bool persistent);
@@ -50,6 +53,9 @@ bool pi_session_push_mem_msg(PiSession *s, const PiMessage *msg);
 bool pi_session_append_compaction(PiSession *s, const char *summary, size_t dropped_count);
 bool pi_session_append_compaction_ex(PiSession *s, const char *summary, size_t dropped_count, size_t tokens_before);
 bool pi_session_append_custom(PiSession *s, const char *custom_type, const char *data_json);
+bool pi_session_add_pin(PiSession *s, const char *text);
+bool pi_session_remove_pin(PiSession *s, size_t idx_1based);
+void pi_session_clear_pins(PiSession *s);
 bool pi_session_set_name(PiSession *s, const char *name);
 bool pi_session_fork(PiSession *s, const char *model_id, char *err_buf, size_t err_cap);
 bool pi_session_rewind(PiSession *s, size_t keep_msg_count);

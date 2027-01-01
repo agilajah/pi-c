@@ -42,7 +42,180 @@ int pi_run_print(PiAgent *ag, const char *prompt) {
     putchar('\n');
     fflush(stdout);
     sb_free(&err);
-    return ag->hit_max_turns ? 2 : (ok ? 0 : 1);
+    return ag->hit_max_cost ? 3 : (ag->hit_max_turns ? 2 : (ok ? 0 : 1));
+}
+
+/* ---------- Summary-only / JSON-summary mode ---------- */
+typedef struct SummaryRunCtx {
+    FILE *log_fp;
+    int turns;
+    int tool_calls;
+    int tool_errors;
+    char *files_changed[32];
+    size_t files_changed_count;
+    StrBuf last_error;
+} SummaryRunCtx;
+
+static void sum_record_file(SummaryRunCtx *sc, const char *name, const char *args_json) {
+    if (!sc || !name || !args_json) return;
+    if (strcmp(name, "write") != 0 && strcmp(name, "edit") != 0) return;
+    char jerr[64];
+    JsonVal *v = json_parse(args_json, jerr, sizeof(jerr));
+    if (!v) return;
+    const char *path = json_get_str(v, "path", NULL);
+    if (path && path[0] && sc->files_changed_count < 32) {
+        bool dup = false;
+        for (size_t i = 0; i < sc->files_changed_count; i++) {
+            if (strcmp(sc->files_changed[i], path) == 0) { dup = true; break; }
+        }
+        if (!dup) sc->files_changed[sc->files_changed_count++] = pi_strdup(path);
+    }
+    json_free(v);
+}
+
+static void sum_turn_start(int turn, void *ud) {
+    SummaryRunCtx *sc = (SummaryRunCtx *)ud;
+    sc->turns = turn;
+    if (sc->log_fp) { fprintf(sc->log_fp, "\n--- turn %d ---\n", turn); fflush(sc->log_fp); }
+}
+
+static void sum_text_delta(const char *delta, void *ud) {
+    SummaryRunCtx *sc = (SummaryRunCtx *)ud;
+    if (sc->log_fp && delta) fputs(delta, sc->log_fp);
+}
+
+static void sum_tool_start(const char *id, const char *name, const char *args_json, void *ud) {
+    (void)id;
+    SummaryRunCtx *sc = (SummaryRunCtx *)ud;
+    sc->tool_calls++;
+    sum_record_file(sc, name, args_json);
+    if (sc->log_fp) {
+        fprintf(sc->log_fp, "\n[tool_start %s] %s\n", name ? name : "tool", args_json ? args_json : "{}");
+        fflush(sc->log_fp);
+    }
+}
+
+static void sum_tool_end(const char *id, const char *name, const char *result, bool is_error, int64_t elapsed_ms, void *ud) {
+    (void)id;
+    SummaryRunCtx *sc = (SummaryRunCtx *)ud;
+    if (is_error) sc->tool_errors++;
+    if (sc->log_fp) {
+        fprintf(sc->log_fp, "[tool_end %s %s %lldms]\n%s\n",
+            name ? name : "tool", is_error ? "ERR" : "OK", (long long)elapsed_ms, result ? result : "");
+        fflush(sc->log_fp);
+    }
+}
+
+static void sum_error(const char *msg, void *ud) {
+    SummaryRunCtx *sc = (SummaryRunCtx *)ud;
+    if (msg && msg[0]) {
+        sb_reset(&sc->last_error);
+        sb_puts(&sc->last_error, msg);
+    }
+    if (sc->log_fp) { fprintf(sc->log_fp, "\n[error] %s\n", msg ? msg : "unknown"); fflush(sc->log_fp); }
+}
+
+int pi_run_summary(PiAgent *ag, const char *prompt, bool as_json) {
+    int64_t t0 = pi_now_ms();
+    char log_path[128];
+    snprintf(log_path, sizeof(log_path), "/tmp/pi_run_%ld_%lld.log", (long)getpid(), (long long)t0);
+    SummaryRunCtx sc;
+    memset(&sc, 0, sizeof(sc));
+    sb_init(&sc.last_error);
+    sc.log_fp = fopen(log_path, "w");
+
+    PiAgentEvents ev = {
+        .on_turn_start = sum_turn_start,
+        .on_text_delta = sum_text_delta,
+        .on_tool_start = sum_tool_start,
+        .on_tool_end = sum_tool_end,
+        .on_error = sum_error,
+        .userdata = &sc
+    };
+    StrBuf final_text;
+    sb_init(&final_text);
+    StrBuf err;
+    sb_init(&err);
+    bool ok = pi_agent_prompt(ag, prompt, &ev, &final_text, &err);
+    int64_t elapsed_ms = pi_now_ms() - t0;
+    if (sc.log_fp) { fputc('\n', sc.log_fp); fclose(sc.log_fp); sc.log_fp = NULL; }
+
+    int exit_code = ag->hit_max_cost ? 3 : (ag->hit_max_turns ? 2 : (ok ? 0 : 1));
+    const char *status = ag->hit_max_cost ? "max_cost"
+                       : (ag->hit_max_turns ? "max_turns" : (ok ? "ok" : "error"));
+    const char *err_str = sc.last_error.len > 0 ? sc.last_error.data : (err.len > 0 ? err.data : "");
+
+    StrBuf brief;
+    sb_init(&brief);
+    const char *ft = final_text.data ? final_text.data : "";
+    while (*ft == ' ' || *ft == '\n' || *ft == '\r' || *ft == '\t') ft++;
+    for (size_t i = 0; ft[i] && brief.len < 400; i++) {
+        char c = (ft[i] == '\n' || ft[i] == '\r') ? ' ' : ft[i];
+        if (c == ' ' && brief.len > 0 && brief.data[brief.len - 1] == ' ') continue;
+        sb_putc(&brief, c);
+    }
+    if (strlen(ft) > 400) sb_puts(&brief, "...");
+
+    const PiUsage *u = &ag->session.total_usage;
+    if (as_json) {
+        StrBuf jb;
+        sb_init(&jb);
+        sb_printf(&jb, "{\"ok\":%s,\"status\":\"%s\",\"exit_code\":%d,\"provider\":",
+            ok ? "true" : "false", status, exit_code);
+        json_write_escaped(&jb, ag->model ? ag->model->provider : "");
+        sb_puts(&jb, ",\"model\":");
+        json_write_escaped(&jb, ag->model ? ag->model->id : "");
+        sb_printf(&jb, ",\"turns\":%d,\"tool_calls\":%d,\"tool_errors\":%d,\"elapsed_ms\":%lld",
+            sc.turns, sc.tool_calls, sc.tool_errors, (long long)elapsed_ms);
+        sb_printf(&jb, ",\"usage\":{\"input\":%lld,\"output\":%lld,\"cache_read\":%lld,\"cost\":%.6f}",
+            (long long)u->input_tokens, (long long)u->output_tokens,
+            (long long)u->cache_read_tokens, u->cost_usd);
+        sb_puts(&jb, ",\"files_changed\":[");
+        for (size_t i = 0; i < sc.files_changed_count; i++) {
+            if (i > 0) sb_putc(&jb, ',');
+            json_write_escaped(&jb, sc.files_changed[i]);
+        }
+        sb_puts(&jb, "],\"log_path\":");
+        json_write_escaped(&jb, log_path);
+        sb_puts(&jb, ",\"summary\":");
+        json_write_escaped(&jb, brief.data ? brief.data : "");
+        sb_puts(&jb, ",\"error\":");
+        json_write_escaped(&jb, err_str);
+        sb_putc(&jb, '}');
+        puts(jb.data);
+        sb_free(&jb);
+    } else {
+        printf("status: %s\n", status);
+        printf("model: %s/%s\n",
+            ag->model ? ag->model->provider : "-",
+            ag->model ? ag->model->id : "-");
+        printf("turns: %d | tools: %d (%d err) | elapsed: %.1fs\n",
+            sc.turns, sc.tool_calls, sc.tool_errors, (double)elapsed_ms / 1000.0);
+        printf("usage: in=%lld out=%lld cache_r=%lld cost=$%.4f\n",
+            (long long)u->input_tokens, (long long)u->output_tokens,
+            (long long)u->cache_read_tokens, u->cost_usd);
+        printf("files_changed: ");
+        if (sc.files_changed_count == 0) {
+            puts("none");
+        } else {
+            for (size_t i = 0; i < sc.files_changed_count; i++) {
+                if (i > 0) fputs(", ", stdout);
+                fputs(sc.files_changed[i], stdout);
+            }
+            putchar('\n');
+        }
+        printf("log: %s\n", log_path);
+        if (err_str[0]) printf("error: %s\n", err_str);
+        if (brief.len > 0) printf("summary: %s\n", brief.data);
+    }
+    fflush(stdout);
+
+    for (size_t i = 0; i < sc.files_changed_count; i++) free(sc.files_changed[i]);
+    sb_free(&sc.last_error);
+    sb_free(&brief);
+    sb_free(&final_text);
+    sb_free(&err);
+    return exit_code;
 }
 
 /* ---------- JSONL Event helpers (shared by --mode json & --mode rpc) ---------- */
@@ -391,12 +564,12 @@ int pi_run_json(PiAgent *ag, const char *prompt) {
     sb_free(&err);
 
     StrBuf end; sb_init(&end);
-    sb_printf(&end, "{\"type\":\"agent_end\",\"ok\":%s,\"aborted\":%s,\"hit_max_turns\":%s}",
+    sb_printf(&end, "{\"type\":\"agent_end\",\"ok\":%s,\"aborted\":%s,\"hit_max_turns\":%s,\"hit_max_cost\":%s}",
         ok ? "true" : "false", ag->abort_flag ? "true" : "false",
-        ag->hit_max_turns ? "true" : "false");
+        ag->hit_max_turns ? "true" : "false", ag->hit_max_cost ? "true" : "false");
     json_emit_line(end.data);
     sb_free(&end);
-    return ag->hit_max_turns ? 2 : (ok ? 0 : 1);
+    return ag->hit_max_cost ? 3 : (ag->hit_max_turns ? 2 : (ok ? 0 : 1));
 }
 
 /* ---------- RPC State & Serialization ---------- */

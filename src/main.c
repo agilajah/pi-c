@@ -55,6 +55,9 @@ static void print_usage(void) {
         " -na, --no-approve                Disable confirmation prompts (default)\n"
         "      --goal <objective>          Set an active goal with goal_update/goal_complete\n"
         "      --max-turns <N>             Max agent turns per prompt (1..500, env PI_MAX_TURNS)\n"
+        "      --max-cost <USD>            Hard cost brake (exit 3 when reached, env PI_MAX_COST)\n"
+        "      --summary-only              Print compact summary only (full log in /tmp/pi_run_*.log)\n"
+        "      --json-summary              Print single-line JSON summary (full log in /tmp/pi_run_*.log)\n"
         "  -e, --extension <file.js>       Load a plain JS extension in embedded QuickJS\n"
         " -ne, --no-extensions             Disable auto-discovered extensions\n"
         "      --skill <path>              Load an additional skill directory or SKILL.md\n"
@@ -485,6 +488,9 @@ int main(int argc, char **argv) {
     bool offline = false;
     bool fast_flag = false;
     bool verbose = false;
+    bool summary_only = false;
+    bool json_summary = false;
+    double max_cost_opt = 0.0;
     const char *theme_path_opt = NULL;
     const char *use_theme_opt = NULL;
     const char *skill_opts[32];
@@ -612,6 +618,15 @@ int main(int argc, char **argv) {
             if (max_turns_opt < 1) max_turns_opt = 1;
             if (max_turns_opt > 500) max_turns_opt = 500;
             max_turns_set = true;
+        } else if (!stop_opts && strcmp(a, "--max-cost") == 0 && i + 1 < argc) {
+            max_cost_opt = atof(argv[++i]);
+            if (max_cost_opt < 0.0) max_cost_opt = 0.0;
+        } else if (!stop_opts && strcmp(a, "--summary-only") == 0) {
+            summary_only = true;
+            print_mode = true;
+        } else if (!stop_opts && strcmp(a, "--json-summary") == 0) {
+            json_summary = true;
+            print_mode = true;
         } else if (!stop_opts && (strcmp(a, "-e") == 0 || strcmp(a, "--extension") == 0) && i + 1 < argc && js_ext_count < 32) {
             js_exts[js_ext_count++] = argv[++i];
         } else if (!stop_opts && strcmp(a, "--export") == 0 && i + 1 < argc) {
@@ -759,6 +774,7 @@ int main(int argc, char **argv) {
     }
     if (max_turns_set) ag.max_turns = max_turns_opt;
     else if (goal_opt && goal_opt[0]) ag.max_turns = 128;
+    if (max_cost_opt > 0.0) ag.max_cost_usd = max_cost_opt;
     if (goal_opt && goal_opt[0]) {
         pi_goal_start(&ag.goal, goal_opt);
     }
@@ -862,6 +878,13 @@ int main(int argc, char **argv) {
                 rc = 1;
             } else {
                 rc = pi_run_json(&ag, expanded);
+            }
+        } else if (summary_only || json_summary) {
+            if (!expanded || !expanded[0]) {
+                fprintf(stderr, "error: --summary-only/--json-summary requires a prompt\n");
+                rc = 1;
+            } else {
+                rc = pi_run_summary(&ag, expanded, json_summary);
             }
         } else if (print_mode || !interactive) {
             if (!expanded || !expanded[0]) {

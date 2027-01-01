@@ -64,6 +64,7 @@ typedef struct PiAgent {
     size_t model_cycle_pattern_count;
     PiTemplateSet templates;
     int max_turns;
+    double max_cost_usd;
     int depth;
     int call_tool_depth;
     const PiAgentEvents *active_events;
@@ -74,6 +75,7 @@ typedef struct PiAgent {
     size_t last_turn_think_chars;
     double last_turn_tok_per_sec;
     bool hit_max_turns;
+    bool hit_max_cost;
     bool last_turn_decode_burst;
     char session_affinity[48];
     char *(*drain_steer)(void *userdata);

@@ -186,6 +186,88 @@ char *pi_context_build_system_prompt(const char *cwd, const PiExtRuntime *rt) {
     return pi_context_build_system_prompt_ex(cwd, rt, NULL);
 }
 
+static void append_git_workspace_info(const char *cwd, StrBuf *sb) {
+    if (!cwd || !cwd[0] || !sb) return;
+    StrBuf esc;
+    sb_init(&esc);
+    for (const char *s = cwd; *s; s++) {
+        if (*s == '\'') sb_puts(&esc, "'\\''");
+        else sb_putc(&esc, *s);
+    }
+
+    StrBuf cmd;
+    sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' rev-parse --show-toplevel </dev/null 2>/dev/null", esc.data);
+    FILE *p = popen(cmd.data, "r");
+    sb_free(&cmd);
+    if (!p) { sb_free(&esc); return; }
+
+    char top[512] = {0};
+    bool ok = (fgets(top, sizeof(top), p) != NULL);
+    int rc = pclose(p);
+    if (!ok || rc != 0) { sb_free(&esc); return; }
+    pi_trim_inplace(top);
+    if (!top[0]) { sb_free(&esc); return; }
+
+    char branch[128] = {0};
+    sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' symbolic-ref --short HEAD </dev/null 2>/dev/null || git -C '%s' rev-parse --short HEAD </dev/null 2>/dev/null", esc.data, esc.data);
+    FILE *bp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    if (bp) {
+        (void)fgets(branch, sizeof(branch), bp);
+        (void)pclose(bp);
+        pi_trim_inplace(branch);
+    }
+
+    sb_puts(sb, "\n# Git Workspace\n");
+    sb_printf(sb, "- Active worktree: %s", top);
+    if (branch[0]) sb_printf(sb, " (branch: %s)", branch);
+    sb_putc(sb, '\n');
+
+    sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' worktree list --porcelain </dev/null 2>/dev/null", esc.data);
+    FILE *wp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    sb_free(&esc);
+    if (!wp) return;
+
+    StrBuf others;
+    sb_init(&others);
+    char line[600];
+    char cur_wt[512] = {0};
+    char cur_br[128] = {0};
+    int count = 0;
+    while (count < 8) {
+        bool eof = (fgets(line, sizeof(line), wp) == NULL);
+        if (!eof) pi_trim_inplace(line);
+        if (eof || line[0] == '\0') {
+            if (cur_wt[0] && strcmp(cur_wt, top) != 0) {
+                if (others.len > 0) sb_puts(&others, ", ");
+                sb_puts(&others, cur_wt);
+                if (cur_br[0]) sb_printf(&others, " [%s]", cur_br);
+                count++;
+            }
+            cur_wt[0] = '\0';
+            cur_br[0] = '\0';
+            if (eof) break;
+            continue;
+        }
+        if (pi_starts_with(line, "worktree ")) {
+            snprintf(cur_wt, sizeof(cur_wt), "%s", line + 9);
+        } else if (pi_starts_with(line, "branch refs/heads/")) {
+            snprintf(cur_br, sizeof(cur_br), "%s", line + 18);
+        } else if (pi_starts_with(line, "HEAD ") && !cur_br[0]) {
+            snprintf(cur_br, sizeof(cur_br), "%.7s", line + 5);
+        }
+    }
+    (void)pclose(wp);
+    if (others.len > 0) {
+        sb_printf(sb, "- Other worktrees: %s\n", others.data);
+    }
+    sb_free(&others);
+}
+
 char *pi_context_build_system_prompt_ex(const char *cwd, const PiExtRuntime *rt, const PiContextOptions *opts) {
     StrBuf sb;
     sb_init(&sb);
@@ -210,6 +292,7 @@ char *pi_context_build_system_prompt_ex(const char *cwd, const PiExtRuntime *rt,
     if (opts && opts->model_label && opts->model_label[0]) {
         sb_printf(&sb, "Active model: %s\n", opts->model_label);
     }
+    append_git_workspace_info(cwd, &sb);
 
     if (opts && opts->agent_mode_note && opts->agent_mode_note[0]) {
         sb_puts(&sb, "\n\n# Active Mode\n");
@@ -418,6 +501,98 @@ static bool path_needs_quotes(const char *p) {
         }
     }
     return false;
+}
+
+static void append_normalized_path_token(StrBuf *out, const char *path) {
+    if (path_needs_quotes(path)) {
+        sb_puts(out, "@\"");
+        for (const char *s = path; *s; s++) {
+            if (*s == '"' || *s == '\\') sb_putc(out, '\\');
+            sb_putc(out, *s);
+        }
+        sb_puts(out, "\" ");
+    } else {
+        sb_putc(out, '@');
+        sb_puts(out, path);
+        sb_putc(out, ' ');
+    }
+}
+
+bool pi_rewrite_leading_dropped_paths(const char *raw, StrBuf *out, size_t *out_count, char *first_name_out, size_t first_name_cap) {
+    if (!raw || !out) return false;
+    if (out_count) *out_count = 0;
+    if (first_name_out && first_name_cap > 0) first_name_out[0] = '\0';
+
+    const char *p = raw;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (!*p) return false;
+
+    char *home = pi_home_dir();
+    char *paths[32];
+    size_t count = 0;
+
+    while (*p && count < 32) {
+        const char *save = p;
+        StrBuf tok;
+        sb_init(&tok);
+        if (*p == '\'' || *p == '"') {
+            char q = *p++;
+            while (*p && *p != q) {
+                if (q == '"' && *p == '\\' && p[1]) {
+                    p++;
+                    sb_putc(&tok, *p++);
+                    continue;
+                }
+                sb_putc(&tok, *p++);
+            }
+            if (*p != q) { sb_free(&tok); p = save; break; }
+            p++;
+        } else {
+            while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+                if (*p == '\\' && p[1] && p[1] != '\n') {
+                    p++;
+                    sb_putc(&tok, *p++);
+                    continue;
+                }
+                sb_putc(&tok, *p++);
+            }
+        }
+        if (tok.len == 0) { sb_free(&tok); p = save; break; }
+        char *decoded = decode_file_uri_inplace(tok.data);
+        sb_free(&tok);
+        if (!decoded) { p = save; break; }
+
+        char *resolved = NULL;
+        if (pi_starts_with(decoded, "~/") && home) {
+            resolved = pi_path_join(home, decoded + 2);
+            free(decoded);
+        } else {
+            resolved = decoded;
+        }
+        struct stat st;
+        if (!resolved || resolved[0] != '/' || stat(resolved, &st) != 0) {
+            free(resolved);
+            p = save;
+            break;
+        }
+        paths[count++] = resolved;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    }
+    free(home);
+
+    if (count == 0) return false;
+    for (size_t i = 0; i < count; i++) {
+        append_normalized_path_token(out, paths[i]);
+    }
+    if (*p) sb_puts(out, p);
+    if (out_count) *out_count = count;
+    if (first_name_out && first_name_cap > 0) {
+        const char *base = strrchr(paths[0], '/');
+        base = base ? base + 1 : paths[0];
+        snprintf(first_name_out, first_name_cap, "%s", base);
+    }
+    for (size_t i = 0; i < count; i++) free(paths[i]);
+    return true;
 }
 
 bool pi_normalize_dropped_paths(const char *raw, StrBuf *out, size_t *out_count, char *first_name_out, size_t first_name_cap) {

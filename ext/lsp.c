@@ -988,8 +988,177 @@ static int lsp_cmd(const char *args, void *userdata) {
     return 0;
 }
 
+static bool is_outline_symbol_line(const char *trimmed, const char *ext) {
+    if (!trimmed || !trimmed[0]) return false;
+    if (trimmed[0] == '/' || trimmed[0] == '*' || trimmed[0] == '#' || trimmed[0] == '}') return false;
+    if (ext && (pi_strcasecmp(ext, ".py") == 0)) {
+        return pi_starts_with(trimmed, "def ") || pi_starts_with(trimmed, "async def ") ||
+               pi_starts_with(trimmed, "class ");
+    }
+    if (ext && (pi_strcasecmp(ext, ".rs") == 0)) {
+        return pi_starts_with(trimmed, "fn ") || pi_starts_with(trimmed, "pub fn ") ||
+               pi_starts_with(trimmed, "pub async fn ") || pi_starts_with(trimmed, "async fn ") ||
+               pi_starts_with(trimmed, "pub(crate) fn ") || pi_starts_with(trimmed, "struct ") ||
+               pi_starts_with(trimmed, "pub struct ") || pi_starts_with(trimmed, "enum ") ||
+               pi_starts_with(trimmed, "pub enum ") || pi_starts_with(trimmed, "trait ") ||
+               pi_starts_with(trimmed, "pub trait ") || pi_starts_with(trimmed, "impl ") ||
+               pi_starts_with(trimmed, "impl<") || pi_starts_with(trimmed, "mod ") ||
+               pi_starts_with(trimmed, "pub mod ");
+    }
+    if (ext && (pi_strcasecmp(ext, ".go") == 0)) {
+        return pi_starts_with(trimmed, "func ") ||
+               (pi_starts_with(trimmed, "type ") && (strstr(trimmed, " struct") || strstr(trimmed, " interface")));
+    }
+    if (ext && (pi_strcasecmp(ext, ".ts") == 0 || pi_strcasecmp(ext, ".tsx") == 0 ||
+                pi_strcasecmp(ext, ".js") == 0 || pi_strcasecmp(ext, ".jsx") == 0 ||
+                pi_strcasecmp(ext, ".mjs") == 0 || pi_strcasecmp(ext, ".cjs") == 0)) {
+        return pi_starts_with(trimmed, "function ") || pi_starts_with(trimmed, "async function ") ||
+               pi_starts_with(trimmed, "export function ") || pi_starts_with(trimmed, "export async function ") ||
+               pi_starts_with(trimmed, "export default function ") || pi_starts_with(trimmed, "class ") ||
+               pi_starts_with(trimmed, "export class ") || pi_starts_with(trimmed, "interface ") ||
+               pi_starts_with(trimmed, "export interface ") || pi_starts_with(trimmed, "type ") ||
+               pi_starts_with(trimmed, "export type ") || pi_starts_with(trimmed, "export const ");
+    }
+    /* C / C++ / Header / generic fallback */
+    if (pi_starts_with(trimmed, "typedef struct") || pi_starts_with(trimmed, "typedef enum") ||
+        pi_starts_with(trimmed, "struct ") || pi_starts_with(trimmed, "enum ") ||
+        pi_starts_with(trimmed, "class ")) {
+        return strchr(trimmed, '{') != NULL || strchr(trimmed, ';') == NULL;
+    }
+    /* Function definition heuristic: contains '(' and '{' or ends with ')' (multi-line signature), not control flow */
+    if (pi_starts_with(trimmed, "if ") || pi_starts_with(trimmed, "if(") ||
+        pi_starts_with(trimmed, "for ") || pi_starts_with(trimmed, "for(") ||
+        pi_starts_with(trimmed, "while ") || pi_starts_with(trimmed, "while(") ||
+        pi_starts_with(trimmed, "switch ") || pi_starts_with(trimmed, "switch(") ||
+        pi_starts_with(trimmed, "return ") || pi_starts_with(trimmed, "else")) {
+        return false;
+    }
+    const char *lp = strchr(trimmed, '(');
+    if (!lp || lp == trimmed || strchr(trimmed, '=') != NULL) return false;
+    size_t len = strlen(trimmed);
+    bool has_brace = (strchr(trimmed, '{') != NULL);
+    bool has_semi = (strchr(trimmed, ';') != NULL);
+    if (!has_semi && (has_brace || (len > 2 && trimmed[len - 1] == ')'))) {
+        /* Reject indented calls/expressions: keep top-level definitions */
+        return true;
+    }
+    return false;
+}
+
+static char *scan_outline_fallback(const char *abs_path, const char *display_path, bool *is_error) {
+    FILE *fp = fopen(abs_path, "r");
+    if (!fp) {
+        if (is_error) *is_error = true;
+        return pi_strdup("read_outline: failed to open file.");
+    }
+    const char *dot = strrchr(abs_path, '.');
+    StrBuf body;
+    sb_init(&body);
+    char line[1024];
+    int lno = 0;
+    int syms = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        lno++;
+        if (syms >= 200) continue;
+        bool top_level = (line[0] != ' ' && line[0] != '\t');
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        char *tr = pi_strdup(p);
+        pi_trim_inplace(tr);
+        bool keep = false;
+        if (dot && (pi_strcasecmp(dot, ".py") == 0 || pi_strcasecmp(dot, ".rs") == 0 ||
+                    pi_strcasecmp(dot, ".ts") == 0 || pi_strcasecmp(dot, ".tsx") == 0 ||
+                    pi_strcasecmp(dot, ".js") == 0 || pi_strcasecmp(dot, ".jsx") == 0)) {
+            keep = is_outline_symbol_line(tr, dot);
+        } else if (top_level) {
+            keep = is_outline_symbol_line(tr, dot);
+        }
+        if (keep) {
+            if (strlen(tr) > 120) tr[120] = '\0';
+            sb_printf(&body, "L%d: %s\n", lno, tr);
+            syms++;
+        }
+        free(tr);
+    }
+    fclose(fp);
+
+    StrBuf out;
+    sb_init(&out);
+    sb_printf(&out, "[outline: %s (%d lines, %d symbols%s)]\n",
+        display_path ? display_path : abs_path, lno, syms,
+        syms >= 200 ? ", truncated at 200" : "");
+    if (body.len > 0) sb_putn(&out, body.data, body.len);
+    else sb_puts(&out, "(no top-level symbols detected)\n");
+    sb_free(&body);
+    return sb_take(&out);
+}
+
+static char *read_outline_execute(const char *args_json, void *userdata, bool *is_error) {
+    (void)userdata;
+    if (is_error) *is_error = false;
+    char jerr[128];
+    JsonVal *a = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
+    const char *path = json_get_str(a, "path", NULL);
+    if (!path || !path[0]) {
+        json_free(a);
+        if (is_error) *is_error = true;
+        return pi_strdup("read_outline requires 'path'.");
+    }
+    char *path_copy = pi_strdup(path);
+    json_free(a);
+
+    const char *cwd = lsp_effective_cwd();
+    char *abs_path = pi_path_resolve(cwd, path_copy);
+    if (!abs_path || !pi_file_exists(abs_path) || pi_is_dir(abs_path)) {
+        free(abs_path);
+        free(path_copy);
+        if (is_error) *is_error = true;
+        return pi_strdup("read_outline: file not found.");
+    }
+
+    const char *ext = file_ext(abs_path);
+    char err_buf[256] = {0};
+    LspServer *s = lsp_ensure_server(ext, cwd, err_buf, sizeof(err_buf));
+    if (s) {
+        char *uri = path_to_uri(abs_path);
+        if (uri && lsp_sync_doc(s, abs_path, uri, err_buf, sizeof(err_buf))) {
+            int req_id = ++s->next_id;
+            StrBuf req;
+            sb_init(&req);
+            sb_printf(&req, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":", req_id);
+            json_write_escaped(&req, uri);
+            sb_puts(&req, "}}}");
+            bool sent = lsp_send_msg(s, req.data);
+            sb_free(&req);
+            if (sent) {
+                bool to = false;
+                JsonVal *resp = lsp_poll_until(s, req_id, NULL, 1200, &to);
+                JsonVal *result = resp ? json_obj_get(resp, "result") : NULL;
+                if (result && result->type == JSON_ARR && json_arr_len(result) > 0) {
+                    StrBuf sb;
+                    sb_init(&sb);
+                    sb_printf(&sb, "[outline (LSP): %s]\n", path_copy);
+                    format_symbol_tree(&sb, result, 0);
+                    json_free(resp);
+                    free(uri);
+                    free(abs_path);
+                    free(path_copy);
+                    return sb_take(&sb);
+                }
+                json_free(resp);
+            }
+        }
+        free(uri);
+    }
+
+    char *out = scan_outline_fallback(abs_path, path_copy, is_error);
+    free(abs_path);
+    free(path_copy);
+    return out;
+}
+
 PI_EXTENSION(lsp) {
-    api->set_metadata(api, "lsp", "1.0.0", "Lazy LSP client tool (diagnostics, definition, references, hover, symbols)");
+    api->set_metadata(api, "lsp", "1.0.0", "Lazy LSP client tool (diagnostics, definition, references, hover, symbols) + read_outline");
 
     PiExtHooks hooks = { 0 };
     hooks.on_session_start = lsp_on_session_start;
@@ -1005,6 +1174,16 @@ PI_EXTENSION(lsp) {
         true
     };
     api->register_tool(api, &tool);
+
+    PiExtTool outline_tool = {
+        "read_outline",
+        "Return a compact outline of functions, structs, classes, and types with 1-based line numbers (uses LSP documentSymbol when available, else fast built-in scanner). Use before reading large files.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path (relative to cwd or absolute)\"}},\"required\":[\"path\"]}",
+        read_outline_execute,
+        NULL,
+        true
+    };
+    api->register_tool(api, &outline_tool);
 
     PiExtCommand cmd = { "lsp", "Show LSP status or stop servers (/lsp [status|stop])", lsp_cmd, NULL };
     api->register_command(api, &cmd);

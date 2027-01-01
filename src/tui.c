@@ -136,7 +136,14 @@ static bool read_byte_timeout(unsigned char *out, int timeout_ms) {
     return read(STDIN_FILENO, out, 1) == 1;
 }
 
+static KeyEvent g_pushback_ev = { .kind = KEY_NONE, .ch = 0, .mx = 0, .my = 0 };
+
 static KeyEvent poll_key(int timeout_ms) {
+    if (g_pushback_ev.kind != KEY_NONE) {
+        KeyEvent saved = g_pushback_ev;
+        g_pushback_ev.kind = KEY_NONE;
+        return saved;
+    }
     KeyEvent ev = { .kind = KEY_NONE, .ch = 0 };
     unsigned char c = 0;
     if (!read_byte_timeout(&c, timeout_ms)) return ev;
@@ -291,6 +298,9 @@ static const SlashEntry kBuiltinSlash[] = {
     { "new",      "Start a fresh session" },
     { "clear",    "Clear transcript and start fresh session" },
     { "compact",  "Summarize older messages (/compact [focus])" },
+    { "pin",      "Pin context note across compactions (/pin <text>)" },
+    { "pins",     "Show pinned context notes" },
+    { "unpin",    "Remove pinned note (/unpin <N|all>)" },
     { "steer",    "Steer active run at next turn (/steer <msg>)" },
     { "queue",    "Queue follow-up after current run (/queue <msg>)" },
     { "settings", "Toggle UI preferences and save defaults" },
@@ -2395,6 +2405,9 @@ static bool tui_is_instant_busy_slash(const char *trimmed) {
     if (clen == 4 && strncmp(s, "help", 4) == 0) return true;
     if (clen == 4 && strncmp(s, "copy", 4) == 0) return true;
     if (clen == 5 && strncmp(s, "paste", 5) == 0) return true;
+    if (clen == 4 && strncmp(s, "pins", 4) == 0) return true;
+    if (clen == 3 && strncmp(s, "pin", 3) == 0 && args[0]) return true;
+    if (clen == 5 && strncmp(s, "unpin", 5) == 0 && args[0]) return true;
     if (clen == 3 && strncmp(s, "ext", 3) == 0) return true;
     if (clen == 3 && strncmp(s, "mcp", 3) == 0) return true;
     if (clen == 9 && strncmp(s, "subagents", 9) == 0) return true;
@@ -2515,33 +2528,69 @@ static bool tui_handle_editor_key(TuiState *ts, KeyEvent ev) {
     }
 }
 
+static bool tui_maybe_snap_raw_drop(TuiState *ts, int burst_chars) {
+    if (!ts || burst_chars < 6 || !ts->editor.data || ts->editor.len < 6) return false;
+    char c0 = ts->editor.data[0];
+    if (c0 != '/' && c0 != '\'' && c0 != '"' && c0 != '~' && c0 != 'f') return false;
+    StrBuf norm;
+    sb_init(&norm);
+    size_t cnt = 0;
+    char fname[128] = {0};
+    bool ok = pi_normalize_dropped_paths(ts->editor.data, &norm, &cnt, fname, sizeof(fname));
+    if (ok) {
+        sb_reset(&ts->editor);
+        sb_puts(&ts->editor, norm.data);
+        ts->cursor = ts->editor.len;
+        tui_toast_attached(ts, cnt, fname);
+    }
+    sb_free(&norm);
+    return ok;
+}
+
+static bool tui_try_rewrite_drop_submit(TuiState *ts, const char *tr, StrBuf *out) {
+    if (!tr || !tr[0]) return false;
+    if (!(tr[0] == '/' || tr[0] == '\'' || tr[0] == '"' ||
+          pi_starts_with(tr, "file://") || pi_starts_with(tr, "~/"))) {
+        return false;
+    }
+    size_t cnt = 0;
+    char fname[128] = {0};
+    bool ok = pi_rewrite_leading_dropped_paths(tr, out, &cnt, fname, sizeof(fname));
+    if (ok) tui_toast_attached(ts, cnt, fname);
+    return ok;
+}
+
 static void tui_submit_busy_line(TuiState *ts, const char *tr, bool force_followup) {
     if (!tr || !tr[0]) return;
-    hist_push(ts, tr);
-    if (!force_followup && tr[0] == '/') {
-        if (tui_is_instant_busy_slash(tr)) {
-            if (strcmp(tr, "/quit") == 0 || strcmp(tr, "/exit") == 0) {
+    StrBuf drop_rw;
+    sb_init(&drop_rw);
+    bool was_drop = tui_try_rewrite_drop_submit(ts, tr, &drop_rw);
+    const char *eff = was_drop ? drop_rw.data : tr;
+    hist_push(ts, eff);
+    if (!was_drop && !force_followup && eff[0] == '/') {
+        if (tui_is_instant_busy_slash(eff)) {
+            if (strcmp(eff, "/quit") == 0 || strcmp(eff, "/exit") == 0) {
                 ts->ag->abort_flag = 1;
                 ts->quit = true;
                 set_toast(ts, "Stopping and exiting...");
             } else {
-                run_slash_command(ts, tr);
+                run_slash_command(ts, eff);
             }
-        } else if (tui_queue_push(ts->queued_prompts, &ts->queued_count, 16, tr)) {
+        } else if (tui_queue_push(ts->queued_prompts, &ts->queued_count, 16, eff)) {
             char qmsg[96];
-            snprintf(qmsg, sizeof(qmsg), "Queued %s (runs after turn)", tr);
+            snprintf(qmsg, sizeof(qmsg), "Queued %s (runs after turn)", eff);
             set_toast(ts, qmsg);
         } else {
             set_toast(ts, "Queue full (16 max)");
         }
-    } else if (!force_followup && tr[0] == '!') {
-        if (tui_queue_push(ts->queued_prompts, &ts->queued_count, 16, tr)) {
+    } else if (!was_drop && !force_followup && eff[0] == '!') {
+        if (tui_queue_push(ts->queued_prompts, &ts->queued_count, 16, eff)) {
             set_toast(ts, "Queued shell command (runs after turn)");
         } else {
             set_toast(ts, "Queue full (16 max)");
         }
     } else if (force_followup) {
-        if (tui_queue_push(ts->queued_prompts, &ts->queued_count, 16, tr)) {
+        if (tui_queue_push(ts->queued_prompts, &ts->queued_count, 16, eff)) {
             char qmsg[96];
             snprintf(qmsg, sizeof(qmsg), "Follow-up queued (%zu)", ts->queued_count);
             set_toast(ts, qmsg);
@@ -2549,12 +2598,13 @@ static void tui_submit_busy_line(TuiState *ts, const char *tr, bool force_follow
             set_toast(ts, "Follow-up queue full (16 max)");
         }
     } else {
-        if (tui_queue_push(ts->steer_queue, &ts->steer_count, 16, tr)) {
+        if (tui_queue_push(ts->steer_queue, &ts->steer_count, 16, eff)) {
             set_toast(ts, "Steer queued (next turn) · Alt+Enter for follow-up");
         } else {
             set_toast(ts, "Steer queue full (16 max)");
         }
     }
+    sb_free(&drop_rw);
 }
 
 /* ---------- Live Polling During Streaming / Bash ---------- */
@@ -2681,6 +2731,22 @@ static void tui_poll_tick(void *ud) {
             free(line);
             need_redraw = true;
         } else if (tui_handle_editor_key(ts, ev)) {
+            if (ev.kind == KEY_CHAR && !ts->in_paste) {
+                int burst = 1;
+                while (burst < 512) {
+                    KeyEvent nx = poll_key(0);
+                    if (nx.kind == KEY_CHAR) {
+                        insert_char(ts, (char)nx.ch);
+                        burst++;
+                    } else if (nx.kind == KEY_NONE) {
+                        break;
+                    } else {
+                        g_pushback_ev = nx;
+                        break;
+                    }
+                }
+                (void)tui_maybe_snap_raw_drop(ts, burst);
+            }
             update_autocomplete(ts);
             need_redraw = true;
         }
@@ -3470,6 +3536,44 @@ static void run_slash_command(TuiState *ts, const char *line) {
         set_toast(ts, ok ? "Compacted context" : "Compaction cancelled");
         sb_free(&sum);
         render_frame(ts);
+    } else if (strcmp(copy, "pin") == 0) {
+        if (!args[0]) {
+            add_item(ts, ITEM_NOTICE, "Usage: /pin <important context, roadmap path, or rule>");
+        } else if (pi_session_add_pin(&ts->ag->session, args)) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Pinned context (%zu active)", ts->ag->session.pin_count);
+            set_toast(ts, msg);
+        } else {
+            add_item(ts, ITEM_ERROR, "Could not add pin (max 16 active pins).");
+        }
+    } else if (strcmp(copy, "pins") == 0) {
+        if (ts->ag->session.pin_count == 0) {
+            add_item(ts, ITEM_NOTICE, "No pinned context yet. Use /pin <text> to persist notes across compaction.");
+        } else {
+            StrBuf pl; sb_init(&pl);
+            sb_printf(&pl, "Pinned context (%zu):\n", ts->ag->session.pin_count);
+            for (size_t i = 0; i < ts->ag->session.pin_count; i++) {
+                sb_printf(&pl, "  %zu. %s\n", i + 1, ts->ag->session.pins[i]);
+            }
+            add_item(ts, ITEM_NOTICE, pl.data);
+            sb_free(&pl);
+        }
+    } else if (strcmp(copy, "unpin") == 0) {
+        if (!args[0]) {
+            add_item(ts, ITEM_NOTICE, "Usage: /unpin <number|all>");
+        } else if (pi_strcasecmp(args, "all") == 0) {
+            pi_session_clear_pins(&ts->ag->session);
+            set_toast(ts, "Cleared all pinned context");
+        } else {
+            int idx = atoi(args);
+            if (idx > 0 && pi_session_remove_pin(&ts->ag->session, (size_t)idx)) {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "Removed pin #%d", idx);
+                set_toast(ts, msg);
+            } else {
+                add_item(ts, ITEM_ERROR, "Pin number not found. Use /pins to view active pins.");
+            }
+        }
     } else if (strcmp(copy, "steer") == 0) {
         if (!args[0]) {
             add_item(ts, ITEM_NOTICE, "Usage: /steer <message>");
@@ -3698,10 +3802,16 @@ static void run_bang_bash(TuiState *ts, const char *cmd, bool attach_to_llm) {
 
 static void dispatch_tui_input(TuiState *ts, const char *trimmed) {
     if (!trimmed || !trimmed[0]) return;
-    if (trimmed[0] == '/') run_slash_command(ts, trimmed);
+    StrBuf drop_rw;
+    sb_init(&drop_rw);
+    bool was_drop = tui_try_rewrite_drop_submit(ts, trimmed, &drop_rw);
+    if (was_drop) {
+        run_prompt_turn(ts, drop_rw.data);
+    } else if (trimmed[0] == '/') run_slash_command(ts, trimmed);
     else if (pi_starts_with(trimmed, "!!")) run_bang_bash(ts, trimmed + 2, false);
     else if (trimmed[0] == '!') run_bang_bash(ts, trimmed + 1, true);
     else run_prompt_turn(ts, trimmed);
+    sb_free(&drop_rw);
 }
 
 static void dispatch_and_drain(TuiState *ts, const char *trimmed) {
@@ -3784,7 +3894,8 @@ static void apply_autocomplete(TuiState *ts, bool execute_if_slash) {
         ts->cursor = ts->editor.len;
         ts->ac_active = false;
         bool needs_arg = (strcmp(pick, "/steer") == 0 || strcmp(pick, "/queue") == 0 ||
-                          strcmp(pick, "/name") == 0 || strcmp(pick, "/goal") == 0);
+                          strcmp(pick, "/name") == 0 || strcmp(pick, "/goal") == 0 ||
+                          strcmp(pick, "/pin") == 0 || strcmp(pick, "/unpin") == 0);
         if (execute_if_slash && !needs_arg) {
             char *line = pi_strdup(ts->editor.data);
             sb_reset(&ts->editor);
@@ -4061,7 +4172,22 @@ int pi_run_tui(PiAgent *ag, const char *initial_prompt, const char *argv0) {
                 ts.cursor = ts.editor.len;
                 break;
             default:
-                (void)tui_handle_editor_key(&ts, ev);
+                if (tui_handle_editor_key(&ts, ev) && ev.kind == KEY_CHAR && !ts.in_paste) {
+                    int burst = 1;
+                    while (burst < 512) {
+                        KeyEvent nx = poll_key(0);
+                        if (nx.kind == KEY_CHAR) {
+                            insert_char(&ts, (char)nx.ch);
+                            burst++;
+                        } else if (nx.kind == KEY_NONE) {
+                            break;
+                        } else {
+                            g_pushback_ev = nx;
+                            break;
+                        }
+                    }
+                    (void)tui_maybe_snap_raw_drop(&ts, burst);
+                }
                 break;
         }
     }

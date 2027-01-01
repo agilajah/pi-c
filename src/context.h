@@ -34,6 +34,11 @@ const char *pi_media_kind_for_path(const char *path);
  * normalize them to @path / @"path" tokens in out and return true. */
 bool pi_normalize_dropped_paths(const char *raw, StrBuf *out, size_t *out_count, char *first_name_out, size_t first_name_cap);
 
+/* Rewrite one or more leading existing filesystem paths (including unbracketed
+ * Ghostty drops with backslash-escaped spaces) into @path / @"path" tokens,
+ * preserving any trailing prompt text verbatim. */
+bool pi_rewrite_leading_dropped_paths(const char *raw, StrBuf *out, size_t *out_count, char *first_name_out, size_t first_name_cap);
+
 /* Expand @path file references inside a user prompt (skips binary image bytes). */
 char *pi_context_expand_at_files(const char *cwd, const char *prompt, const char *const *extra_files, size_t extra_count);
 

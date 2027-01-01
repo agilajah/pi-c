@@ -173,7 +173,7 @@ static char *build_squad_lead_task(
     sb_printf(&sb, "[squad lead #%zu/%zu] workers #%zu..#%zu of %zu\n",
         squad_idx + 1, squad_count, start + 1, start + count, n);
     sb_puts(&sb, reduce_prompt && reduce_prompt[0] ? reduce_prompt : PI_MAPREDUCE_DEFAULT_REDUCE_PROMPT);
-    sb_puts(&sb, "\n\n");
+    sb_puts(&sb, "\nAll worker outputs are included below. Synthesize directly in one concise response without calling extra tools unless explicitly enabled.\n\n");
     for (size_t k = 0; k < count; k++) {
         size_t i = start + k;
         const char *role = (roles && roles[i] && roles[i][0]) ? roles[i] : "worker";
@@ -545,10 +545,15 @@ static size_t run_squad_leads(
     const char *reduce_provider,
     const char *reduce_model,
     const char *thinking_opt,
+    const char *reduce_tools,
+    int reduce_max_turns,
     char **squad_results,
     bool *squad_oks
 ) {
     size_t ok_squads = 0;
+    const char *eff_tools = (reduce_tools && reduce_tools[0]) ? reduce_tools : "none";
+    int eff_turns = reduce_max_turns >= 2 ? reduce_max_turns : 5;
+    if (eff_turns > 16) eff_turns = 16;
     for (size_t i = 0; i < k; i++) {
         squad_results[i] = NULL;
         squad_oks[i] = false;
@@ -562,9 +567,16 @@ static size_t run_squad_leads(
                 continue;
             }
             bool serr = false;
+            PiSubagentStats cst;
+            memset(&cst, 0, sizeof(cst));
             squad_results[i] = run_single_subagent(
                 parent, squad_tasks[i], "squad_lead", reduce_provider, reduce_model,
-                thinking_opt, "readonly", 2, NULL, &serr);
+                thinking_opt, eff_tools, eff_turns, &cst, &serr);
+            parent->session.total_usage.cost_usd += cst.cost_usd;
+            if (parent->max_cost_usd > 0.0 && parent->session.total_usage.cost_usd >= parent->max_cost_usd) {
+                parent->hit_max_cost = true;
+                parent->abort_flag = 1;
+            }
             squad_oks[i] = !serr;
             if (squad_oks[i]) ok_squads++;
         }
@@ -626,7 +638,7 @@ static size_t run_squad_leads(
                 memset(&cst, 0, sizeof(cst));
                 char *sr = run_single_subagent(
                     parent, squad_tasks[i], "squad_lead", reduce_provider, reduce_model,
-                    thinking_opt, "readonly", 2, &cst, &serr);
+                    thinking_opt, eff_tools, eff_turns, &cst, &serr);
                 unsigned char status_byte = serr ? 1 : 0;
                 ssize_t w0 = write(fds[1], &status_byte, 1);
                 (void)w0;
@@ -709,6 +721,13 @@ static size_t run_squad_leads(
                     squad_oks[idx] = false;
                 } else if (procs[i].cap.len >= 1 + sizeof(PiSubagentStats)) {
                     size_t hdr_sz = 1 + sizeof(PiSubagentStats);
+                    PiSubagentStats cst;
+                    memcpy(&cst, procs[i].cap.data + 1, sizeof(cst));
+                    parent->session.total_usage.cost_usd += cst.cost_usd;
+                    if (parent->max_cost_usd > 0.0 && parent->session.total_usage.cost_usd >= parent->max_cost_usd) {
+                        parent->hit_max_cost = true;
+                        parent->abort_flag = 1;
+                    }
                     squad_oks[idx] = (procs[i].cap.data[0] == 0);
                     StrBuf out;
                     sb_init(&out);
@@ -769,13 +788,21 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         char *reduce_prompt = NULL;
         char *reduce_model = NULL;
         char *reduce_provider = NULL;
+        char *reduce_tools = NULL;
+        int reduce_max_turns = 5;
         if (map_reduce) {
             const char *rp = json_get_str(args, "reduce_prompt", NULL);
             const char *rm = json_get_str(args, "reduce_model", NULL);
             const char *rpv = json_get_str(args, "reduce_provider", NULL);
+            const char *rtl = json_get_str(args, "reduce_tools", NULL);
             if (rp && rp[0]) reduce_prompt = pi_strdup(rp);
             if (rm && rm[0]) reduce_model = pi_strdup(rm);
             if (rpv && rpv[0]) reduce_provider = pi_strdup(rpv);
+            if (rtl && rtl[0]) reduce_tools = pi_strdup(rtl);
+            int rmt = (int)json_get_num(args, "reduce_max_turns", 5);
+            if (rmt < 2) rmt = 2;
+            if (rmt > 16) rmt = 16;
+            reduce_max_turns = rmt;
         }
         /* Auto-scale the inline cap for large batches: split a 64 KB inline budget
          * across workers, clamped to 512..4096 (64 workers -> 1024 chars each).
@@ -895,7 +922,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                     free(tools_arr); free(write_paths); free(write_path_counts);
                     free(turns); free(timeouts); free(results); free(oks);
                     free(elapsed_arr); free(stats_arr);
-                    free(reduce_prompt); free(reduce_model); free(reduce_provider);
+                    free(reduce_prompt); free(reduce_model); free(reduce_provider); free(reduce_tools);
                     if (is_error) *is_error = true;
                     return sb_take(&msg);
                 }
@@ -1132,6 +1159,11 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                                 size_t hdr_sz = 1 + sizeof(PiSubagentStats);
                                 oks[idx] = (procs[i].cap.data[0] == 0);
                                 memcpy(&stats_arr[idx], procs[i].cap.data + 1, sizeof(PiSubagentStats));
+                                parent->session.total_usage.cost_usd += stats_arr[idx].cost_usd;
+                                if (parent->max_cost_usd > 0.0 && parent->session.total_usage.cost_usd >= parent->max_cost_usd) {
+                                    parent->hit_max_cost = true;
+                                    parent->abort_flag = 1;
+                                }
                                 StrBuf out;
                                 sb_init(&out);
                                 sb_putn(&out, procs[i].cap.data + hdr_sz, procs[i].cap.len - hdr_sz);
@@ -1229,6 +1261,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
                 size_t ok_squads = run_squad_leads(
                     parent, k, max_conc, squad_tasks,
                     reduce_provider, reduce_model, reduce_thinking,
+                    reduce_tools, reduce_max_turns,
                     squad_results, squad_oks);
                 (void)ok_squads;
                 for (size_t s = 0; s < k; s++) {
@@ -1320,7 +1353,7 @@ char *pi_subagent_exec(PiAgent *parent, const char *args_json, bool *is_error) {
         free(write_paths); free(write_path_counts);
         free(turns); free(timeouts);
         free(results); free(oks); free(elapsed_arr); free(stats_arr);
-        free(reduce_prompt); free(reduce_model); free(reduce_provider);
+        free(reduce_prompt); free(reduce_model); free(reduce_provider); free(reduce_tools);
 
         if (any_err && is_error) *is_error = true;
         return sb_take(&merged);

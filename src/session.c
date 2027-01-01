@@ -44,6 +44,8 @@ void pi_session_free(PiSession *s) {
     free(s->name);
     free(s->cwd);
     free(s->last_entry_id);
+    for (size_t i = 0; i < s->pin_count; i++) free(s->pins[i]);
+    free(s->pins);
     memset(s, 0, sizeof(*s));
 }
 
@@ -56,6 +58,10 @@ void pi_session_reset(PiSession *s) {
     s->last_entry_id = NULL;
     free(s->name);
     s->name = NULL;
+    for (size_t i = 0; i < s->pin_count; i++) free(s->pins[i]);
+    free(s->pins);
+    s->pins = NULL;
+    s->pin_count = 0;
     free(s->session_id);
     s->session_id = pi_rand_id();
     memset(&s->total_usage, 0, sizeof(s->total_usage));
@@ -229,6 +235,66 @@ bool pi_session_append_compaction_ex(PiSession *s, const char *summary, size_t d
 
 bool pi_session_append_compaction(PiSession *s, const char *summary, size_t dropped_count) {
     return pi_session_append_compaction_ex(s, summary, dropped_count, 0);
+}
+
+static bool pin_add_mem(PiSession *s, const char *text) {
+    if (!s || !text || !text[0] || s->pin_count >= 16) return false;
+    for (size_t i = 0; i < s->pin_count; i++) {
+        if (s->pins[i] && strcmp(s->pins[i], text) == 0) return true;
+    }
+    char **np = (char **)realloc(s->pins, (s->pin_count + 1) * sizeof(char *));
+    if (!np) return false;
+    s->pins = np;
+    s->pins[s->pin_count++] = pi_strdup(text);
+    return true;
+}
+
+static bool pin_remove_mem(PiSession *s, size_t idx_1based) {
+    if (!s || idx_1based == 0 || idx_1based > s->pin_count) return false;
+    size_t idx = idx_1based - 1;
+    free(s->pins[idx]);
+    for (size_t i = idx; i + 1 < s->pin_count; i++) s->pins[i] = s->pins[i + 1];
+    s->pin_count--;
+    return true;
+}
+
+bool pi_session_add_pin(PiSession *s, const char *text) {
+    if (!s || !text) return false;
+    char *copy = pi_strdup(text);
+    char *t = pi_trim_inplace(copy);
+    if (!t[0]) { free(copy); return false; }
+    bool already = false;
+    for (size_t i = 0; i < s->pin_count; i++) {
+        if (s->pins[i] && strcmp(s->pins[i], t) == 0) { already = true; break; }
+    }
+    if (!already && !pin_add_mem(s, t)) { free(copy); return false; }
+    bool ok = true;
+    if (!already) {
+        StrBuf d; sb_init(&d);
+        sb_puts(&d, "{\"text\":");
+        json_write_escaped(&d, t);
+        sb_putc(&d, '}');
+        ok = pi_session_append_custom(s, "pin", d.data);
+        sb_free(&d);
+    }
+    free(copy);
+    return ok;
+}
+
+bool pi_session_remove_pin(PiSession *s, size_t idx_1based) {
+    if (!pin_remove_mem(s, idx_1based)) return false;
+    char data[64];
+    snprintf(data, sizeof(data), "{\"index\":%zu}", idx_1based);
+    return pi_session_append_custom(s, "unpin", data);
+}
+
+void pi_session_clear_pins(PiSession *s) {
+    if (!s) return;
+    for (size_t i = 0; i < s->pin_count; i++) free(s->pins[i]);
+    free(s->pins);
+    s->pins = NULL;
+    s->pin_count = 0;
+    (void)pi_session_append_custom(s, "unpin", "{\"all\":true}");
 }
 
 bool pi_session_append_custom(PiSession *s, const char *custom_type, const char *data_json) {
@@ -593,9 +659,26 @@ bool pi_session_load(PiSession *s, const char *path) {
                     const char *nm = json_get_str(obj, "name", NULL);
                     free(tmp.name);
                     tmp.name = (nm && nm[0]) ? pi_strdup(nm) : NULL;
+                } else if (strcmp(type, "custom") == 0) {
+                    valid_records++;
+                    const char *ct = json_get_str(obj, "customType", "");
+                    JsonVal *data = json_obj_get(obj, "data");
+                    if (strcmp(ct, "pin") == 0 && data) {
+                        const char *pt = json_get_str(data, "text", "");
+                        if (pt[0]) (void)pin_add_mem(&tmp, pt);
+                    } else if (strcmp(ct, "unpin") == 0 && data) {
+                        if (json_get_bool(data, "all", false)) {
+                            for (size_t k = 0; k < tmp.pin_count; k++) free(tmp.pins[k]);
+                            free(tmp.pins);
+                            tmp.pins = NULL;
+                            tmp.pin_count = 0;
+                        } else {
+                            long idx = (long)json_get_num(data, "index", 0);
+                            if (idx > 0) (void)pin_remove_mem(&tmp, (size_t)idx);
+                        }
+                    }
                 } else if (strcmp(type, "model_change") == 0 ||
                            strcmp(type, "thinking_level_change") == 0 ||
-                           strcmp(type, "custom") == 0 ||
                            strcmp(type, "label") == 0) {
                     valid_records++;
                 } else if (strcmp(type, "branch") == 0) {

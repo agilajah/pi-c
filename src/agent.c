@@ -46,6 +46,53 @@ static bool is_readonly_tool_name(const char *name) {
            strcmp(name, "mcp_list_resources") == 0 || strcmp(name, "mcp_read_resource") == 0;
 }
 
+static bool is_tracked_readonly_tool(const char *name) {
+    if (!name) return false;
+    return strcmp(name, "read") == 0 || strcmp(name, "grep") == 0 ||
+           strcmp(name, "find") == 0 || strcmp(name, "ls") == 0 ||
+           strcmp(name, "read_outline") == 0 || strcmp(name, "lsp") == 0;
+}
+
+typedef struct RoCallEntry {
+    char *sig;
+    int hits;
+} RoCallEntry;
+
+static void ro_cache_clear(RoCallEntry *cache, size_t *count) {
+    for (size_t i = 0; i < *count; i++) {
+        free(cache[i].sig);
+        cache[i].sig = NULL;
+        cache[i].hits = 0;
+    }
+    *count = 0;
+}
+
+static int ro_cache_record(RoCallEntry *cache, size_t *count, const char *name, const char *args_json) {
+    StrBuf sb;
+    sb_init(&sb);
+    sb_puts(&sb, name ? name : "");
+    sb_putc(&sb, '\x1f');
+    sb_puts(&sb, args_json ? args_json : "{}");
+    for (size_t i = 0; i < *count; i++) {
+        if (cache[i].sig && strcmp(cache[i].sig, sb.data) == 0) {
+            cache[i].hits++;
+            sb_free(&sb);
+            return cache[i].hits;
+        }
+    }
+    if (*count < 16) {
+        cache[*count].sig = sb_take(&sb);
+        cache[*count].hits = 1;
+        (*count)++;
+    } else {
+        free(cache[0].sig);
+        for (size_t i = 0; i < 15; i++) cache[i] = cache[i + 1];
+        cache[15].sig = sb_take(&sb);
+        cache[15].hits = 1;
+    }
+    return 1;
+}
+
 /* Built-in tools that hold no shared mutable state and can therefore run
  * concurrently in a contiguous batch via pi_tool_readonly_batch(). */
 static bool is_parallel_readonly_tool(const char *name) {
@@ -678,6 +725,13 @@ void pi_agent_init(
     ag->thinking = thinking;
     ag->max_turns = 64;
     {
+        const char *mcost = getenv("PI_MAX_COST");
+        if (mcost && mcost[0]) {
+            double v = atof(mcost);
+            if (v > 0.0) ag->max_cost_usd = v;
+        }
+    }
+    {
         char *aff = pi_rand_id();
         if (aff) {
             snprintf(ag->session_affinity, sizeof(ag->session_affinity), "%s", aff);
@@ -1065,8 +1119,27 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
     bool budget_warned = false;
     int auto_compacts = 0;
     int overflow_retries = 0;
+    RoCallEntry ro_cache[16];
+    size_t ro_cache_count = 0;
+    memset(ro_cache, 0, sizeof(ro_cache));
     ag->hit_max_turns = false;
+    ag->hit_max_cost = false;
     for (int turn = 1; turn <= ag->max_turns; turn++) {
+        /* Hard cost brake check before issuing another LLM request. */
+        if (ag->max_cost_usd > 0.0 && ag->session.total_usage.cost_usd >= ag->max_cost_usd) {
+            ag->hit_max_cost = true;
+            ok = false;
+            char cmsg[160];
+            snprintf(cmsg, sizeof(cmsg), "max_cost ($%.4f) reached (spent $%.4f)",
+                ag->max_cost_usd, ag->session.total_usage.cost_usd);
+            fprintf(stderr, "warning: %s\n", cmsg);
+            if (err_buf) {
+                if (err_buf->len > 0) sb_putc(err_buf, '\n');
+                sb_puts(err_buf, cmsg);
+            }
+            if (events && events->on_error) events->on_error(cmsg, events->userdata);
+            break;
+        }
         /* Per-turn context pre-flight: prune old tool outputs at 70%, compact at 85%. */
         if (ag->depth == 0 && ag->model->context_window > 0 && ag->session.msg_count > 6) {
             size_t est = pi_agent_estimate_tokens(ag);
@@ -1164,13 +1237,20 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         pi_js_ext_fire_context(&ag->js_ext, ag->session.msg_count, &ctx_inj);
         char *turn_sys = NULL;
         const char *use_sys = ag->system_prompt;
-        if (ctx_inj.len > 0) {
+        if (ctx_inj.len > 0 || ag->session.pin_count > 0) {
             StrBuf tsys; sb_init(&tsys);
             if (ag->system_prompt && ag->system_prompt[0]) {
                 sb_puts(&tsys, ag->system_prompt);
                 sb_puts(&tsys, "\n\n");
             }
-            sb_puts(&tsys, ctx_inj.data);
+            if (ag->session.pin_count > 0) {
+                sb_puts(&tsys, "# Pinned Context (Persists Across Compaction)\n");
+                for (size_t pi = 0; pi < ag->session.pin_count; pi++) {
+                    sb_printf(&tsys, "- %s\n", ag->session.pins[pi]);
+                }
+                sb_putc(&tsys, '\n');
+            }
+            if (ctx_inj.len > 0) sb_puts(&tsys, ctx_inj.data);
             turn_sys = sb_take(&tsys);
             use_sys = turn_sys;
         }
@@ -1490,11 +1570,16 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                             blocked_res[k] = pi_strdup("tool call denied by user");
                         } else {
                             free(t_block);
-                            pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_start", bk->name, bk->args_json, false);
-                            job_map[k] = (int)runnable;
-                            jobs[runnable].tool_name = bk->name;
-                            jobs[runnable].args_json = bk->args_json;
-                            runnable++;
+                            int rhits = ro_cache_record(ro_cache, &ro_cache_count, bk->name, bk->args_json);
+                            if (rhits >= 3) {
+                                blocked_res[k] = pi_strdup("[pi-c guard: skipped duplicate read-only tool call (already executed twice with no edits in between). Reuse the earlier output in context and proceed with your edit or answer.]");
+                            } else {
+                                pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_start", bk->name, bk->args_json, false);
+                                job_map[k] = (int)runnable;
+                                jobs[runnable].tool_name = bk->name;
+                                jobs[runnable].args_json = bk->args_json;
+                                runnable++;
+                            }
                         }
                     }
 
@@ -1569,20 +1654,37 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 res = t_block ? t_block : pi_strdup("blocked by extension");
                 t_block = NULL;
             } else {
-                pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_start", b->name, b->args_json, false);
-                res = pi_agent_exec_tool(ag, b->name, b->args_json, &is_err);
-                if (pi_js_ext_has_listener(&ag->js_ext, "tool_execution_update")) {
-                    pi_js_ext_fire_tool_execution_update(&ag->js_ext, b->id, b->name, res);
+                int rhits = 1;
+                if (is_tracked_readonly_tool(b->name)) {
+                    rhits = ro_cache_record(ro_cache, &ro_cache_count, b->name, b->args_json);
+                } else {
+                    ro_cache_clear(ro_cache, &ro_cache_count);
                 }
-                pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_end", b->name, res, is_err);
-                if (t_inj.len > 0) {
-                    StrBuf merged;
-                    sb_init(&merged);
-                    sb_puts(&merged, res);
-                    sb_putc(&merged, '\n');
-                    sb_puts(&merged, t_inj.data);
-                    free(res);
-                    res = sb_take(&merged);
+                if (rhits >= 3) {
+                    res = pi_strdup("[pi-c guard: skipped duplicate read-only tool call (already executed twice with no edits in between). Reuse the earlier output in context and proceed with your edit or answer.]");
+                } else {
+                    pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_start", b->name, b->args_json, false);
+                    res = pi_agent_exec_tool(ag, b->name, b->args_json, &is_err);
+                    if (rhits == 2 && !is_err && res) {
+                        StrBuf hm; sb_init(&hm);
+                        sb_puts(&hm, res);
+                        sb_puts(&hm, "\n[pi-c hint: this exact read-only call already ran earlier with no file edits since; reuse prior results instead of repeating calls.]");
+                        free(res);
+                        res = sb_take(&hm);
+                    }
+                    if (pi_js_ext_has_listener(&ag->js_ext, "tool_execution_update")) {
+                        pi_js_ext_fire_tool_execution_update(&ag->js_ext, b->id, b->name, res);
+                    }
+                    pi_js_ext_fire_tool_exec_event(&ag->js_ext, "tool_execution_end", b->name, res, is_err);
+                    if (t_inj.len > 0) {
+                        StrBuf merged;
+                        sb_init(&merged);
+                        sb_puts(&merged, res);
+                        sb_putc(&merged, '\n');
+                        sb_puts(&merged, t_inj.data);
+                        free(res);
+                        res = sb_take(&merged);
+                    }
                 }
             }
             free(t_block);
@@ -1653,6 +1755,7 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
         }
     }
 
+    ro_cache_clear(ro_cache, &ro_cache_count);
     ag->active_events = prev_events;
     return ok;
 }
