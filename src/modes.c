@@ -710,6 +710,17 @@ static void agui_compact(const char *summary, size_t dropped, size_t kept, bool 
     sb_free(&sb);
 }
 
+static void agui_state_event(const char *kind, const char *payload_json, void *ud) {
+    (void)ud;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"event\":");
+    json_write_escaped(&sb, kind ? kind : "state");
+    sb_printf(&sb, ",\"ts_ms\":%lld,\"data\":%s}",
+        (long long)pi_now_ms(), (payload_json && payload_json[0]) ? payload_json : "{}");
+    json_emit_line(sb.data);
+    sb_free(&sb);
+}
+
 int pi_run_ag_ui(PiAgent *ag, const char *prompt) {
     StrBuf start; sb_init(&start);
     sb_printf(&start, "{\"event\":\"run_started\",\"ts_ms\":%lld,\"session_id\":", (long long)pi_now_ms());
@@ -721,6 +732,17 @@ int pi_run_ag_ui(PiAgent *ag, const char *prompt) {
     sb_putc(&start, '}');
     json_emit_line(start.data);
     sb_free(&start);
+
+    {
+        char *wj = pi_agent_workspace_json(ag);
+        agui_state_event("workspace_changed", wj, NULL);
+        free(wj);
+    }
+    if (ag->goal.active) {
+        char *sj = pi_agent_steps_json(ag);
+        agui_state_event("steps_updated", sj, NULL);
+        free(sj);
+    }
 
     AgUiCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -735,6 +757,7 @@ int pi_run_ag_ui(PiAgent *ag, const char *prompt) {
         .on_error = agui_error,
         .on_subagent_progress = agui_worker_progress,
         .on_compact = agui_compact,
+        .on_state_event = agui_state_event,
         .userdata = &ctx
     };
     StrBuf err; sb_init(&err);
@@ -771,25 +794,36 @@ static void emit_get_state_response(RpcState *rpc, const char *id) {
     json_write_escaped(&sb, ag->mode_name[0] ? ag->mode_name : "default");
     sb_puts(&sb, ",\"cwd\":");
     json_write_escaped(&sb, ag->cwd ? ag->cwd : "");
+    sb_puts(&sb, ",\"active_worktree\":");
+    json_write_escaped(&sb, (ag->session.checkpoint.active_worktree && ag->session.checkpoint.active_worktree[0])
+        ? ag->session.checkpoint.active_worktree : (ag->cwd ? ag->cwd : ""));
+    sb_puts(&sb, ",\"active_branch\":");
+    json_write_escaped(&sb, ag->session.checkpoint.active_branch ? ag->session.checkpoint.active_branch : "");
+    sb_printf(&sb, ",\"workspace_missing\":%s", ag->workspace_missing ? "true" : "false");
     sb_puts(&sb, ",\"session_id\":");
     json_write_escaped(&sb, ag->session.session_id ? ag->session.session_id : "");
     sb_puts(&sb, ",\"session_path\":");
     json_write_escaped(&sb, ag->session.path ? ag->session.path : "");
     sb_puts(&sb, ",\"session_name\":");
     json_write_escaped(&sb, ag->session.name ? ag->session.name : "");
-    sb_printf(&sb,
-        ",\"messages\":%zu,\"extensions\":%zu,\"running\":%s,\"tools_enabled\":%s,\"require_approve\":%s"
-        ",\"context_window\":%d,\"estimated_tokens\":%zu"
-        ",\"total_usage\":{\"input\":%lld,\"output\":%lld,\"cache_read\":%lld,\"cache_write\":%lld,\"cost\":%.6f}}}",
-        ag->session.msg_count,
-        ag->ext.ext_count,
-        rpc->running ? "true" : "false",
-        ag->no_tools ? "false" : "true",
-        ag->require_approve ? "true" : "false",
-        ctx_win, est_tok,
-        (long long)tu->input_tokens, (long long)tu->output_tokens,
-        (long long)tu->cache_read_tokens, (long long)tu->cache_write_tokens,
-        tu->cost_usd);
+    {
+        char *cj = pi_session_checkpoint_to_json(&ag->session);
+        sb_printf(&sb,
+            ",\"messages\":%zu,\"extensions\":%zu,\"running\":%s,\"tools_enabled\":%s,\"require_approve\":%s"
+            ",\"context_window\":%d,\"estimated_tokens\":%zu"
+            ",\"total_usage\":{\"input\":%lld,\"output\":%lld,\"cache_read\":%lld,\"cache_write\":%lld,\"cost\":%.6f}"
+            ",\"checkpoint\":%s}}",
+            ag->session.msg_count,
+            ag->ext.ext_count,
+            rpc->running ? "true" : "false",
+            ag->no_tools ? "false" : "true",
+            ag->require_approve ? "true" : "false",
+            ctx_win, est_tok,
+            (long long)tu->input_tokens, (long long)tu->output_tokens,
+            (long long)tu->cache_read_tokens, (long long)tu->cache_write_tokens,
+            tu->cost_usd, cj ? cj : "{}");
+        free(cj);
+    }
     rpc_emit_line(rpc, sb.data);
     sb_free(&sb);
 }
@@ -1278,6 +1312,19 @@ static char *rpc_drain_steer(void *ud) {
     return rpc ? rpc_q_pop(&rpc->steer_queue) : NULL;
 }
 
+static void rpc_state_event(const char *kind, const char *payload_json, void *ud) {
+    RpcState *rpc = (RpcState *)ud;
+    if (!rpc) return;
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"type\":");
+    json_write_escaped(&sb, kind ? kind : "state");
+    sb_printf(&sb, ",\"data\":%s", (payload_json && payload_json[0]) ? payload_json : "{}");
+    append_req_id(&sb, rpc);
+    sb_putc(&sb, '}');
+    rpc_emit_line(rpc, sb.data);
+    sb_free(&sb);
+}
+
 static bool rpc_ext_confirm(const char *title, const char *question, void *host_ctx) {
     RpcState *rpc = (RpcState *)host_ctx;
     if (!rpc || rpc->stdout_broken) return false;
@@ -1294,11 +1341,20 @@ static bool rpc_ext_confirm(const char *title, const char *question, void *host_
     json_write_escaped(&ev, title ? title : "Tool Approval");
     sb_puts(&ev, ",\"question\":");
     json_write_escaped(&ev, question ? question : "Allow?");
-    if (rpc->ag && rpc->ag->pending_approval_tool && rpc->ag->pending_approval_tool[0]) {
-        sb_puts(&ev, ",\"tool\":");
-        json_write_escaped(&ev, rpc->ag->pending_approval_tool);
-        sb_puts(&ev, ",\"args\":");
-        write_json_args_obj(&ev, rpc->ag->pending_approval_args);
+    if (rpc->ag) {
+        if (rpc->ag->pending_approval_tool && rpc->ag->pending_approval_tool[0]) {
+            sb_puts(&ev, ",\"tool\":");
+            json_write_escaped(&ev, rpc->ag->pending_approval_tool);
+            sb_puts(&ev, ",\"args\":");
+            write_json_args_obj(&ev, rpc->ag->pending_approval_args);
+        }
+        sb_puts(&ev, ",\"cwd\":");
+        json_write_escaped(&ev, rpc->ag->cwd ? rpc->ag->cwd : "");
+        sb_puts(&ev, ",\"active_worktree\":");
+        json_write_escaped(&ev, (rpc->ag->session.checkpoint.active_worktree && rpc->ag->session.checkpoint.active_worktree[0])
+            ? rpc->ag->session.checkpoint.active_worktree : (rpc->ag->cwd ? rpc->ag->cwd : ""));
+        sb_puts(&ev, ",\"branch\":");
+        json_write_escaped(&ev, rpc->ag->session.checkpoint.active_branch ? rpc->ag->session.checkpoint.active_branch : "");
     }
     append_req_id(&ev, rpc);
     sb_putc(&ev, '}');
@@ -1343,6 +1399,7 @@ static void rpc_exec_single_prompt(RpcState *rpc, const char *req_id, const char
         .on_error = j_error,
         .on_subagent_progress = j_subagent_progress,
         .on_compact = j_compact,
+        .on_state_event = rpc_state_event,
         .userdata = rpc
     };
     StrBuf err; sb_init(&err);
@@ -1498,6 +1555,14 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         sb_putc(&sb, '}');
         rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
+        if (ok) {
+            char *wj = pi_agent_workspace_json(ag);
+            rpc_state_event("workspace_changed", wj, rpc);
+            free(wj);
+            char *cj = pi_session_checkpoint_to_json(&ag->session);
+            rpc_state_event("checkpoint_updated", cj, rpc);
+            free(cj);
+        }
     } else if (strcmp(type, "set_tools") == 0) {
         const char *tools_spec = json_get_str(cmd, "tools", NULL);
         const char *excl_spec = json_get_str(cmd, "exclude", NULL);
@@ -1623,6 +1688,19 @@ static void rpc_dispatch_command(RpcState *rpc, const char *raw_line) {
         free(resolved);
         rpc_emit_line(rpc, sb.data);
         sb_free(&sb);
+        if (ok) {
+            char *wj = pi_agent_workspace_json(ag);
+            rpc_state_event("workspace_changed", wj, rpc);
+            free(wj);
+            char *cj = pi_session_checkpoint_to_json(&ag->session);
+            rpc_state_event("checkpoint_updated", cj, rpc);
+            free(cj);
+            if (ag->session.checkpoint.bg_job_count > 0) {
+                char *bj = pi_agent_bg_jobs_json();
+                rpc_state_event("bg_job_updated", bj, rpc);
+                free(bj);
+            }
+        }
     } else if (strcmp(type, "compact") == 0) {
         const char *focus = json_get_str(cmd, "instructions", NULL);
         if (!focus || !focus[0]) focus = json_get_str(cmd, "focus", NULL);

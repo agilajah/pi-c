@@ -23,6 +23,7 @@ typedef struct PiAgentEvents {
     void (*on_error)(const char *message, void *userdata);
     void (*on_subagent_progress)(size_t done, size_t total, size_t active, size_t ok_count, size_t err_count, const char *role, bool last_ok, int64_t elapsed_ms, const PiSubagentStats *stats, void *userdata);
     void (*on_compact)(const char *summary, size_t dropped, size_t kept, bool is_auto, void *userdata);
+    void (*on_state_event)(const char *event_kind, const char *payload_json, void *userdata);
     void *userdata;
 } PiAgentEvents;
 
@@ -145,6 +146,11 @@ char *pi_agent_fuzzy_tool_sig_ex(const char *cwd, const char *name, const char *
 
 /* Re-bind agent cwd and restore persisted background jobs after loading a session. */
 bool pi_agent_apply_session_workspace(PiAgent *ag, StrBuf *warn_out);
+
+/* Structured JSON serializers for RPC / AG-UI live state parity. */
+char *pi_agent_workspace_json(const PiAgent *ag);
+char *pi_agent_steps_json(const PiAgent *ag);
+char *pi_agent_bg_jobs_json(void);
 
 /* Digest a 1-sentence human-readable session title (AI when available, else local). */
 char *pi_agent_digest_session_title(PiAgent *ag);

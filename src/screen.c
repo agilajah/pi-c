@@ -558,6 +558,9 @@ const char *pi_tui_tool_label(const char *tool_name) {
     if (strcmp(tool_name, "ls") == 0) return "List";
     if (strcmp(tool_name, "read_outline") == 0) return "Outline";
     if (strcmp(tool_name, "lsp") == 0) return "LSP";
+    if (strcmp(tool_name, "lsp_diagnostics") == 0) return "Diagnostics";
+    if (strcmp(tool_name, "lsp_definition") == 0) return "Definition";
+    if (strcmp(tool_name, "lsp_references") == 0) return "References";
     if (strcmp(tool_name, "codemode") == 0) return "CodeMode";
     if (strcmp(tool_name, "subagent") == 0) return "Subagent";
     if (strcmp(tool_name, "swarm_spawn") == 0) return "Swarm Spawn";
@@ -689,6 +692,17 @@ void pi_tui_format_tool_summary(const char *name, const char *args_json, char *o
         if (act[0] && txt[0]) snprintf(out, cap, "%s: %s", act, txt);
         else if (act[0]) snprintf(out, cap, "%s", act);
         else if (txt[0]) snprintf(out, cap, "%s", txt);
+    } else if (strcmp(nm, "lsp_diagnostics") == 0 || strcmp(nm, "lsp_definition") == 0 ||
+               strcmp(nm, "lsp_references") == 0) {
+        const char *sym = json_get_str(a, "symbol", "");
+        const char *path = json_get_str(a, "path", "");
+        JsonVal *paths = json_obj_get(a, "paths");
+        size_t pn = json_arr_len(paths);
+        if (sym[0] && path[0]) snprintf(out, cap, "%s in %s", sym, path);
+        else if (sym[0]) snprintf(out, cap, "%s", sym);
+        else if (path[0]) snprintf(out, cap, "%s", path);
+        else if (pn > 0) snprintf(out, cap, "%zu files", pn);
+        else if (strcmp(nm, "lsp_diagnostics") == 0) snprintf(out, cap, "git changed files");
     } else {
         const char *s = json_get_str(a, "command", NULL);
         if (!s) s = json_get_str(a, "path", NULL);

@@ -3,6 +3,7 @@
 #include "../src/str.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1157,6 +1159,409 @@ static char *read_outline_execute(const char *args_json, void *userdata, bool *i
     return out;
 }
 
+static bool lsp_ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+static bool lsp_line_has_word(const char *line, const char *sym, size_t slen, int *col_0based) {
+    if (!line || !sym || slen == 0) return false;
+    const char *p = line;
+    while ((p = strstr(p, sym)) != NULL) {
+        bool left_ok = (p == line) || !lsp_ident_char(p[-1]);
+        bool right_ok = !lsp_ident_char(p[slen]);
+        if (left_ok && right_ok) {
+            if (col_0based) *col_0based = (int)(p - line);
+            return true;
+        }
+        p += 1;
+    }
+    return false;
+}
+
+static bool lsp_line_looks_like_def(const char *trimmed, const char *sym, size_t slen) {
+    if (!trimmed || !sym || slen == 0) return false;
+    int col = 0;
+    if (!lsp_line_has_word(trimmed, sym, slen, &col)) return false;
+    if (pi_starts_with(trimmed, "fn ") || pi_starts_with(trimmed, "pub fn ") ||
+        pi_starts_with(trimmed, "pub(crate) fn ") || pi_starts_with(trimmed, "async fn ") ||
+        pi_starts_with(trimmed, "struct ") || pi_starts_with(trimmed, "pub struct ") ||
+        pi_starts_with(trimmed, "enum ") || pi_starts_with(trimmed, "pub enum ") ||
+        pi_starts_with(trimmed, "trait ") || pi_starts_with(trimmed, "pub trait ") ||
+        pi_starts_with(trimmed, "type ") || pi_starts_with(trimmed, "pub type ") ||
+        pi_starts_with(trimmed, "function ") || pi_starts_with(trimmed, "export function ") ||
+        pi_starts_with(trimmed, "async function ") || pi_starts_with(trimmed, "class ") ||
+        pi_starts_with(trimmed, "export class ") || pi_starts_with(trimmed, "interface ") ||
+        pi_starts_with(trimmed, "export interface ") || pi_starts_with(trimmed, "def ") ||
+        pi_starts_with(trimmed, "export const ") || pi_starts_with(trimmed, "typedef ")) {
+        return true;
+    }
+    /* C/C++ top-level function definition heuristic: `<ret> sym(...) {` or ends with `)` */
+    if (strchr(trimmed, ';') == NULL && strchr(trimmed, '=') == NULL) {
+        const char *after = trimmed + col + slen;
+        while (*after == ' ' || *after == '\t') after++;
+        if (*after == '(' && (strchr(after, '{') != NULL || trimmed[strlen(trimmed) - 1] == ')')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool lsp_skip_dir_name(const char *name) {
+    return !name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+           strcmp(name, ".git") == 0 || strcmp(name, "node_modules") == 0 ||
+           strcmp(name, "target") == 0 || strcmp(name, "build") == 0 ||
+           strcmp(name, "dist") == 0 || strcmp(name, ".venv") == 0;
+}
+
+static bool lsp_is_code_file(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot) return false;
+    static const char *const kExts[] = {
+        ".c", ".h", ".cc", ".cpp", ".hpp", ".rs", ".ts", ".tsx",
+        ".js", ".jsx", ".mjs", ".cjs", ".go", ".py", NULL
+    };
+    for (int i = 0; kExts[i]; i++) {
+        if (pi_strcasecmp(dot, kExts[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool find_symbol_pos_in_file(const char *abs_path, const char *symbol, int *line_1based, int *col_1based) {
+    if (!abs_path || !symbol || !symbol[0]) return false;
+    FILE *fp = fopen(abs_path, "r");
+    if (!fp) return false;
+    size_t slen = strlen(symbol);
+    char line[1024];
+    int lno = 0;
+    int first_l = 0, first_c = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        lno++;
+        int col = 0;
+        if (!lsp_line_has_word(line, symbol, slen, &col)) continue;
+        if (first_l == 0) { first_l = lno; first_c = col + 1; }
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        char *tr = pi_strdup(p);
+        pi_trim_inplace(tr);
+        bool is_def = lsp_line_looks_like_def(tr, symbol, slen);
+        free(tr);
+        if (is_def) {
+            fclose(fp);
+            if (line_1based) *line_1based = lno;
+            if (col_1based) *col_1based = col + 1;
+            return true;
+        }
+    }
+    fclose(fp);
+    if (first_l > 0) {
+        if (line_1based) *line_1based = first_l;
+        if (col_1based) *col_1based = first_c;
+        return true;
+    }
+    return false;
+}
+
+static void scan_symbol_walk(
+    const char *root,
+    const char *dir,
+    const char *symbol,
+    size_t slen,
+    bool defs_only,
+    int depth,
+    int *hits,
+    int max_hits,
+    StrBuf *out
+) {
+    if (*hits >= max_hits || depth > 16) return;
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL && *hits < max_hits) {
+        if (lsp_skip_dir_name(de->d_name)) continue;
+        char *full = pi_path_join(dir, de->d_name);
+        if (!full) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0) { free(full); continue; }
+        if (S_ISDIR(st.st_mode)) {
+            scan_symbol_walk(root, full, symbol, slen, defs_only, depth + 1, hits, max_hits, out);
+        } else if (S_ISREG(st.st_mode) && st.st_size <= 2 * 1024 * 1024 && lsp_is_code_file(de->d_name)) {
+            FILE *fp = fopen(full, "r");
+            if (fp) {
+                char line[1024];
+                int lno = 0;
+                const char *rel = full;
+                size_t rl = strlen(root);
+                if (pi_starts_with(full, root) && full[rl] == '/') rel = full + rl + 1;
+                while (fgets(line, sizeof(line), fp) && *hits < max_hits) {
+                    lno++;
+                    int col = 0;
+                    if (!lsp_line_has_word(line, symbol, slen, &col)) continue;
+                    const char *p = line;
+                    while (*p == ' ' || *p == '\t') p++;
+                    char *tr = pi_strdup(p);
+                    pi_trim_inplace(tr);
+                    bool keep = !defs_only || lsp_line_looks_like_def(tr, symbol, slen);
+                    if (keep) {
+                        if (strlen(tr) > 120) tr[120] = '\0';
+                        sb_printf(out, "%s:%d:%d: %s\n", rel, lno, col + 1, tr);
+                        (*hits)++;
+                    }
+                    free(tr);
+                }
+                fclose(fp);
+            }
+        }
+        free(full);
+    }
+    closedir(dp);
+}
+
+static int collect_git_changed_files(const char *cwd, char files[16][512]) {
+    StrBuf esc; sb_init(&esc);
+    for (const char *s = cwd ? cwd : "."; *s; s++) {
+        if (*s == '\'') sb_puts(&esc, "'\\''");
+        else sb_putc(&esc, *s);
+    }
+    StrBuf cmd; sb_init(&cmd);
+    sb_printf(&cmd, "git -C '%s' status --porcelain </dev/null 2>/dev/null", esc.data);
+    FILE *fp = popen(cmd.data, "r");
+    sb_free(&cmd);
+    sb_free(&esc);
+    if (!fp) return 0;
+    int n = 0;
+    char line[640];
+    while (n < 16 && fgets(line, sizeof(line), fp)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        if (l < 4) continue;
+        const char *p = line + 3;
+        const char *arrow = strstr(p, " -> ");
+        if (arrow) p = arrow + 4;
+        if (!lsp_is_code_file(p)) continue;
+        snprintf(files[n++], 512, "%s", p);
+    }
+    (void)pclose(fp);
+    return n;
+}
+
+static void lsp_pull_diagnostics_if_empty(LspServer *s, const char *uri, int timeout_ms, StrBuf *out, const char *label) {
+    LspDoc *d = lsp_get_or_add_doc(s, uri);
+    if (d->has_diags && d->diags_text && d->diags_text[0]) {
+        sb_printf(out, "=== %s ===\n%s\n", label, d->diags_text);
+        return;
+    }
+    /* Try LSP 3.17 pull diagnostics */
+    int req_id = ++s->next_id;
+    StrBuf req; sb_init(&req);
+    sb_printf(&req, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":", req_id);
+    json_write_escaped(&req, uri);
+    sb_puts(&req, "}}}");
+    bool sent = lsp_send_msg(s, req.data);
+    sb_free(&req);
+    if (!sent) return;
+    bool to = false;
+    JsonVal *resp = lsp_poll_until(s, req_id, NULL, timeout_ms, &to);
+    if (!resp) return;
+    JsonVal *result = json_obj_get(resp, "result");
+    JsonVal *items = result ? json_obj_get(result, "items") : NULL;
+    size_t n = json_arr_len(items);
+    if (n > 0) {
+        sb_printf(out, "=== %s ===\n", label);
+        for (size_t i = 0; i < n && i < 40; i++) {
+            JsonVal *it = json_arr_get(items, i);
+            int sev = (int)json_get_num(it, "severity", 1);
+            const char *sl = sev == 1 ? "error" : (sev == 2 ? "warning" : "info");
+            JsonVal *rng = json_obj_get(it, "range");
+            JsonVal *st = rng ? json_obj_get(rng, "start") : NULL;
+            int ln = (int)json_get_num(st, "line", 0) + 1;
+            int ch = (int)json_get_num(st, "character", 0) + 1;
+            const char *msg = json_get_str(it, "message", "");
+            sb_printf(out, "%s:%d:%d [%s] %s\n", label, ln, ch, sl, msg);
+        }
+    }
+    json_free(resp);
+}
+
+static char *lsp_diagnostics_execute(const char *args_json, void *userdata, bool *is_error) {
+    (void)userdata;
+    if (is_error) *is_error = false;
+    char jerr[128];
+    JsonVal *a = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
+    int timeout_ms = (int)json_get_num(a, "timeout_ms", 1500);
+    if (timeout_ms < 100) timeout_ms = 100;
+    if (timeout_ms > 10000) timeout_ms = 10000;
+
+    char targets[16][512];
+    int tcount = 0;
+    const char *single = json_get_str(a, "path", NULL);
+    JsonVal *arr = json_obj_get(a, "paths");
+    if (single && single[0]) {
+        snprintf(targets[tcount++], 512, "%s", single);
+    } else if (arr && arr->type == JSON_ARR) {
+        size_t n = json_arr_len(arr);
+        for (size_t i = 0; i < n && tcount < 16; i++) {
+            JsonVal *it = json_arr_get(arr, i);
+            if (it && it->type == JSON_STR && it->str_val && it->str_val[0]) {
+                snprintf(targets[tcount++], 512, "%s", it->str_val);
+            }
+        }
+    }
+    json_free(a);
+
+    const char *cwd = lsp_effective_cwd();
+    if (tcount == 0) {
+        tcount = collect_git_changed_files(cwd, targets);
+        if (tcount == 0) return pi_strdup("No modified code files found for diagnostics.");
+    }
+
+    StrBuf out; sb_init(&out);
+    int servers_started = 0;
+    char last_err[256] = {0};
+    for (int i = 0; i < tcount; i++) {
+        char *abs_path = pi_path_resolve(cwd, targets[i]);
+        if (!abs_path || !pi_file_exists(abs_path) || pi_is_dir(abs_path)) {
+            free(abs_path);
+            continue;
+        }
+        char err_buf[256] = {0};
+        LspServer *s = lsp_ensure_server(file_ext(abs_path), cwd, err_buf, sizeof(err_buf));
+        if (!s) {
+            if (err_buf[0]) snprintf(last_err, sizeof(last_err), "%s", err_buf);
+            free(abs_path);
+            continue;
+        }
+        servers_started++;
+        char *uri = path_to_uri(abs_path);
+        if (uri && lsp_sync_doc(s, abs_path, uri, err_buf, sizeof(err_buf))) {
+            bool to = false;
+            (void)lsp_poll_until(s, -1, uri, timeout_ms, &to);
+            lsp_pull_diagnostics_if_empty(s, uri, timeout_ms > 800 ? 800 : timeout_ms, &out, targets[i]);
+        }
+        free(uri);
+        free(abs_path);
+    }
+
+    if (servers_started == 0) {
+        sb_free(&out);
+        if (last_err[0]) {
+            StrBuf msg; sb_init(&msg);
+            sb_printf(&msg, "No language server available (%s). Install clangd/rust-analyzer/typescript-language-server/gopls/pyright or set PI_LSP_CMD.", last_err);
+            return sb_take(&msg);
+        }
+        return pi_strdup("No language server available for target file(s).");
+    }
+    if (out.len == 0) {
+        sb_free(&out);
+        return pi_strdup("No diagnostics.");
+    }
+    return sb_take(&out);
+}
+
+static char *lsp_nav_execute(const char *act, const char *args_json, bool *is_error) {
+    if (is_error) *is_error = false;
+    char jerr[128];
+    JsonVal *a = json_parse(args_json && args_json[0] ? args_json : "{}", jerr, sizeof(jerr));
+    const char *path = json_get_str(a, "path", NULL);
+    const char *symbol = json_get_str(a, "symbol", NULL);
+    int line = (int)json_get_num(a, "line", 0);
+    int character = (int)json_get_num(a, "character", 0);
+    bool inc_decl = json_get_bool(a, "include_declaration", true);
+    int timeout_ms = (int)json_get_num(a, "timeout_ms", 1500);
+    if (timeout_ms < 100) timeout_ms = 100;
+    if (timeout_ms > 10000) timeout_ms = 10000;
+    char *path_copy = (path && path[0]) ? pi_strdup(path) : NULL;
+    char *sym_copy = (symbol && symbol[0]) ? pi_strdup(symbol) : NULL;
+    json_free(a);
+
+    if (!path_copy && !sym_copy) {
+        if (is_error) *is_error = true;
+        StrBuf em; sb_init(&em);
+        sb_printf(&em, "lsp_%s requires 'symbol' or 'path' (+ line/character).", act);
+        return sb_take(&em);
+    }
+
+    const char *cwd = lsp_effective_cwd();
+    char *abs_path = path_copy ? pi_path_resolve(cwd, path_copy) : NULL;
+    if (abs_path && sym_copy && line <= 0) {
+        (void)find_symbol_pos_in_file(abs_path, sym_copy, &line, &character);
+    }
+
+    if (abs_path && pi_file_exists(abs_path) && !pi_is_dir(abs_path) && line > 0) {
+        if (character <= 0) character = 1;
+        char err_buf[256] = {0};
+        LspServer *s = lsp_ensure_server(file_ext(abs_path), cwd, err_buf, sizeof(err_buf));
+        if (s) {
+            char *uri = path_to_uri(abs_path);
+            if (uri && lsp_sync_doc(s, abs_path, uri, err_buf, sizeof(err_buf))) {
+                int req_id = ++s->next_id;
+                const char *method = (strcmp(act, "definition") == 0) ? "textDocument/definition" : "textDocument/references";
+                StrBuf req; sb_init(&req);
+                sb_printf(&req, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\",\"params\":{\"textDocument\":{\"uri\":", req_id, method);
+                json_write_escaped(&req, uri);
+                sb_printf(&req, "},\"position\":{\"line\":%d,\"character\":%d}", line - 1, character - 1);
+                if (strcmp(act, "references") == 0) {
+                    sb_printf(&req, ",\"context\":{\"includeDeclaration\":%s}", inc_decl ? "true" : "false");
+                }
+                sb_puts(&req, "}}");
+                bool sent = lsp_send_msg(s, req.data);
+                sb_free(&req);
+                if (sent) {
+                    bool to = false;
+                    JsonVal *resp = lsp_poll_until(s, req_id, NULL, timeout_ms, &to);
+                    JsonVal *result = resp ? json_obj_get(resp, "result") : NULL;
+                    if (result && result->type != JSON_NULL) {
+                        char *formatted = format_locations_result(result);
+                        json_free(resp);
+                        if (formatted && formatted[0] && strcmp(formatted, "(no results)") != 0) {
+                            free(uri); free(abs_path); free(path_copy); free(sym_copy);
+                            return formatted;
+                        }
+                        free(formatted);
+                    } else {
+                        json_free(resp);
+                    }
+                }
+            }
+            free(uri);
+        }
+    }
+
+    /* Fast project-wide symbol fallback */
+    free(abs_path);
+    free(path_copy);
+    if (sym_copy && sym_copy[0]) {
+        bool defs_only = (strcmp(act, "definition") == 0);
+        int hits = 0;
+        int max_hits = defs_only ? 20 : 60;
+        StrBuf body; sb_init(&body);
+        scan_symbol_walk(cwd, cwd, sym_copy, strlen(sym_copy), defs_only, 0, &hits, max_hits, &body);
+        StrBuf out; sb_init(&out);
+        if (hits == 0) {
+            sb_printf(&out, "No %s found for symbol '%s'.", defs_only ? "definition" : "references", sym_copy);
+        } else {
+            sb_printf(&out, "[lsp_%s (local scan): %s (%d hit%s%s)]\n",
+                act, sym_copy, hits, hits == 1 ? "" : "s", hits >= max_hits ? ", truncated" : "");
+            sb_putn(&out, body.data, body.len);
+        }
+        sb_free(&body);
+        free(sym_copy);
+        return sb_take(&out);
+    }
+
+    if (is_error) *is_error = true;
+    return pi_strdup("No LSP server returned results (pass 'symbol' to enable fast local fallback).");
+}
+
+static char *lsp_definition_execute(const char *args_json, void *userdata, bool *is_error) {
+    (void)userdata;
+    return lsp_nav_execute("definition", args_json, is_error);
+}
+
+static char *lsp_references_execute(const char *args_json, void *userdata, bool *is_error) {
+    (void)userdata;
+    return lsp_nav_execute("references", args_json, is_error);
+}
+
 PI_EXTENSION(lsp) {
     api->set_metadata(api, "lsp", "1.0.0", "Lazy LSP client tool (diagnostics, definition, references, hover, symbols) + read_outline");
 
@@ -1184,6 +1589,36 @@ PI_EXTENSION(lsp) {
         true
     };
     api->register_tool(api, &outline_tool);
+
+    PiExtTool diag_tool = {
+        "lsp_diagnostics",
+        "Check compile/type errors via LSP for a file, list of files, or auto-detected git-modified files (supports push & pull diagnostics).",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional single file path\"},\"paths\":{\"type\":\"array\",\"description\":\"Optional list of file paths\",\"items\":{\"type\":\"string\"}},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout per file in ms (100..10000, default 1500)\"}}}",
+        lsp_diagnostics_execute,
+        NULL,
+        true
+    };
+    api->register_tool(api, &diag_tool);
+
+    PiExtTool def_tool = {
+        "lsp_definition",
+        "Jump to the definition of a symbol (accepts 'symbol' directly, or 'path' + line/character). Falls back to a fast local definition scan when no LSP server is installed.",
+        "{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"Identifier name to locate\"},\"path\":{\"type\":\"string\",\"description\":\"Optional file path\"},\"line\":{\"type\":\"integer\",\"description\":\"Optional 1-based line number\"},\"character\":{\"type\":\"integer\",\"description\":\"Optional 1-based column number\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in ms (default 1500)\"}}}",
+        lsp_definition_execute,
+        NULL,
+        true
+    };
+    api->register_tool(api, &def_tool);
+
+    PiExtTool ref_tool = {
+        "lsp_references",
+        "Find all references to a symbol across the workspace (accepts 'symbol' directly, or 'path' + line/character). Falls back to a fast local identifier scan when no LSP server is installed.",
+        "{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"Identifier name to find references for\"},\"path\":{\"type\":\"string\",\"description\":\"Optional file path\"},\"line\":{\"type\":\"integer\",\"description\":\"Optional 1-based line number\"},\"character\":{\"type\":\"integer\",\"description\":\"Optional 1-based column number\"},\"include_declaration\":{\"type\":\"boolean\",\"description\":\"Include declaration (default true)\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Timeout in ms (default 1500)\"}}}",
+        lsp_references_execute,
+        NULL,
+        true
+    };
+    api->register_tool(api, &ref_tool);
 
     PiExtCommand cmd = { "lsp", "Show LSP status or stop servers (/lsp [status|stop])", lsp_cmd, NULL };
     api->register_command(api, &cmd);

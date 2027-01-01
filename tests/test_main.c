@@ -5300,7 +5300,7 @@ static void test_v014_workspace_binding_cache_checkpoint_and_jobs(void) {
 }
 
 static void test_v015_tui_steps_and_swarm_visuals(void) {
-    ASSERT_STREQ(PI_VERSION, "0.1.5", "PI_VERSION bumped to 0.1.5");
+    ASSERT_TRUE(PI_VERSION[0] != '\0', "PI_VERSION is non-empty");
 
     /* 1. Tool display labels */
     ASSERT_STREQ(pi_tui_tool_label("read"), "Read", "label read -> Read");
@@ -5364,6 +5364,131 @@ static void test_v015_tui_steps_and_swarm_visuals(void) {
     ASSERT_STREQ(buf, "", "tok rate 0 is empty");
 }
 
+static int g_state_ev_count = 0;
+static char g_last_state_ev_kind[64] = {0};
+
+static void test_on_state_event(const char *kind, const char *payload_json, void *ud) {
+    (void)payload_json;
+    (void)ud;
+    g_state_ev_count++;
+    snprintf(g_last_state_ev_kind, sizeof(g_last_state_ev_kind), "%s", kind ? kind : "");
+}
+
+static void test_v016_nala_events_and_lsp_tools(void) {
+    ASSERT_STREQ(PI_VERSION, "0.1.6", "PI_VERSION bumped to 0.1.6");
+
+    /* 1. JSON serializers for RPC / AG-UI live state parity */
+    char dir[] = "/tmp/pi_v016_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp for v0.1.6 test");
+    char sub[] = "/tmp/pi_v016_wt_XXXXXX";
+    ASSERT_TRUE(mkdtemp(sub) != NULL, "mkdtemp for v0.1.6 worktree");
+    char cfile[512];
+    snprintf(cfile, sizeof(cfile), "%s/sample.c", dir);
+    FILE *fp = fopen(cfile, "w");
+    ASSERT_TRUE(fp != NULL, "create sample.c for LSP symbol tests");
+    if (fp) {
+        fputs(
+            "int magic_compute(int x) {\n"
+            "    return x * 2;\n"
+            "}\n"
+            "int main_caller(void) {\n"
+            "    return magic_compute(21);\n"
+            "}\n",
+            fp
+        );
+        fclose(fp);
+    }
+
+    PiModelInfo custom_m;
+    char merr[128];
+    const PiModelInfo *m = pi_resolve_model("openai", "gpt-4o-mini", "test-key", NULL, &custom_m, merr, sizeof(merr));
+    ASSERT_TRUE(m != NULL, "resolved model for v0.1.6 test");
+    if (m) {
+        PiAgent ag;
+        pi_agent_init(&ag, dir, m, "test-key", PI_THINK_OFF, false, false);
+        pi_goal_start(&ag.goal, "Ship v0.1.6");
+        bool gerr = false;
+        char *gr = pi_goal_exec_tool(&ag.goal, "goal_update", "{\"action\":\"add\",\"text\":\"Add LSP tools\"}", &gerr);
+        free(gr);
+        pi_session_checkpoint_set_build_cwd(&ag.session, dir, "built");
+
+        char *cj = pi_session_checkpoint_to_json(&ag.session);
+        JsonVal *jv = json_parse(cj, NULL, 0);
+        ASSERT_TRUE(jv != NULL, "checkpoint_to_json returns valid JSON");
+        ASSERT_STREQ(json_get_str(jv, "artifact_status", ""), "built", "checkpoint JSON includes artifact_status");
+        json_free(jv);
+        free(cj);
+
+        char *wj = pi_agent_workspace_json(&ag);
+        jv = json_parse(wj, NULL, 0);
+        ASSERT_TRUE(jv != NULL, "workspace_json returns valid JSON");
+        ASSERT_STREQ(json_get_str(jv, "cwd", ""), dir, "workspace JSON includes cwd");
+        json_free(jv);
+        free(wj);
+
+        char *sj = pi_agent_steps_json(&ag);
+        jv = json_parse(sj, NULL, 0);
+        ASSERT_TRUE(jv != NULL, "steps_json returns valid JSON");
+        ASSERT_TRUE(json_get_num(jv, "total", 0) == 1 && json_get_bool(jv, "active", false),
+                    "steps JSON reports active goal checklist");
+        json_free(jv);
+        free(sj);
+
+        char *bj = pi_agent_bg_jobs_json();
+        jv = json_parse(bj, NULL, 0);
+        ASSERT_TRUE(jv != NULL && json_obj_get(jv, "jobs") != NULL, "bg_jobs_json returns valid JSON");
+        json_free(jv);
+        free(bj);
+
+        /* Verify on_state_event fires workspace_changed on pi_agent_set_cwd */
+        g_state_ev_count = 0;
+        g_last_state_ev_kind[0] = '\0';
+        PiAgentEvents ev = { .on_state_event = test_on_state_event, .userdata = NULL };
+        ag.active_events = &ev;
+        ASSERT_TRUE(pi_agent_set_cwd(&ag, sub, NULL, 0), "set_cwd to sub");
+        ASSERT_TRUE(g_state_ev_count >= 1, "on_state_event fired on set_cwd");
+        ASSERT_STREQ(g_last_state_ev_kind, "workspace_changed", "event kind is workspace_changed");
+        ASSERT_TRUE(pi_agent_set_cwd(&ag, dir, NULL, 0), "set_cwd back to dir");
+        ag.active_events = NULL;
+
+        /* 2. First-class LSP tools: lsp_definition, lsp_references, lsp_diagnostics */
+        bool is_err = false;
+        char *def_out = pi_agent_exec_tool(&ag, "lsp_definition", "{\"symbol\":\"magic_compute\"}", &is_err);
+        ASSERT_TRUE(!is_err && def_out && strstr(def_out, "sample.c:1:") != NULL,
+                    "lsp_definition locates magic_compute definition");
+        free(def_out);
+
+        is_err = false;
+        char *ref_out = pi_agent_exec_tool(&ag, "lsp_references", "{\"symbol\":\"magic_compute\"}", &is_err);
+        ASSERT_TRUE(!is_err && ref_out && strstr(ref_out, "sample.c:1:") != NULL &&
+                    strstr(ref_out, "sample.c:5:") != NULL,
+                    "lsp_references finds definition and caller");
+        free(ref_out);
+
+        is_err = false;
+        char *diag_out = pi_agent_exec_tool(&ag, "lsp_diagnostics", "{\"path\":\"sample.c\"}", &is_err);
+        ASSERT_TRUE(!is_err && diag_out != NULL && diag_out[0] != '\0',
+                    "lsp_diagnostics returns cleanly with or without LSP server");
+        free(diag_out);
+
+        pi_agent_free(&ag);
+    }
+
+    /* 3. TUI labels & summaries for new LSP tools */
+    ASSERT_STREQ(pi_tui_tool_label("lsp_diagnostics"), "Diagnostics", "label lsp_diagnostics");
+    ASSERT_STREQ(pi_tui_tool_label("lsp_definition"), "Definition", "label lsp_definition");
+    ASSERT_STREQ(pi_tui_tool_label("lsp_references"), "References", "label lsp_references");
+    char sbuf[160];
+    pi_tui_format_tool_summary("lsp_definition", "{\"symbol\":\"foo\",\"path\":\"a.rs\"}", sbuf, sizeof(sbuf));
+    ASSERT_STREQ(sbuf, "foo in a.rs", "summary lsp_definition");
+    pi_tui_format_tool_summary("lsp_diagnostics", "{}", sbuf, sizeof(sbuf));
+    ASSERT_STREQ(sbuf, "git changed files", "summary lsp_diagnostics default");
+
+    char rm_cmd[640];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\" \"%s\"", dir, sub);
+    (void)system(rm_cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -5412,6 +5537,7 @@ int main(void) {
     test_v013_loop_detector_checkpoint_and_test_guard();
     test_v014_workspace_binding_cache_checkpoint_and_jobs();
     test_v015_tui_steps_and_swarm_visuals();
+    test_v016_nala_events_and_lsp_tools();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

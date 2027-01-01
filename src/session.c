@@ -496,20 +496,9 @@ static void ckpt_write_kv_str(StrBuf *d, bool *need_comma, const char *k, const 
     *need_comma = true;
 }
 
-bool pi_session_checkpoint_save(PiSession *s) {
-    if (!s) return false;
+char *pi_session_checkpoint_to_json(const PiSession *s) {
+    if (!s) return pi_strdup("{}");
     const PiTaskCheckpoint *cp = &s->checkpoint;
-    if ((!cp->launch_cwd || !cp->launch_cwd[0]) &&
-        (!cp->active_worktree || !cp->active_worktree[0]) &&
-        (!cp->last_build_cwd || !cp->last_build_cwd[0]) &&
-        (!cp->last_test_cwd || !cp->last_test_cwd[0]) &&
-        cp->recent_file_count == 0 &&
-        (!cp->last_test_cmd || !cp->last_test_cmd[0]) &&
-        (!cp->artifact_status || !cp->artifact_status[0]) &&
-        (!cp->next_step || !cp->next_step[0]) &&
-        cp->bg_job_count == 0) {
-        return true;
-    }
     StrBuf d;
     sb_init(&d);
     sb_putc(&d, '{');
@@ -555,8 +544,26 @@ bool pi_session_checkpoint_save(PiSession *s) {
         sb_putc(&d, ']');
     }
     sb_putc(&d, '}');
-    bool ok = pi_session_append_custom(s, "task_checkpoint", d.data);
-    sb_free(&d);
+    return sb_take(&d);
+}
+
+bool pi_session_checkpoint_save(PiSession *s) {
+    if (!s) return false;
+    const PiTaskCheckpoint *cp = &s->checkpoint;
+    if ((!cp->launch_cwd || !cp->launch_cwd[0]) &&
+        (!cp->active_worktree || !cp->active_worktree[0]) &&
+        (!cp->last_build_cwd || !cp->last_build_cwd[0]) &&
+        (!cp->last_test_cwd || !cp->last_test_cwd[0]) &&
+        cp->recent_file_count == 0 &&
+        (!cp->last_test_cmd || !cp->last_test_cmd[0]) &&
+        (!cp->artifact_status || !cp->artifact_status[0]) &&
+        (!cp->next_step || !cp->next_step[0]) &&
+        cp->bg_job_count == 0) {
+        return true;
+    }
+    char *json = pi_session_checkpoint_to_json(s);
+    bool ok = pi_session_append_custom(s, "task_checkpoint", json);
+    free(json);
     return ok;
 }
 

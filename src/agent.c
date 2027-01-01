@@ -54,7 +54,9 @@ static bool is_tracked_readonly_tool(const char *name) {
     if (!name) return false;
     return strcmp(name, "read") == 0 || strcmp(name, "grep") == 0 ||
            strcmp(name, "find") == 0 || strcmp(name, "ls") == 0 ||
-           strcmp(name, "read_outline") == 0 || strcmp(name, "lsp") == 0;
+           strcmp(name, "read_outline") == 0 || strcmp(name, "lsp") == 0 ||
+           strcmp(name, "lsp_diagnostics") == 0 || strcmp(name, "lsp_definition") == 0 ||
+           strcmp(name, "lsp_references") == 0;
 }
 
 static bool ro_tok_eq(const char *tok, size_t len, const char *lit) {
@@ -1148,6 +1150,78 @@ void pi_agent_set_system_prompt(PiAgent *ag, const char *override_prompt, const 
     pi_agent_refresh_system(ag);
 }
 
+static void emit_state_event(const PiAgent *ag, const char *kind, const char *payload_json) {
+    if (!ag || !kind || !ag->active_events || !ag->active_events->on_state_event) return;
+    ag->active_events->on_state_event(kind, payload_json ? payload_json : "{}", ag->active_events->userdata);
+}
+
+char *pi_agent_workspace_json(const PiAgent *ag) {
+    if (!ag) return pi_strdup("{}");
+    const PiTaskCheckpoint *cp = &ag->session.checkpoint;
+    StrBuf sb; sb_init(&sb);
+    sb_puts(&sb, "{\"cwd\":");
+    json_write_escaped(&sb, ag->cwd ? ag->cwd : "");
+    sb_puts(&sb, ",\"launch_cwd\":");
+    json_write_escaped(&sb, (cp->launch_cwd && cp->launch_cwd[0]) ? cp->launch_cwd : (ag->cwd ? ag->cwd : ""));
+    sb_puts(&sb, ",\"active_worktree\":");
+    json_write_escaped(&sb, (cp->active_worktree && cp->active_worktree[0]) ? cp->active_worktree : (ag->cwd ? ag->cwd : ""));
+    sb_puts(&sb, ",\"branch\":");
+    json_write_escaped(&sb, cp->active_branch ? cp->active_branch : "");
+    sb_printf(&sb, ",\"workspace_missing\":%s}", ag->workspace_missing ? "true" : "false");
+    return sb_take(&sb);
+}
+
+char *pi_agent_steps_json(const PiAgent *ag) {
+    if (!ag) return pi_strdup("{\"source\":\"goal\",\"active\":false,\"done\":0,\"total\":0,\"steps\":[]}");
+    const PiGoalState *g = &ag->goal;
+    int done_cnt = 0;
+    int first_undone = -1;
+    for (int i = 0; i < g->item_count; i++) {
+        if (g->items[i].done) done_cnt++;
+        else if (first_undone < 0) first_undone = i;
+    }
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"source\":\"goal\",\"active\":%s,\"objective\":", g->active ? "true" : "false");
+    json_write_escaped(&sb, g->objective ? g->objective : "");
+    sb_printf(&sb, ",\"done\":%d,\"total\":%d,\"steps\":[", done_cnt, g->item_count);
+    for (int i = 0; i < g->item_count; i++) {
+        if (i > 0) sb_putc(&sb, ',');
+        const char *st = g->items[i].done ? "done" : (i == first_undone ? "in_progress" : "pending");
+        sb_printf(&sb, "{\"id\":%d,\"text\":", g->items[i].id);
+        json_write_escaped(&sb, g->items[i].text ? g->items[i].text : "");
+        sb_printf(&sb, ",\"status\":\"%s\"}", st);
+    }
+    sb_puts(&sb, "]}");
+    return sb_take(&sb);
+}
+
+char *pi_agent_bg_jobs_json(void) {
+    PiBgJobSnapshot snaps[16];
+    size_t n = pi_bg_jobs_snapshot(snaps, 16);
+    size_t running = 0;
+    for (size_t i = 0; i < n; i++) if (snaps[i].running) running++;
+    StrBuf sb; sb_init(&sb);
+    sb_printf(&sb, "{\"count\":%zu,\"running\":%zu,\"jobs\":[", n, running);
+    for (size_t i = 0; i < n; i++) {
+        const PiBgJobSnapshot *jb = &snaps[i];
+        if (i > 0) sb_putc(&sb, ',');
+        sb_puts(&sb, "{\"id\":");
+        json_write_escaped(&sb, jb->id);
+        sb_printf(&sb, ",\"pid\":%ld,\"started_ms\":%lld,\"running\":%s,\"exit_code\":%d,\"cwd\":",
+            jb->pid, (long long)jb->started_ms, jb->running ? "true" : "false", jb->exit_code);
+        json_write_escaped(&sb, jb->cwd);
+        sb_puts(&sb, ",\"cmd\":");
+        json_write_escaped(&sb, jb->cmd);
+        sb_puts(&sb, ",\"log_path\":");
+        json_write_escaped(&sb, jb->log_path);
+        sb_puts(&sb, ",\"git_rev\":");
+        json_write_escaped(&sb, jb->git_rev);
+        sb_putc(&sb, '}');
+    }
+    sb_puts(&sb, "]}");
+    return sb_take(&sb);
+}
+
 bool pi_agent_set_cwd(PiAgent *ag, const char *new_cwd, char *err_buf, size_t err_cap) {
     if (!ag || !new_cwd || !new_cwd[0]) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "missing cwd path");
@@ -1171,6 +1245,11 @@ bool pi_agent_set_cwd(PiAgent *ag, const char *new_cwd, char *err_buf, size_t er
     (void)pi_session_checkpoint_save(&ag->session);
     pi_acp_close(&ag->acp);
     pi_agent_refresh_system(ag);
+    {
+        char *wj = pi_agent_workspace_json(ag);
+        emit_state_event(ag, "workspace_changed", wj);
+        free(wj);
+    }
     return true;
 }
 
@@ -1200,6 +1279,11 @@ bool pi_agent_apply_session_workspace(PiAgent *ag, StrBuf *warn_out) {
             cp->active_worktree, ag->cwd ? ag->cwd : ".");
     }
     pi_agent_refresh_system(ag);
+    {
+        char *wj = pi_agent_workspace_json(ag);
+        emit_state_event(ag, "workspace_changed", wj);
+        free(wj);
+    }
     return false;
 }
 
@@ -2429,6 +2513,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 if (res && (strstr(res, "job_id=") != NULL || strstr(res, "still running") != NULL)) {
                     sync_bg_jobs_to_checkpoint(ag);
                     checkpoint_dirty = true;
+                    char *bj = pi_agent_bg_jobs_json();
+                    emit_state_event(ag, "bg_job_updated", bj);
+                    free(bj);
                 }
                 bool is_ro_b = bcmd && pi_agent_is_readonly_bash(bcmd);
                 json_free(pv);
@@ -2439,6 +2526,14 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             } else if (strcmp(b->name, "bash_status") == 0 || strcmp(b->name, "bash_kill") == 0) {
                 sync_bg_jobs_to_checkpoint(ag);
                 checkpoint_dirty = true;
+                char *bj = pi_agent_bg_jobs_json();
+                emit_state_event(ag, "bg_job_updated", bj);
+                free(bj);
+            } else if (strcmp(b->name, "goal_update") == 0 || strcmp(b->name, "goal_complete") == 0 ||
+                       strcmp(b->name, "todo") == 0) {
+                char *sj = pi_agent_steps_json(ag);
+                emit_state_event(ag, "steps_updated", sj);
+                free(sj);
             } else if (is_tracked_readonly_tool(b->name)) {
                 int lhits = loop_cache_record(loop_cache, &loop_cache_count, ag->cwd, b->name, b->args_json);
                 if (lhits >= 3 && (lhits % 3) == 0 && lhits > loop_nudge_hits) loop_nudge_hits = lhits;
@@ -2459,6 +2554,9 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
                 pi_session_checkpoint_set_cwd(&ag->session, ag->cwd);
             }
             (void)pi_session_checkpoint_save(&ag->session);
+            char *cj = pi_session_checkpoint_to_json(&ag->session);
+            emit_state_event(ag, "checkpoint_updated", cj);
+            free(cj);
         }
 
         if (!turn_had_edit && loop_nudge_hits >= 3 && !agent_is_aborted(ag) && ag->depth == 0) {

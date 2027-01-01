@@ -102,6 +102,7 @@ void pi_session_checkpoint_set_test_ex(PiSession *s, const char *cwd, const char
 void pi_session_checkpoint_set_next_step(PiSession *s, const char *next_step);
 void pi_session_checkpoint_upsert_job(PiSession *s, const char *id, long pid, const char *cwd, const char *cmd, const char *log_path, const char *git_rev, int64_t started_ms, bool running, int exit_code);
 bool pi_session_checkpoint_save(PiSession *s);
+char *pi_session_checkpoint_to_json(const PiSession *s);
 bool pi_session_checkpoint_format(const PiSession *s, StrBuf *out);
 bool pi_session_set_name(PiSession *s, const char *name);
 bool pi_session_set_auto_name(PiSession *s, const char *name);
