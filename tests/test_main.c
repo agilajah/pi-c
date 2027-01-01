@@ -1,5 +1,6 @@
 #include "acp.h"
 #include "agent.h"
+#include "pi_version.h"
 #include "context.h"
 #include "http.h"
 #include "json.h"
@@ -5011,6 +5012,106 @@ static void test_interactive_turns_worktree_container_and_ro_bash(void) {
     (void)system(cmd);
 }
 
+static void test_v013_loop_detector_checkpoint_and_test_guard(void) {
+    /* 1. Version bump check */
+    ASSERT_STREQ(PI_VERSION, "0.1.3", "PI_VERSION bumped to 0.1.3");
+
+    /* 2. Fuzzy loop signature normalization */
+    char *s1 = pi_agent_fuzzy_tool_sig("bash", "{\"command\":\"pwd; git worktree list | head -8\"}");
+    char *s2 = pi_agent_fuzzy_tool_sig("bash", "{\"command\":\"pwd; git worktree list | head -20\"}");
+    char *s3 = pi_agent_fuzzy_tool_sig("bash", "{\"command\":\"pwd; git worktree list\"}");
+    char *s4 = pi_agent_fuzzy_tool_sig("bash", "{\"command\":\"git status\"}");
+    char *s5 = pi_agent_fuzzy_tool_sig("bash", "{\"command\":\"git log\"}");
+    ASSERT_STREQ(s1, s2, "fuzzy sig ignores head -8 vs head -20");
+    ASSERT_STREQ(s1, s3, "fuzzy sig ignores trailing slice pipe");
+    ASSERT_TRUE(s4 && s5 && strcmp(s4, s5) != 0, "fuzzy sig keeps git status != git log");
+    free(s1); free(s2); free(s3); free(s4); free(s5);
+
+    /* 3. Persistent Auto Task Checkpoint save -> load -> format */
+    char cdir[] = "/tmp/pi_ckpt_test_XXXXXX";
+    ASSERT_TRUE(mkdtemp(cdir) != NULL, "mkdtemp for task checkpoint test");
+    const char *orig_home = getenv("HOME");
+    char *saved_home = orig_home ? pi_strdup(orig_home) : NULL;
+    setenv("HOME", cdir, 1);
+
+    PiSession s;
+    pi_session_init(&s, cdir, true);
+    ASSERT_TRUE(pi_session_create(&s, "test-model"), "create session for checkpoint test");
+    char *spath = pi_strdup(s.path);
+    pi_session_checkpoint_set_cwd(&s, "/repo/worktree-a");
+    pi_session_checkpoint_record_file(&s, "src/agent.c");
+    pi_session_checkpoint_record_file(&s, "src/session.c");
+    pi_session_checkpoint_record_test(&s, "cargo test", false, "test phase17_foo ... FAILED");
+    ASSERT_TRUE(pi_session_checkpoint_save(&s), "save task_checkpoint custom record");
+    pi_session_free(&s);
+
+    PiSession reloaded;
+    pi_session_init(&reloaded, cdir, true);
+    ASSERT_TRUE(pi_session_load(&reloaded, spath), "reload session with task_checkpoint");
+    StrBuf fmt; sb_init(&fmt);
+    ASSERT_TRUE(pi_session_checkpoint_format(&reloaded, &fmt), "format reloaded task checkpoint");
+    ASSERT_TRUE(fmt.data && strstr(fmt.data, "# Task Checkpoint") != NULL, "checkpoint heading present");
+    ASSERT_TRUE(fmt.data && strstr(fmt.data, "/repo/worktree-a") != NULL, "checkpoint preserves active worktree");
+    ASSERT_TRUE(fmt.data && strstr(fmt.data, "src/agent.c") != NULL && strstr(fmt.data, "src/session.c") != NULL,
+                "checkpoint preserves edited files");
+    ASSERT_TRUE(fmt.data && strstr(fmt.data, "phase17_foo") != NULL && strstr(fmt.data, "fail") != NULL,
+                "checkpoint preserves last failing test summary");
+    sb_free(&fmt);
+    pi_session_free(&reloaded);
+    free(spath);
+
+    if (saved_home) {
+        setenv("HOME", saved_home, 1);
+        free(saved_home);
+    } else {
+        unsetenv("HOME");
+    }
+    char rm_cmd[640];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\"", cdir);
+    (void)system(rm_cmd);
+
+    /* 4. test_guard.js extension: failure isolation + flaky test detection */
+    char tg_dir[] = "/tmp/pi_tg_test_XXXXXX";
+    ASSERT_TRUE(mkdtemp(tg_dir) != NULL, "mkdtemp for test_guard.js test");
+    char *repo_cwd = pi_get_cwd();
+    char *tg_path = pi_path_join(repo_cwd ? repo_cwd : ".", "examples/extensions/test_guard.js");
+    PiJsExtRuntime jrt;
+    pi_js_ext_init(&jrt);
+    const char *ex[1] = { tg_path };
+    pi_js_ext_load_dirs_ex(&jrt, tg_dir, ex, 1, true);
+    ASSERT_TRUE(jrt.loaded_files == 1, "test_guard.js loaded");
+    free(tg_path);
+    free(repo_cwd);
+
+    char *blk = NULL;
+    StrBuf inj; sb_init(&inj);
+    (void)pi_js_ext_fire_tool_call(&jrt, "bash", "{\"command\":\"cargo test\"}", &blk, &inj);
+    free(blk); sb_free(&inj);
+
+    bool is_err = true;
+    char *r1 = pi_strdup("running 1 test\ntest phase17_foo ... FAILED\n");
+    pi_js_ext_fire_tool_result(&jrt, "bash", &r1, &is_err);
+    ASSERT_TRUE(r1 && strstr(r1, "[test_guard]") != NULL && strstr(r1, "cargo test phase17_foo") != NULL,
+                "test_guard suggests single-test isolation command");
+    free(r1);
+
+    /* Same editGen: test passes, then fails again -> FLAKY */
+    is_err = false;
+    char *r2 = pi_strdup("running 1 test\ntest phase17_foo ... ok\n");
+    pi_js_ext_fire_tool_result(&jrt, "bash", &r2, &is_err);
+    free(r2);
+
+    is_err = true;
+    char *r3 = pi_strdup("running 1 test\ntest phase17_foo ... FAILED\n");
+    pi_js_ext_fire_tool_result(&jrt, "bash", &r3, &is_err);
+    ASSERT_TRUE(r3 && strstr(r3, "FLAKY") != NULL, "test_guard flags flipping test as FLAKY");
+    free(r3);
+
+    pi_js_ext_free(&jrt);
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\"", tg_dir);
+    (void)system(rm_cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -5056,6 +5157,7 @@ int main(void) {
     test_smart_session_digest();
     test_wave2_bg_jobs_offload_and_rollback();
     test_interactive_turns_worktree_container_and_ro_bash();
+    test_v013_loop_detector_checkpoint_and_test_guard();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

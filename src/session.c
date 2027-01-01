@@ -36,6 +36,16 @@ void pi_session_clear_messages(PiSession *s) {
     s->msg_cap = 0;
 }
 
+static void checkpoint_clear(PiTaskCheckpoint *cp) {
+    if (!cp) return;
+    free(cp->active_worktree);
+    for (size_t i = 0; i < cp->recent_file_count; i++) free(cp->recent_files[i]);
+    free(cp->last_test_cmd);
+    free(cp->last_test_status);
+    free(cp->last_test_summary);
+    memset(cp, 0, sizeof(*cp));
+}
+
 void pi_session_free(PiSession *s) {
     if (!s) return;
     pi_session_clear_messages(s);
@@ -46,6 +56,7 @@ void pi_session_free(PiSession *s) {
     free(s->last_entry_id);
     for (size_t i = 0; i < s->pin_count; i++) free(s->pins[i]);
     free(s->pins);
+    checkpoint_clear(&s->checkpoint);
     memset(s, 0, sizeof(*s));
 }
 
@@ -63,6 +74,7 @@ void pi_session_reset(PiSession *s) {
     free(s->pins);
     s->pins = NULL;
     s->pin_count = 0;
+    checkpoint_clear(&s->checkpoint);
     free(s->session_id);
     s->session_id = pi_rand_id();
     memset(&s->total_usage, 0, sizeof(s->total_usage));
@@ -296,6 +308,128 @@ void pi_session_clear_pins(PiSession *s) {
     s->pins = NULL;
     s->pin_count = 0;
     (void)pi_session_append_custom(s, "unpin", "{\"all\":true}");
+}
+
+void pi_session_checkpoint_set_cwd(PiSession *s, const char *cwd) {
+    if (!s || !cwd || !cwd[0]) return;
+    free(s->checkpoint.active_worktree);
+    s->checkpoint.active_worktree = pi_strdup(cwd);
+}
+
+void pi_session_checkpoint_record_file(PiSession *s, const char *path) {
+    if (!s || !path || !path[0]) return;
+    PiTaskCheckpoint *cp = &s->checkpoint;
+    for (size_t i = 0; i < cp->recent_file_count; i++) {
+        if (cp->recent_files[i] && strcmp(cp->recent_files[i], path) == 0) {
+            char *keep = cp->recent_files[i];
+            for (size_t j = i; j + 1 < cp->recent_file_count; j++) {
+                cp->recent_files[j] = cp->recent_files[j + 1];
+            }
+            cp->recent_files[cp->recent_file_count - 1] = keep;
+            return;
+        }
+    }
+    if (cp->recent_file_count < 8) {
+        cp->recent_files[cp->recent_file_count++] = pi_strdup(path);
+    } else {
+        free(cp->recent_files[0]);
+        for (size_t i = 0; i < 7; i++) cp->recent_files[i] = cp->recent_files[i + 1];
+        cp->recent_files[7] = pi_strdup(path);
+    }
+}
+
+void pi_session_checkpoint_record_test(PiSession *s, const char *cmd, bool passed, const char *summary) {
+    if (!s || !cmd || !cmd[0]) return;
+    PiTaskCheckpoint *cp = &s->checkpoint;
+    free(cp->last_test_cmd);
+    cp->last_test_cmd = pi_strdup(cmd);
+    free(cp->last_test_status);
+    cp->last_test_status = pi_strdup(passed ? "pass" : "fail");
+    free(cp->last_test_summary);
+    if (summary && summary[0]) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "%s", summary);
+        pi_trim_inplace(buf);
+        cp->last_test_summary = pi_strdup(buf);
+    } else {
+        cp->last_test_summary = NULL;
+    }
+}
+
+bool pi_session_checkpoint_save(PiSession *s) {
+    if (!s) return false;
+    const PiTaskCheckpoint *cp = &s->checkpoint;
+    if ((!cp->active_worktree || !cp->active_worktree[0]) &&
+        cp->recent_file_count == 0 &&
+        (!cp->last_test_cmd || !cp->last_test_cmd[0])) {
+        return true;
+    }
+    StrBuf d;
+    sb_init(&d);
+    sb_putc(&d, '{');
+    bool need_comma = false;
+    if (cp->active_worktree && cp->active_worktree[0]) {
+        sb_puts(&d, "\"worktree\":");
+        json_write_escaped(&d, cp->active_worktree);
+        need_comma = true;
+    }
+    if (cp->recent_file_count > 0) {
+        if (need_comma) sb_putc(&d, ',');
+        sb_puts(&d, "\"files\":[");
+        for (size_t i = 0; i < cp->recent_file_count; i++) {
+            if (i > 0) sb_putc(&d, ',');
+            json_write_escaped(&d, cp->recent_files[i] ? cp->recent_files[i] : "");
+        }
+        sb_putc(&d, ']');
+        need_comma = true;
+    }
+    if (cp->last_test_cmd && cp->last_test_cmd[0]) {
+        if (need_comma) sb_putc(&d, ',');
+        sb_puts(&d, "\"last_test_cmd\":");
+        json_write_escaped(&d, cp->last_test_cmd);
+        sb_puts(&d, ",\"last_test_status\":");
+        json_write_escaped(&d, cp->last_test_status ? cp->last_test_status : "unknown");
+        if (cp->last_test_summary && cp->last_test_summary[0]) {
+            sb_puts(&d, ",\"last_test_summary\":");
+            json_write_escaped(&d, cp->last_test_summary);
+        }
+    }
+    sb_putc(&d, '}');
+    bool ok = pi_session_append_custom(s, "task_checkpoint", d.data);
+    sb_free(&d);
+    return ok;
+}
+
+bool pi_session_checkpoint_format(const PiSession *s, StrBuf *out) {
+    if (!s || !out) return false;
+    const PiTaskCheckpoint *cp = &s->checkpoint;
+    bool has_wt = cp->active_worktree && cp->active_worktree[0];
+    bool has_files = cp->recent_file_count > 0;
+    bool has_test = cp->last_test_cmd && cp->last_test_cmd[0];
+    if (!has_wt && !has_files && !has_test) return false;
+
+    sb_puts(out, "# Task Checkpoint (Auto-Saved Across Compaction & Resume)\n");
+    if (has_wt) {
+        sb_printf(out, "- Active worktree: %s\n", cp->active_worktree);
+    }
+    if (has_files) {
+        sb_puts(out, "- Recently edited files: ");
+        for (size_t i = 0; i < cp->recent_file_count; i++) {
+            if (i > 0) sb_puts(out, ", ");
+            sb_puts(out, cp->recent_files[i]);
+        }
+        sb_putc(out, '\n');
+    }
+    if (has_test) {
+        sb_printf(out, "- Last test (%s): `%s`",
+            cp->last_test_status ? cp->last_test_status : "unknown",
+            cp->last_test_cmd);
+        if (cp->last_test_summary && cp->last_test_summary[0]) {
+            sb_printf(out, " — %s", cp->last_test_summary);
+        }
+        sb_putc(out, '\n');
+    }
+    return true;
 }
 
 bool pi_session_append_custom(PiSession *s, const char *custom_type, const char *data_json) {
@@ -707,6 +841,24 @@ bool pi_session_load(PiSession *s, const char *path) {
                     if (strcmp(ct, "pin") == 0 && data) {
                         const char *pt = json_get_str(data, "text", "");
                         if (pt[0]) (void)pin_add_mem(&tmp, pt);
+                    } else if (strcmp(ct, "task_checkpoint") == 0 && data) {
+                        checkpoint_clear(&tmp.checkpoint);
+                        const char *wt = json_get_str(data, "worktree", "");
+                        if (wt[0]) pi_session_checkpoint_set_cwd(&tmp, wt);
+                        JsonVal *files = json_obj_get(data, "files");
+                        size_t fn = json_arr_len(files);
+                        for (size_t k = 0; k < fn && k < 8; k++) {
+                            JsonVal *it = json_arr_get(files, k);
+                            if (it && it->type == JSON_STR && it->str_val && it->str_val[0]) {
+                                pi_session_checkpoint_record_file(&tmp, it->str_val);
+                            }
+                        }
+                        const char *tc = json_get_str(data, "last_test_cmd", "");
+                        if (tc[0]) {
+                            const char *ts = json_get_str(data, "last_test_status", "fail");
+                            const char *tsum = json_get_str(data, "last_test_summary", "");
+                            pi_session_checkpoint_record_test(&tmp, tc, strcmp(ts, "pass") == 0, tsum);
+                        }
                     } else if (strcmp(ct, "unpin") == 0 && data) {
                         if (json_get_bool(data, "all", false)) {
                             for (size_t k = 0; k < tmp.pin_count; k++) free(tmp.pins[k]);

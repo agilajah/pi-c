@@ -137,6 +137,9 @@ size_t pi_agent_estimate_tokens(const PiAgent *ag);
 /* Conservative classifier for duplicate-guard tracking of read-only bash inspections. */
 bool pi_agent_is_readonly_bash(const char *cmd);
 
+/* Normalized fuzzy tool signature used by the loop detector. */
+char *pi_agent_fuzzy_tool_sig(const char *name, const char *args_json);
+
 /* Digest a 1-sentence human-readable session title (AI when available, else local). */
 char *pi_agent_digest_session_title(PiAgent *ag);
 

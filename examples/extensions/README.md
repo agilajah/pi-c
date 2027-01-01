@@ -10,6 +10,7 @@ pi-c -e examples/extensions/git_review.js
 pi-c -e examples/extensions/auto_verify.js
 pi-c -e examples/extensions/subagent_map.js
 pi-c -e examples/extensions/batch_read.js
+pi-c -e examples/extensions/test_guard.js
 ```
 
 ## Enable automatically
@@ -23,3 +24,4 @@ Copy any file into `~/.pi/agent/extensions/` (global) or `.pi/extensions/` (per 
 - **`auto_verify.js`**: Auto-detects `make test`, `cargo test`, `npm test`, or `pytest`, tracks edits, gates `agent_before_settle` and `goal_complete` until tests pass (max 3 retries; `PI_VERIFY_CMD`, `PI_VERIFY_AUTO=0`), and exposes `/verify [cmd | set <cmd> | clear | auto on|off | status]` and `verify_project`.
 - **`subagent_map.js`**: Discovers files matching a glob (`git ls-files` with `find` fallback), chunks them across parallel `subagent` workers via `pi.callTool()`, and exposes readonly `subagent_map` and `/map <glob> <prompt>`.
 - **`batch_read.js`**: Adds readonly tool `batch_read` that reads up to 32 files in one call via `pi.callTool("read", ...)`, each with optional `offset`/`limit`, returning one `=== <path> (offset=..., limit=...) ===` block per file and marking the whole result an error only if every read failed.
+- **`test_guard.js`**: Tracks test outcomes per edit generation, suggests a single-test isolation command (`cargo test <name>`, `pytest <nodeid>`, `bun test -t ...`, `go test -run ...`) when tests fail, and flags tests that flip between pass and fail with no code edits as `[FLAKY]`. Adds `/test-guard [status|reset]` and readonly tool `test_guard_status`.

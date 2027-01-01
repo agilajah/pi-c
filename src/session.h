@@ -5,6 +5,15 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+typedef struct PiTaskCheckpoint {
+    char *active_worktree;
+    char *recent_files[8];
+    size_t recent_file_count;
+    char *last_test_cmd;
+    char *last_test_status;   /* "pass" or "fail" */
+    char *last_test_summary;  /* short 1-line summary */
+} PiTaskCheckpoint;
+
 typedef struct PiSession {
     char *path;
     char *session_id;
@@ -23,6 +32,8 @@ typedef struct PiSession {
 
     char **pins;
     size_t pin_count;
+
+    PiTaskCheckpoint checkpoint;
 } PiSession;
 
 void pi_session_init(PiSession *s, const char *cwd, bool persistent);
@@ -58,6 +69,12 @@ bool pi_session_append_custom(PiSession *s, const char *custom_type, const char 
 bool pi_session_add_pin(PiSession *s, const char *text);
 bool pi_session_remove_pin(PiSession *s, size_t idx_1based);
 void pi_session_clear_pins(PiSession *s);
+
+void pi_session_checkpoint_set_cwd(PiSession *s, const char *cwd);
+void pi_session_checkpoint_record_file(PiSession *s, const char *path);
+void pi_session_checkpoint_record_test(PiSession *s, const char *cmd, bool passed, const char *summary);
+bool pi_session_checkpoint_save(PiSession *s);
+bool pi_session_checkpoint_format(const PiSession *s, StrBuf *out);
 bool pi_session_set_name(PiSession *s, const char *name);
 bool pi_session_set_auto_name(PiSession *s, const char *name);
 bool pi_session_fork(PiSession *s, const char *model_id, char *err_buf, size_t err_cap);
