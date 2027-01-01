@@ -1,4 +1,5 @@
 #include "codemode.h"
+#include "context.h"
 #include "pi_version.h"
 #include "json.h"
 #include "packages.h"
@@ -1954,14 +1955,56 @@ static char *extract_tool_content_result(JSContext *ctx, JSValue res, bool *is_e
             sb_init(&sb);
             for (int64_t k = 0; k < len; k++) {
                 JSValue item = JS_GetPropertyUint32(ctx, jcontent, (uint32_t)k);
-                JSValue txt = JS_GetPropertyStr(ctx, item, "text");
-                if (JS_IsString(txt)) {
-                    char *s = js_val_to_cstr(ctx, txt);
-                    if (sb.len > 0) sb_putc(&sb, '\n');
-                    sb_puts(&sb, s);
-                    free(s);
+                JSValue jtype = JS_GetPropertyStr(ctx, item, "type");
+                char *itype = JS_IsString(jtype) ? js_val_to_cstr(ctx, jtype) : NULL;
+                JS_FreeValue(ctx, jtype);
+
+                if (itype && strcmp(itype, "image") == 0) {
+                    JSValue jmime = JS_GetPropertyStr(ctx, item, "mimeType");
+                    char *mime = JS_IsString(jmime) ? js_val_to_cstr(ctx, jmime) : NULL;
+                    JS_FreeValue(ctx, jmime);
+                    if (!mime || !mime[0]) {
+                        free(mime);
+                        JSValue jmime2 = JS_GetPropertyStr(ctx, item, "mime_type");
+                        mime = JS_IsString(jmime2) ? js_val_to_cstr(ctx, jmime2) : NULL;
+                        JS_FreeValue(ctx, jmime2);
+                    }
+
+                    JSValue jdata = JS_GetPropertyStr(ctx, item, "data");
+                    char *b64 = JS_IsString(jdata) ? js_val_to_cstr(ctx, jdata) : NULL;
+                    JS_FreeValue(ctx, jdata);
+
+                    JSValue jpath = JS_GetPropertyStr(ctx, item, "path");
+                    char *fpath = JS_IsString(jpath) ? js_val_to_cstr(ctx, jpath) : NULL;
+                    JS_FreeValue(ctx, jpath);
+
+                    if (b64 && b64[0]) {
+                        const char *use_mime = (mime && mime[0]) ? mime : "image/png";
+                        char img_path[1024];
+                        if (pi_tool_save_image_b64(use_mime, b64, img_path, sizeof(img_path))) {
+                            if (sb.len > 0) sb_putc(&sb, '\n');
+                            sb_printf(&sb, "[pi-image:%s:%s]", use_mime, img_path);
+                        }
+                    } else if (fpath && fpath[0]) {
+                        const char *inferred = pi_image_mime_for_path(fpath);
+                        const char *use_mime = (mime && mime[0]) ? mime : (inferred ? inferred : "image/png");
+                        if (sb.len > 0) sb_putc(&sb, '\n');
+                        sb_printf(&sb, "[pi-image:%s:%s]", use_mime, fpath);
+                    }
+                    free(mime);
+                    free(b64);
+                    free(fpath);
+                } else {
+                    JSValue txt = JS_GetPropertyStr(ctx, item, "text");
+                    if (JS_IsString(txt)) {
+                        char *s = js_val_to_cstr(ctx, txt);
+                        if (sb.len > 0) sb_putc(&sb, '\n');
+                        sb_puts(&sb, s);
+                        free(s);
+                    }
+                    JS_FreeValue(ctx, txt);
                 }
-                JS_FreeValue(ctx, txt);
+                free(itype);
                 JS_FreeValue(ctx, item);
             }
             JS_FreeValue(ctx, jcontent);

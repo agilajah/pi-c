@@ -1,4 +1,5 @@
 #include "mcp.h"
+#include "context.h"
 #include "pi_version.h"
 #include "http.h"
 #include "json.h"
@@ -700,10 +701,36 @@ char *pi_mcp_call_tool(PiMcpManager *m, const char *full_name, const char *args_
     size_t cl = json_arr_len(content);
     for (size_t i = 0; i < cl; i++) {
         JsonVal *item = json_arr_get(content, i);
+        const char *itype = json_get_str(item, "type", "");
         const char *txt = json_get_str(item, "text", NULL);
         if (txt) {
             if (out.len > 0) sb_putc(&out, '\n');
             sb_puts(&out, txt);
+        } else if (strcmp(itype, "image") == 0) {
+            const char *b64 = json_get_str(item, "data", NULL);
+            const char *mime = json_get_str(item, "mimeType", NULL);
+            if (!mime || !mime[0]) mime = json_get_str(item, "mime_type", "image/png");
+            if (b64 && b64[0]) {
+                char img_path[1024];
+                if (pi_tool_save_image_b64(mime, b64, img_path, sizeof(img_path))) {
+                    if (out.len > 0) sb_putc(&out, '\n');
+                    sb_printf(&out, "[pi-image:%s:%s]", mime, img_path);
+                }
+            }
+        } else if (strcmp(itype, "resource") == 0) {
+            JsonVal *rsrc = json_obj_get(item, "resource");
+            if (rsrc) {
+                const char *mime = json_get_str(rsrc, "mimeType", NULL);
+                if (!mime || !mime[0]) mime = json_get_str(rsrc, "mime_type", "");
+                const char *blob = json_get_str(rsrc, "blob", NULL);
+                if (blob && blob[0] && mime && strncmp(mime, "image/", 6) == 0) {
+                    char img_path[1024];
+                    if (pi_tool_save_image_b64(mime, blob, img_path, sizeof(img_path))) {
+                        if (out.len > 0) sb_putc(&out, '\n');
+                        sb_printf(&out, "[pi-image:%s:%s]", mime, img_path);
+                    }
+                }
+            }
         }
     }
     if (out.len == 0 && res) {

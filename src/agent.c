@@ -2545,6 +2545,15 @@ bool pi_agent_prompt(PiAgent *ag, const char *user_prompt, const PiAgentEvents *
             free(res);
             i++;
         }
+        {
+            size_t orig_blocks = tmsg.block_count;
+            size_t attached_imgs = 0;
+            for (size_t k = 0; k < orig_blocks && attached_imgs < 4; k++) {
+                if (tmsg.blocks[k].type == PI_BLOCK_TOOL_RESULT && tmsg.blocks[k].text) {
+                    attached_imgs += pi_tool_attach_result_images(ag->cwd, tmsg.blocks[k].text, &tmsg, 4 - attached_imgs);
+                }
+            }
+        }
         pi_session_append_msg(&ag->session, &tmsg, NULL);
         pi_msg_free(&tmsg);
         pi_msg_free(&amsg);

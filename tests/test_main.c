@@ -5375,7 +5375,7 @@ static void test_on_state_event(const char *kind, const char *payload_json, void
 }
 
 static void test_v016_nala_events_and_lsp_tools(void) {
-    ASSERT_STREQ(PI_VERSION, "0.1.6", "PI_VERSION bumped to 0.1.6");
+    ASSERT_TRUE(PI_VERSION != NULL && PI_VERSION[0] != '\0', "PI_VERSION is set");
 
     /* 1. JSON serializers for RPC / AG-UI live state parity */
     char dir[] = "/tmp/pi_v016_XXXXXX";
@@ -5489,6 +5489,240 @@ static void test_v016_nala_events_and_lsp_tools(void) {
     (void)system(rm_cmd);
 }
 
+static const char *test_v017_get_cwd(void *ud) {
+    return (const char *)ud;
+}
+
+static void test_v017_multimodal_tools_and_extensions(void) {
+    ASSERT_STREQ(PI_VERSION, "0.1.7", "PI_VERSION bumped to 0.1.7");
+
+    /* 1. Standard Base64 decode round-trip + invalid input checks */
+    const uint8_t sample_bytes[] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF };
+    char *enc = pi_base64_encode(sample_bytes, sizeof(sample_bytes));
+    ASSERT_TRUE(enc != NULL && enc[0] != '\0', "base64 encode non-empty");
+    size_t dlen = 0;
+    uint8_t *dec = pi_base64_decode(enc, &dlen);
+    ASSERT_TRUE(dec != NULL && dlen == sizeof(sample_bytes) && memcmp(dec, sample_bytes, dlen) == 0,
+                "base64 decode round-trip matches bytes");
+    free(dec);
+    free(enc);
+
+    /* Tolerate whitespace in base64 input */
+    size_t wlen = 0;
+    uint8_t *wdec = pi_base64_decode("a GVs\nbG8=", &wlen);
+    ASSERT_TRUE(wdec != NULL && wlen == 5 && memcmp(wdec, "hello", 5) == 0,
+                "base64 decode strips whitespace");
+    free(wdec);
+    ASSERT_TRUE(pi_base64_decode("!!!invalid!!!", &wlen) == NULL, "base64 decode rejects invalid chars");
+    ASSERT_TRUE(pi_base64_decode("", &wlen) == NULL, "base64 decode rejects empty string");
+
+    /* 2. pi_tool_save_image_b64 + pi_tool_attach_result_images + 4 vision wire formats */
+    const char *kTinyPngB64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    char saved_img[1024];
+    ASSERT_TRUE(pi_tool_save_image_b64("image/png", kTinyPngB64, saved_img, sizeof(saved_img)),
+                "pi_tool_save_image_b64 writes PNG temp file");
+    ASSERT_TRUE(strstr(saved_img, "/tmp/pi_tool_img_") != NULL && pi_file_exists(saved_img),
+                "saved tool image exists on disk");
+    size_t rlen = 0;
+    char *rbytes = pi_read_file(saved_img, &rlen);
+    ASSERT_TRUE(rbytes != NULL && rlen > 16 && (unsigned char)rbytes[0] == 0x89 &&
+                rbytes[1] == 'P' && rbytes[2] == 'N' && rbytes[3] == 'G',
+                "saved tool image has valid PNG header");
+    free(rbytes);
+
+    PiMessage tmsg;
+    pi_msg_init(&tmsg, PI_ROLE_TOOL);
+    StrBuf marker;
+    sb_init(&marker);
+    sb_printf(&marker, "screenshot ok\n[pi-image:image/png:%s]\n[pi-image:image/png:%s]", saved_img, saved_img);
+    pi_msg_add_tool_result(&tmsg, "call_vis_1", "capture", marker.data, false);
+    size_t n_att = pi_tool_attach_result_images("/tmp", marker.data, &tmsg, 4);
+    sb_free(&marker);
+    ASSERT_TRUE(n_att == 1, "pi_tool_attach_result_images attaches 1 deduplicated image");
+    ASSERT_TRUE(tmsg.block_count == 2 && tmsg.blocks[1].type == PI_BLOCK_IMAGE,
+                "PI_ROLE_TOOL message holds attached PI_BLOCK_IMAGE");
+
+    PiMessage msgs[2];
+    pi_msg_init(&msgs[0], PI_ROLE_ASSISTANT);
+    pi_msg_add_tool_call(&msgs[0], "call_vis_1", "capture", "{}");
+    msgs[1] = tmsg;
+
+    StrBuf req;
+    sb_init(&req);
+    PiModelInfo ant = { "anthropic", "claude-sonnet-4-5", NULL, PI_WIRE_ANTHROPIC, 200000, 16384, true, 0, 0, "https://api.anthropic.com" };
+    pi_build_request_json(&ant, "sys", msgs, 2, NULL, 0, PI_THINK_OFF, &req);
+    ASSERT_TRUE(strstr(req.data, "\"type\":\"tool_result\"") != NULL &&
+                strstr(req.data, "\"type\":\"image\"") != NULL &&
+                strstr(req.data, "\"media_type\":\"image/png\"") != NULL,
+                "Anthropic request carries tool_result and base64 image");
+
+    sb_reset(&req);
+    PiModelInfo oai = { "openai", "gpt-4o", NULL, PI_WIRE_OPENAI, 128000, 16384, false, 0, 0, "https://api.openai.com/v1" };
+    pi_build_request_json(&oai, "sys", msgs, 2, NULL, 0, PI_THINK_OFF, &req);
+    ASSERT_TRUE(strstr(req.data, "\"role\":\"tool\"") != NULL &&
+                strstr(req.data, "\"role\":\"user\"") != NULL &&
+                strstr(req.data, "\"type\":\"image_url\"") != NULL &&
+                strstr(req.data, "data:image/png;base64,") != NULL,
+                "OpenAI Chat emits follow-up user image_url message after tool result");
+
+    sb_reset(&req);
+    PiModelInfo oair = { "openai-codex", "gpt-5.3-codex", NULL, PI_WIRE_OPENAI_RESPONSES, 200000, 16384, true, 0, 0, "https://chatgpt.com/backend-api/codex" };
+    pi_build_request_json(&oair, "sys", msgs, 2, NULL, 0, PI_THINK_OFF, &req);
+    ASSERT_TRUE(strstr(req.data, "\"type\":\"function_call_output\"") != NULL &&
+                strstr(req.data, "\"type\":\"input_image\"") != NULL &&
+                strstr(req.data, "data:image/png;base64,") != NULL,
+                "OpenAI Responses emits follow-up user input_image item after function_call_output");
+
+    sb_reset(&req);
+    PiModelInfo gem = { "google", "gemini-2.5-flash", NULL, PI_WIRE_GOOGLE, 1000000, 65536, true, 0, 0, "https://generativelanguage.googleapis.com" };
+    pi_build_request_json(&gem, "sys", msgs, 2, NULL, 0, PI_THINK_OFF, &req);
+    ASSERT_TRUE(strstr(req.data, "\"functionResponse\"") != NULL &&
+                strstr(req.data, "\"inlineData\"") != NULL &&
+                strstr(req.data, "\"mimeType\":\"image/png\"") != NULL,
+                "Google Gemini emits functionResponse and inlineData image");
+
+    sb_free(&req);
+    pi_msg_free(&msgs[0]);
+    pi_msg_free(&msgs[1]);
+    unlink(saved_img);
+
+    /* 3. JS extension returning image content block */
+    char dir[] = "/tmp/pi_v017_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL, "mkdtemp for v0.1.7 test");
+    char img_ext_path[512];
+    snprintf(img_ext_path, sizeof(img_ext_path), "%s/img_ext.js", dir);
+    FILE *ef = fopen(img_ext_path, "w");
+    ASSERT_TRUE(ef != NULL, "create temp JS image extension");
+    if (ef) {
+        fprintf(ef,
+            "export default function(pi) {\n"
+            "  pi.registerTool({\n"
+            "    name: 'snap_b64',\n"
+            "    description: 'Return image',\n"
+            "    parameters: { type: 'object', properties: {} },\n"
+            "    execute() {\n"
+            "      return { content: [{ type: 'text', text: 'captured' }, { type: 'image', data: '%s', mimeType: 'image/png' }] };\n"
+            "    }\n"
+            "  });\n"
+            "}\n", kTinyPngB64);
+        fclose(ef);
+    }
+    PiJsExtRuntime jrt;
+    pi_js_ext_init(&jrt);
+    const char *ex1[1] = { img_ext_path };
+    pi_js_ext_load_dirs_ex(&jrt, dir, ex1, 1, true);
+    ASSERT_TRUE(pi_js_ext_has_tool(&jrt, "snap_b64"), "img_ext registers snap_b64");
+    bool is_err = false;
+    char *sres = pi_js_ext_exec_tool(&jrt, "snap_b64", "{}", &is_err);
+    ASSERT_TRUE(!is_err && sres && strstr(sres, "captured") != NULL &&
+                strstr(sres, "[pi-image:image/png:/tmp/pi_tool_img_") != NULL,
+                "JS extension image block converts to [pi-image:...] marker");
+    if (sres) {
+        const char *mpos = strstr(sres, "[pi-image:image/png:");
+        if (mpos) {
+            const char *pstart = mpos + strlen("[pi-image:image/png:");
+            const char *pend = strchr(pstart, ']');
+            if (pend && pend > pstart) {
+                char *tmp_p = pi_strndup(pstart, (size_t)(pend - pstart));
+                ASSERT_TRUE(pi_file_exists(tmp_p), "JS extension saved temp image exists");
+                unlink(tmp_p);
+                free(tmp_p);
+            }
+        }
+    }
+    free(sres);
+    pi_js_ext_free(&jrt);
+
+    /* 4. project_memory.js extension */
+    char *repo_cwd = pi_get_cwd();
+    char *pm_path = pi_path_join(repo_cwd ? repo_cwd : ".", "examples/extensions/project_memory.js");
+    PiJsExtRuntime pm_rt;
+    pi_js_ext_init(&pm_rt);
+    PiJsExtHost v017_host = { .userdata = dir, .get_cwd = test_v017_get_cwd };
+    pi_js_ext_set_host(&pm_rt, &v017_host);
+    const char *ex_pm[1] = { pm_path };
+    pi_js_ext_load_dirs_ex(&pm_rt, dir, ex_pm, 1, true);
+    ASSERT_TRUE(pm_rt.loaded_files == 1 && pi_js_ext_has_tool(&pm_rt, "memory_add") &&
+                pi_js_ext_has_tool(&pm_rt, "memory_read") && pi_js_ext_has_tool(&pm_rt, "memory_remove"),
+                "project_memory.js loaded with all tools");
+
+    is_err = false;
+    char *ma = pi_js_ext_exec_tool(&pm_rt, "memory_add", "{\"note\":\"Always run make test on Noosfera Cloud\"}", &is_err);
+    ASSERT_TRUE(!is_err && ma && strstr(ma, "Saved note #1") != NULL, "memory_add persists note");
+    free(ma);
+
+    char mem_file[512];
+    snprintf(mem_file, sizeof(mem_file), "%s/.pi/memory.md", dir);
+    ASSERT_TRUE(pi_file_exists(mem_file), ".pi/memory.md created on disk");
+
+    is_err = false;
+    char *mr = pi_js_ext_exec_tool(&pm_rt, "memory_read", "{}", &is_err);
+    ASSERT_TRUE(!is_err && mr && strstr(mr, "Noosfera Cloud") != NULL, "memory_read returns saved note");
+    free(mr);
+
+    StrBuf ctx_inj;
+    sb_init(&ctx_inj);
+    pi_js_ext_fire_context(&pm_rt, 1, &ctx_inj);
+    ASSERT_TRUE(ctx_inj.data && strstr(ctx_inj.data, "# Project Memory") != NULL &&
+                strstr(ctx_inj.data, "Noosfera Cloud") != NULL,
+                "project_memory context hook injects saved notes");
+    sb_free(&ctx_inj);
+
+    is_err = false;
+    char *mdel = pi_js_ext_exec_tool(&pm_rt, "memory_remove", "{\"index\":1}", &is_err);
+    ASSERT_TRUE(!is_err && mdel && strstr(mdel, "Removed note") != NULL, "memory_remove deletes note");
+    free(mdel);
+
+    is_err = false;
+    char *mr2 = pi_js_ext_exec_tool(&pm_rt, "memory_read", "{}", &is_err);
+    ASSERT_TRUE(!is_err && mr2 && strstr(mr2, "empty") != NULL, "memory_read reports empty after remove");
+    free(mr2);
+    pi_js_ext_free(&pm_rt);
+    free(pm_path);
+
+    /* 5. visual_check.js extension */
+    char shot_path[512];
+    snprintf(shot_path, sizeof(shot_path), "%s/shot.png", dir);
+    size_t png_len = 0;
+    uint8_t *png_raw = pi_base64_decode(kTinyPngB64, &png_len);
+    ASSERT_TRUE(png_raw != NULL && pi_write_file(shot_path, (const char *)png_raw, png_len),
+                "write temp PNG screenshot for visual_inspect");
+    free(png_raw);
+
+    char *vc_path = pi_path_join(repo_cwd ? repo_cwd : ".", "examples/extensions/visual_check.js");
+    PiJsExtRuntime vc_rt;
+    pi_js_ext_init(&vc_rt);
+    pi_js_ext_set_host(&vc_rt, &v017_host);
+    const char *ex_vc[1] = { vc_path };
+    pi_js_ext_load_dirs_ex(&vc_rt, dir, ex_vc, 1, true);
+    ASSERT_TRUE(vc_rt.loaded_files == 1 && pi_js_ext_has_tool(&vc_rt, "visual_capture") &&
+                pi_js_ext_has_tool(&vc_rt, "visual_inspect"),
+                "visual_check.js loaded with visual_capture and visual_inspect");
+
+    char insp_args[640];
+    snprintf(insp_args, sizeof(insp_args), "{\"path\":\"%s\",\"note\":\"header\"}", shot_path);
+    is_err = false;
+    char *vr = pi_js_ext_exec_tool(&vc_rt, "visual_inspect", insp_args, &is_err);
+    ASSERT_TRUE(!is_err && vr && strstr(vr, "[pi-image:image/png:") != NULL,
+                "visual_inspect emits multimodal [pi-image:...] marker");
+
+    PiMessage vmsg;
+    pi_msg_init(&vmsg, PI_ROLE_TOOL);
+    size_t v_att = pi_tool_attach_result_images(dir, vr, &vmsg, 4);
+    ASSERT_TRUE(v_att == 1 && vmsg.block_count == 1 && vmsg.blocks[0].type == PI_BLOCK_IMAGE,
+                "visual_inspect marker attaches cleanly as PI_BLOCK_IMAGE");
+    pi_msg_free(&vmsg);
+    free(vr);
+    pi_js_ext_free(&vc_rt);
+    free(vc_path);
+    free(repo_cwd);
+
+    char rm_cmd[640];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\"", dir);
+    (void)system(rm_cmd);
+}
+
 int main(void) {
     test_strbuf();
     test_json();
@@ -5538,6 +5772,7 @@ int main(void) {
     test_v014_workspace_binding_cache_checkpoint_and_jobs();
     test_v015_tui_steps_and_swarm_visuals();
     test_v016_nala_events_and_lsp_tools();
+    test_v017_multimodal_tools_and_extensions();
 
     printf("Tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

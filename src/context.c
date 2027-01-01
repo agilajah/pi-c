@@ -3,11 +3,14 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static char *find_git_root(const char *cwd) {
     char *home = pi_home_dir();
@@ -892,4 +895,151 @@ char *pi_context_expand_at_files(const char *cwd, const char *prompt, const char
         }
     }
     return sb_take(&out);
+}
+
+static const char *tool_img_ext_for_mime(const char *mime_type) {
+    if (!mime_type || !mime_type[0]) return "png";
+    if (pi_icontains(mime_type, "jpeg") || pi_icontains(mime_type, "jpg")) return "jpg";
+    if (pi_icontains(mime_type, "webp")) return "webp";
+    if (pi_icontains(mime_type, "gif")) return "gif";
+    return "png";
+}
+
+bool pi_tool_save_image_b64(const char *mime_type, const char *b64_data, char *path_out, size_t path_cap) {
+    if (path_out && path_cap > 0) path_out[0] = '\0';
+    if (!b64_data || !b64_data[0] || !path_out || path_cap < 32) return false;
+    /* Reject absurdly large base64 payloads upfront (> ~11 MB encoded -> > 8 MB decoded). */
+    size_t blen = strlen(b64_data);
+    if (blen > 12 * 1024 * 1024) return false;
+
+    size_t raw_len = 0;
+    uint8_t *raw = pi_base64_decode(b64_data, &raw_len);
+    if (!raw || raw_len == 0 || raw_len > 8 * 1024 * 1024) {
+        free(raw);
+        return false;
+    }
+
+    static unsigned long s_img_seq = 0;
+    const char *ext = tool_img_ext_for_mime(mime_type);
+    unsigned long pid = (unsigned long)getpid();
+    int fd = -1;
+    char candidate[PATH_MAX];
+    for (int attempt = 0; attempt < 32; attempt++) {
+        unsigned long seq = ++s_img_seq;
+        int n = snprintf(candidate, sizeof(candidate), "/tmp/pi_tool_img_%lu_%lu.%s", pid, seq, ext);
+        if (n <= 0 || (size_t)n >= sizeof(candidate) || (size_t)n >= path_cap) {
+            free(raw);
+            return false;
+        }
+        fd = open(candidate, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) {
+            free(raw);
+            return false;
+        }
+    }
+    if (fd < 0) {
+        free(raw);
+        return false;
+    }
+
+    size_t off = 0;
+    bool ok = true;
+    while (off < raw_len) {
+        ssize_t w = write(fd, raw + off, raw_len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0) ok = false;
+    free(raw);
+    if (!ok) {
+        unlink(candidate);
+        return false;
+    }
+    strncpy(path_out, candidate, path_cap - 1);
+    path_out[path_cap - 1] = '\0';
+    return true;
+}
+
+static bool msg_has_image_label(const PiMessage *msg, const char *label) {
+    if (!msg || !label) return false;
+    for (size_t i = 0; i < msg->block_count; i++) {
+        const PiContentBlock *b = &msg->blocks[i];
+        if (b->type == PI_BLOCK_IMAGE && b->name && strcmp(b->name, label) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t pi_tool_attach_result_images(const char *cwd, const char *tool_text, PiMessage *msg, size_t max_images) {
+    if (!tool_text || !msg || max_images == 0) return 0;
+    static const char kMarker[] = "[pi-image:";
+    size_t klen = sizeof(kMarker) - 1;
+    size_t attached = 0;
+    const char *p = tool_text;
+
+    while (attached < max_images) {
+        const char *hit = strstr(p, kMarker);
+        if (!hit) break;
+        const char *mstart = hit + klen;
+        const char *sep = strchr(mstart, ':');
+        if (!sep || sep == mstart) { p = mstart; continue; }
+        const char *vend = sep;
+        for (const char *q = mstart; q < sep; q++) {
+            if (*q == '\n' || *q == '\r' || *q == ']') { vend = NULL; break; }
+        }
+        if (!vend) { p = mstart; continue; }
+
+        size_t mlen = (size_t)(sep - mstart);
+        if (mlen < 6 || mlen >= 64 || strncmp(mstart, "image/", 6) != 0) {
+            p = sep + 1;
+            continue;
+        }
+        char mime[64];
+        memcpy(mime, mstart, mlen);
+        mime[mlen] = '\0';
+
+        const char *pstart = sep + 1;
+        const char *pend = pstart;
+        while (*pend && *pend != ']' && *pend != '\n' && *pend != '\r') pend++;
+        if (*pend != ']' || pend == pstart) {
+            p = pend;
+            continue;
+        }
+        size_t plen = (size_t)(pend - pstart);
+        if (plen >= PATH_MAX) {
+            p = pend + 1;
+            continue;
+        }
+        char img_path[PATH_MAX];
+        memcpy(img_path, pstart, plen);
+        img_path[plen] = '\0';
+        p = pend + 1;
+
+        if (msg_has_image_label(msg, img_path)) continue;
+        char *full = pi_path_resolve(cwd, img_path);
+        if (!full || !pi_file_exists(full) || pi_is_dir(full)) {
+            free(full);
+            continue;
+        }
+        size_t raw_len = 0;
+        char *raw = pi_read_file(full, &raw_len);
+        free(full);
+        if (!raw || raw_len == 0 || raw_len > 4 * 1024 * 1024) {
+            free(raw);
+            continue;
+        }
+        char *b64 = pi_base64_encode((const uint8_t *)raw, raw_len);
+        free(raw);
+        if (!b64) continue;
+        pi_msg_add_image(msg, mime, b64, img_path);
+        free(b64);
+        attached++;
+    }
+    return attached;
 }

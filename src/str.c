@@ -439,3 +439,80 @@ char *pi_base64_encode(const uint8_t *data, size_t len) {
     out[oi] = '\0';
     return out;
 }
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+uint8_t *pi_base64_decode(const char *b64, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!b64 || !b64[0]) return NULL;
+    size_t slen = strlen(b64);
+    size_t cap = (slen / 4 + 1) * 3 + 1;
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (!out) return NULL;
+
+    size_t oi = 0;
+    int vals[4];
+    int n = 0;
+    bool saw_pad = false;
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = (unsigned char)b64[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') {
+            saw_pad = true;
+            vals[n++] = -2;
+        } else {
+            if (saw_pad) {
+                free(out);
+                return NULL;
+            }
+            int v = b64_val(c);
+            if (v < 0) {
+                free(out);
+                return NULL;
+            }
+            vals[n++] = v;
+        }
+        if (n == 4) {
+            if (vals[0] < 0 || vals[1] < 0) {
+                free(out);
+                return NULL;
+            }
+            out[oi++] = (uint8_t)((vals[0] << 2) | (vals[1] >> 4));
+            if (vals[2] >= 0) {
+                out[oi++] = (uint8_t)(((vals[1] & 0x0F) << 4) | (vals[2] >> 2));
+                if (vals[3] >= 0) {
+                    out[oi++] = (uint8_t)(((vals[2] & 0x03) << 6) | vals[3]);
+                }
+            } else if (vals[3] >= 0) {
+                free(out);
+                return NULL;
+            }
+            n = 0;
+            if (saw_pad) break;
+        }
+    }
+    if (n == 1) {
+        free(out);
+        return NULL;
+    } else if (n == 2) {
+        if (vals[0] < 0 || vals[1] < 0) { free(out); return NULL; }
+        out[oi++] = (uint8_t)((vals[0] << 2) | (vals[1] >> 4));
+    } else if (n == 3) {
+        if (vals[0] < 0 || vals[1] < 0 || vals[2] < 0) { free(out); return NULL; }
+        out[oi++] = (uint8_t)((vals[0] << 2) | (vals[1] >> 4));
+        out[oi++] = (uint8_t)(((vals[1] & 0x0F) << 4) | (vals[2] >> 2));
+    }
+    if (oi == 0) {
+        free(out);
+        return NULL;
+    }
+    if (out_len) *out_len = oi;
+    return out;
+}

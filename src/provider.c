@@ -1422,8 +1422,13 @@ static void build_openai_request(
     for (size_t i = 0; i < msg_count; i++) {
         const PiMessage *m = &messages[i];
         if (m->role == PI_ROLE_TOOL) {
+            bool has_imgs = false;
             for (size_t j = 0; j < m->block_count; j++) {
                 const PiContentBlock *b = &m->blocks[j];
+                if (b->type == PI_BLOCK_IMAGE && b->text && b->text[0]) {
+                    has_imgs = true;
+                    continue;
+                }
                 if (b->type != PI_BLOCK_TOOL_RESULT) continue;
                 if (!first) sb_putc(out, ',');
                 first = false;
@@ -1432,6 +1437,21 @@ static void build_openai_request(
                 sb_puts(out, ",\"content\":");
                 json_write_escaped(out, b->text);
                 sb_putc(out, '}');
+            }
+            if (has_imgs) {
+                if (!first) sb_putc(out, ',');
+                first = false;
+                sb_puts(out, "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Image(s) returned by tool]\"}");
+                for (size_t j = 0; j < m->block_count; j++) {
+                    const PiContentBlock *b = &m->blocks[j];
+                    if (b->type != PI_BLOCK_IMAGE || !b->text || !b->text[0]) continue;
+                    sb_puts(out, ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+                    sb_puts(out, (b->mime_type && b->mime_type[0]) ? b->mime_type : "image/png");
+                    sb_puts(out, ";base64,");
+                    sb_puts(out, b->text);
+                    sb_puts(out, "\"}}");
+                }
+                sb_puts(out, "]}");
             }
             continue;
         }
@@ -1911,8 +1931,13 @@ static void build_openai_responses_request(
                 sb_putc(out, '}');
             }
         } else if (m->role == PI_ROLE_TOOL) {
+            bool has_imgs = false;
             for (size_t j = 0; j < m->block_count; j++) {
                 const PiContentBlock *b = &m->blocks[j];
+                if (b->type == PI_BLOCK_IMAGE && b->text && b->text[0]) {
+                    has_imgs = true;
+                    continue;
+                }
                 if (b->type != PI_BLOCK_TOOL_RESULT) continue;
                 if (!first_item) sb_putc(out, ',');
                 first_item = false;
@@ -1921,6 +1946,21 @@ static void build_openai_responses_request(
                 sb_puts(out, ",\"output\":");
                 json_write_escaped(out, b->text ? b->text : "");
                 sb_putc(out, '}');
+            }
+            if (has_imgs) {
+                if (!first_item) sb_putc(out, ',');
+                first_item = false;
+                sb_puts(out, "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"[Image(s) returned by tool]\"}");
+                for (size_t j = 0; j < m->block_count; j++) {
+                    const PiContentBlock *b = &m->blocks[j];
+                    if (b->type != PI_BLOCK_IMAGE || !b->text || !b->text[0]) continue;
+                    sb_puts(out, ",{\"type\":\"input_image\",\"image_url\":\"data:");
+                    sb_puts(out, (b->mime_type && b->mime_type[0]) ? b->mime_type : "image/png");
+                    sb_puts(out, ";base64,");
+                    sb_puts(out, b->text);
+                    sb_puts(out, "\"}");
+                }
+                sb_puts(out, "]}");
             }
         }
     }

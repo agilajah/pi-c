@@ -52,5 +52,6 @@ void pi_set_poll_tick(PiPollTickFn fn, void *userdata);
 void pi_fire_poll_tick(void);
 
 char *pi_base64_encode(const uint8_t *data, size_t len);
+uint8_t *pi_base64_decode(const char *b64, size_t *out_len);
 
 #endif /* PI_STR_H */

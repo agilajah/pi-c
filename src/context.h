@@ -51,6 +51,14 @@ size_t pi_context_attach_images(
     PiMessage *msg
 );
 
+/* Decode base64 image data into a 0600 temp file under /tmp/pi_tool_img_<pid>_<seq>.<ext>
+ * (rejecting > 8 MB decoded) and write the path to path_out. Returns true on success. */
+bool pi_tool_save_image_b64(const char *mime_type, const char *b64_data, char *path_out, size_t path_cap);
+
+/* Scan tool result text for [pi-image:<mime>:<path>] markers (up to max_images, max 4 MB each)
+ * and attach them as base64 PI_BLOCK_IMAGE blocks on msg. Returns count attached. */
+size_t pi_tool_attach_result_images(const char *cwd, const char *tool_text, PiMessage *msg, size_t max_images);
+
 /* List discovered skill names/paths for /help or diagnostics */
 void pi_context_list_skills(const char *cwd, StrBuf *out);
 
